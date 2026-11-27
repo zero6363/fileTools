@@ -9,18 +9,19 @@
 
 ## 0. 摘要
 
-一句话：**保留现有 Python 版作为参考实现和回退路径，在同一个仓库里新建 `rust/` 工作区，用 Rust 重写全部业务逻辑，UI 换用 Tauri 2 + React，按页差分测试、逐页验收，最后整体切换。**
+一句话：**保留现有 Python 版作为参考实现和回退路径，在同一个仓库里新建 `rust/` 工作区，用 Rust 重写全部业务逻辑，UI 换用 Slint 1.19，按页差分测试、逐页验收，最后整体切换。**
 
 | 决策项 | 结论 |
 | --- | --- |
 | 目标程序 | Windows 10/11 桌面应用，便携目录 / 安装包双形态 |
-| UI 框架 | **Tauri 2 + React 19 + TypeScript**（WebView2 渲染） |
-| 代码组织 | Cargo workspace（7 个领域 crate）+ 独立前端工程 |
+| UI 框架 | **Slint 1.19 + Rust**（原生渲染，无 WebView） |
+| 代码组织 | Cargo workspace（7 个领域 crate）+ `ui/` Slint 工程 |
 | 兼容策略 | 配置、`filehash.db`、RSBK 分片、输出命名规则全部 1:1 兼容 |
 | 迁移方式 | Python 版继续发布；按页迁移 + 与 Python 做差分测试；全部验收后再切换 |
-| 规模估算 | 约 148 人日（含 10% 缓冲约 163 人日） |
+| UI 设计 | 见 `docs/slint-ui-design.md`（设计令牌、组件规格、四张预览图） |
+| 规模估算 | 约 152 人日（含 10% 缓冲约 167 人日） |
 | 周期估算 | 单人全职 7–8 个月；两人并行 4–4.5 个月 |
-| 最大风险 | ⑧⑨ FFmpeg 行为一致性、㉑ 数据库行为/性能、⑳ 分片格式兼容 |
+| 最大风险 | Slint 外部文件拖放、⑧⑨ FFmpeg 行为一致性、㉑ 数据库行为/性能、⑳ 分片格式兼容 |
 
 **分批交付**（推荐）：第一批先做 13 个“纯文件/文本/图片”工具（①–⑦、⑫⑬、⑮–⑱，约 3.5 个月）形成可用 beta，第二批再做 9 个媒体与校验工具（⑧⑨⑩⑪⑭、⑲⑳㉑㉒，约 4.5 个月）。这样能尽早验证新架构、尽早收回投入，也避免一次性押上全部工期。
 
@@ -45,13 +46,13 @@
 
 | 依赖 | 用途 | Rust 侧处理 |
 | --- | --- | --- |
-| `tkinter` + `customtkinter` | 全部界面 | 换成 Tauri 2 + React（见第 3 节） |
+| `tkinter` + `customtkinter` | 全部界面 | 换成 Slint 1.19（见第 3 节） |
 | `Pillow` | ⑫⑬⑯ 图片解码/编码/文字绘制 | `image` + `webp` + `jpeg-encoder` + `ab_glyph` |
 | `chardet` | ⑯⑰⑱ 文本编码猜测 | `chardetng` + `encoding_rs` |
 | `pycryptodome` | ⑳ AES-256-GCM | `aes-gcm` |
 | `pyzipper` / `rarfile` / `py7zr` | ⑲ 加密包识别 | `zip` / `unrar` / `sevenz-rust2` + 头部探测 |
 | `sqlite3` | ㉑ 哈希库 | `rusqlite`（bundled SQLite） |
-| `ctypes` Win32 | 拖放、DPI、多屏、回收站、剪贴板 | `windows` crate（拖放改由 Tauri 提供） |
+| `ctypes` Win32 | 拖放、DPI、多屏、回收站、剪贴板 | `windows` crate（外部拖放用 `WM_DROPFILES` 桥接，见 §4.9） |
 | `subprocess` | FFmpeg / Robocopy / mozjpeg | `tokio::process` + Job Object 杀进程树 |
 | `winsound` | 完成提示音 | `windows` 的 `PlaySound` |
 | `mozjpeg` 二进制 | ⑬ 默认 JPEG 编码器 | v1 继续作为 sidecar；v2 可选 `mozjpeg` crate |
@@ -77,7 +78,7 @@
 - 单文件 exe 约 37 MB，onefile 每次启动解压到 `%TEMP%`，冷启动 1–3 秒；依赖打包与降级分支多。
 - Tk 的 Treeview 在 10 万行、跨页多选、列宽记忆、悬停看全文这些场景下需要大量手工代码。
 
-新架构的价值不是“换语言”，而是：**把文件操作、并发、错误处理做成可测试的 Rust 内核；把表格/表单交给成熟 Web 组件；让 Python 时代的 UI 补丁整体消失。**
+新架构的价值不是“换语言”，而是：**把文件操作、并发、错误处理做成可测试的 Rust 内核；把表格/表单交给 Slint 组件；让 Python 时代的 UI 补丁整体消失。**
 
 ---
 
@@ -86,15 +87,15 @@
 ### 2.1 目标
 
 - 22/22 功能等价，行为差异有清单、有理由、有用户可见说明。
-- 所有业务逻辑在 Rust 中，UI 只做展示与交互；核心逻辑不依赖 Tauri，可单独测试。
+- 所有业务逻辑在 Rust 中，UI 只做展示与交互；核心逻辑不依赖 Slint，可单独测试。
 - 配置、数据库、分片、输出命名向下兼容：Rust 版产出的文件，Python 版仍能继续使用。
 - 冷启动 ≤ 1.5 秒（便携目录形态）；空闲内存 ≤ 200 MB。
 - 文件枚举/哈希性能不低于 Python 版（目标：41.9 万文件快速建档 ≤ 10 秒，Python 实测 16.6 秒）。
-- 可打包为 NSIS 安装包和“拷贝即用”的便携目录。
+- 可打包为安装包和“拷贝即用”的便携目录。
 
 ### 2.2 非目标
 
-- **不重做交互设计**。页面结构、字段顺序、按钮文案按现有版本 1:1 复刻；只修明显的可用性问题。
+- **功能结构 1:1，视觉按新设计**。页面分组、字段顺序、按钮语义保持不变；视觉与控件规格按 `docs/slint-ui-design.md`（白底细线、单强调色、无卡片阴影），不做交互模型的大改。
 - **不改变输出格式与命名规则**。包括 Markdown 结构、TXT 合并的分隔头、图片压缩的目录策略。
 - **不引入联网、账号、云同步**。
 - **本期不做 macOS/Linux 适配**。⑩㉒ 等大量 Win32 行为（回收站、OEM 代码页、命名互斥体）都是 Windows 专有。
@@ -112,77 +113,68 @@
 
 ---
 
-## 3. UI 框架选型
+## 3. UI 框架：Slint 1.19（已决策）
 
-### 3.1 候选对比
+> 2026-11-27 更新：原方案推荐 Tauri 2 + React；用户确认改为 **Slint**。详细的视觉、组件与页面规格见 `docs/slint-ui-design.md`，本节只记录技术选型与边界。
 
-评分 1–5，权重：成熟度 20%、表格/表单 25%、中文/IME 15%、包体/启动 10%、许可 10%、学习成本 10%、与本项目适配度 10%。
+### 3.1 结论与理由
 
-| 框架 | 成熟度 | 表格/表单 | 中文/IME | 包体/启动 | 许可 | 加权分 | 结论 |
-| --- | :---: | :---: | :---: | :---: | --- | :---: | --- |
-| **Tauri 2 + React** | 5 | 5 | 5 | 4 | MIT/Apache | **4.7** | **推荐** |
-| egui / eframe | 4 | 3 | 4 | 5 | MIT/Apache | 3.9 | 纯 Rust 备选 |
-| Slint | 3.5 | 3 | 4 | 5 | GPL / 商业 / 免版税 | 3.6 | 备选，注意许可 |
-| iced | 3.5 | 2 | 3.5 | 5 | MIT | 3.3 | 不推荐（表格弱） |
-| Qt（cxx-qt） | 5 | 5 | 5 | 2 | LGPL / 商业 | 4.0 | 不推荐（构建重） |
-| Dioxus | 2.5 | 3 | 4 | 4 | MIT/Apache | 3.3 | 暂不推荐 |
+选 **Slint 1.19 + Rust**，不再引入 WebView 与前端技术栈：
 
-### 3.2 结论：Tauri 2 + React + TypeScript
+1. **纯 Rust 单栈**：UI 用 `.slint` 声明，逻辑与数据模型都在 Rust；不需要 Node、Vite、TS 工具链。
+2. **原生渲染**：Slint 编译为原生代码，Windows 上走 winit + 原生绘制；无 WebView2 依赖，便携目录拷走即用。
+3. **桌面能力已补齐**：1.13 起 Windows 右键菜单原生外观；1.17 加入内置 `Tooltip`、应用内拖放、系统托盘；日常桌面交互不再需要自绘。
+4. **启动与体积**：单 exe 约 10–20 MB（含资源），冷启动明显低于 Python onefile 与 WebView 方案。
+5. **表格可控**：`ListView` 天然虚拟化，自定义 `DataTable` 可以做到 36px 行高、列宽拖拽、跨页勾选、悬停全文、右键菜单，完全贴合本项目。
+6. **许可可用**：GPLv3 / 免版税 / 商业三选一；个人或开源项目可用 GPLv3，闭源分发用免版税许可（分发前按 Slint 条款确认）。
 
-理由，按本项目最在意的顺序：
+### 3.2 与备选方案的关系
 
-1. **表格是这个应用的主战场**。㉑ 一页就有 10 万行结果、12 列、跨页多选、分页、筛选、右键、悬停全文；还有管理目录、扫描记录、校验结果、查重、双栏镜像比对等 6 个表格弹窗。TanStack Table + TanStack Virtual 是这类需求的成熟方案，虚拟滚动、列宽/列序、固定列、多选状态都是现成的。
-2. **表单密度高**。22 页平均每页 10–20 个输入行，路径行、数字步进、下拉、勾选、说明文字折行。CSS Grid/Flex 比 Tk 的 `grid` + 手工 `wraplength` 稳定得多，也不会再出现“说明文字把列宽撑开”“切页时文字抖动”。
-3. **中文与 IME 由 WebView2 原生处理**，微软雅黑渲染、输入法候选框、Ctrl+V、右键菜单都是系统行为。
-4. **Rust 仍然是唯一业务内核**。Tauri 只是壳：命令层很薄，所有文件、进程、SQLite、加密逻辑都在 Rust crate 里，可脱离 UI 单测。这正好承接“迁移到 Rust”的目标。
-5. **生态与打包成熟**：官方插件覆盖文件对话框、在资源管理器定位、单实例、日志、剪贴板；`tauri build` 直接出 NSIS/MSI。
-6. **许可干净**：MIT/Apache，无商业限制。
+| 方案 | 为什么不选 / 何时回退 |
+| --- | --- |
+| Tauri 2 + React | 表格生态最强，但引入 WebView2、Node/TS 双栈与 IPC 序列化；作为“Slint 表格做不出来”时的回退方案 |
+| egui / eframe | 纯 Rust、实现快，但密集表格/表单要大量自绘，中文需内置字体，视觉只能做到 80% |
+| Qt（cxx-qt） | 控件最全，但 LGPL/商业许可 + CMake/Qt 构建链 + 40 MB+ 包体，不适合单人维护 |
+| iced / Dioxus | 表格与桌面生态不足 |
 
-需要接受的代价：
+Slint 的代价，必须在工期里算：
 
-- **WebView2 依赖**：Win11 自带；Win10 1809+ 多数已装。安装包内置 bootstrapper，启动时检测并给出中文提示；便携目录形态需要用户自备 WebView2（文档写明）。
-- **双技术栈**：Rust + TS/CSS。用 `ts-rs` / `tauri-specta` 从 Rust 生成 TS 类型，减少两边漂移。
-- **IPC 设计**：不能把 10 万行一次性序列化给前端；必须分页 + 批量事件（见 §4.4）。
-- **包体**：便携目录约 15–25 MB（不含 FFmpeg），比现在 37 MB 单文件略小，但不再是“一个 exe”。
+- **表格要自研**：`StandardTableView` 只支持文本单元格，不能做复选框、状态色、悬停全文；需要基于 `ListView` 写 `DataTable`（约 5–7 人日）。
+- **外部拖放缺失**：1.19 的 `DropArea` 只支持应用内拖放，资源管理器拖入需要 Win32 桥接（见 §4.9），P0 必须先验证。
+- **内置控件视觉不合**：Fluent 默认样式与本方案的“白底细线”不同，输入框/按钮/勾选要自绘。
 
-### 3.3 备选方案
+### 3.3 Slint 能力与边界
 
-- **egui（纯 Rust 单栈）**：如果“绝不引入 JS/CSS 技术栈”是硬约束，选它。优点是无 WebView、单 exe、启动快、逻辑与 UI 同一份代码。代价是表格/表单要自研：多列表格、跨页多选、列宽记忆、悬停全文、右键菜单都要手写，预计多 15–20 人日；视觉与交互只能做到现有版本的 80% 左右；中文需内置 Noto Sans SC（约 10 MB）或从系统加载字体。
-- **Slint**：声明式、原生渲染、包体小，适合“想要现代 UI 又不想上 Web”。但表格生态弱，复杂表格同样要自研；许可是 GPL/商业/免版税三选一，需要确认分发方式。
-- **Qt（cxx-qt / qmetaobject）**：控件最全（QTableView 直接解决表格），但 LGPL/商业许可、CMake + Qt 构建链、包体 40 MB+，对单人维护是负担。
-- **iced / Dioxus**：表格与生态不足，不建议作为主力。
+| 能力 | 结论 |
+| --- | --- |
+| 中文 / IME | `TextInput` 走 winit IME，Windows 中文输入可用；字体用系统微软雅黑 |
+| 虚拟化列表 | `ListView` 只实例化可见项，500 行/页无压力 |
+| 表格 | 自定义 `DataTable`：表头 + `ListView` + 列宽模型；见设计文档 §7 |
+| 右键菜单 | `ContextMenuArea` + `Menu` / `MenuItem`，Windows 原生外观 |
+| 悬停全文 | 1.17+ 内置 `Tooltip`，可直接挂在截断单元格上 |
+| 对话框 | 内置 `Dialog` 是独立窗口；本设计用窗口内 `Modal` 统一遮罩与视觉 |
+| 文件对话框 | 用 `rfd` crate（原生 Windows 对话框），不依赖 Slint 内置 |
+| 外部拖放 | **不支持**；用 `WM_DROPFILES` / OLE `IDropTarget` 桥接，见 §4.9 |
+| 字体 | 系统字体优先；可内置 Noto Sans SC 兜底 |
+| 高 DPI | Slint 逻辑像素 + 系统缩放，100%–200% 需逐档验收 |
 
 ### 3.4 设计系统落地
 
-现有 `theme.py` 的令牌直接映射为 CSS 变量，保证“白底黑字 + 官方蓝”的观感不变：
+设计令牌与组件规格以 `docs/slint-ui-design.md` 为准：白底 `#FFFFFF`、主文字 `#16181D`、强调蓝 `#3B8ED0`、1px 线 `#E7EAEE`、控件 32px、表格行 36px、页面留白 28/40px。
 
-| 令牌 | 现值 | CSS 变量 |
+组件对应关系（`ui.py` → Slint）：
+
+| 现有组件 | Slint 组件 | 说明 |
 | --- | --- | --- |
-| 背景 / 表面 | `#FFFFFF` | `--bg` / `--surface` |
-| 主文字 | `#000000` | `--text` |
-| 次要文字 | `#444444` | `--text-secondary` |
-| 弱文字 | `#888888` | `--text-muted` |
-| 描边 | `#E0E0E0` / `#C8C8C8` | `--border` / `--border-strong` |
-| 强调色 | `#3B8ED0` | `--accent` |
-| 强调淡底 | `#D5E8F7` | `--accent-soft` |
-| 成功 / 警告 / 错误 | `#1A7F37` / `#9A6700` / `#CF222E` | `--success` / `--warning` / `--error` |
-| 字体 | Microsoft YaHei | `font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif` |
-| 间距 | 4px 基准 | `--sp-1..--sp-8` |
-| 圆角 | 4 / 6 / 10 | `--r-sm` / `--r-md` / `--r-lg` |
-
-组件对应关系：
-
-| 现有组件（`ui.py`） | React 组件 | 说明 |
-| --- | --- | --- |
-| `Button` / `StepButton` | `Button` / `NumberStepper` | 主按钮、次按钮、加减步进 |
-| `Label` / `FixedLabel` / `RowLabel` | `Text` / `FieldLabel` | 说明文字用 CSS 自动换行，不再手工算 `wraplength` |
-| `Entry` / `Combobox` / `Checkbutton` / `Radiobutton` / `Slider` | 同名组件 | Radix primitives 负责行为与可访问性 |
-| `Textbox`（日志） | `LogPanel` | 等宽字体、自动滚底、可折叠、可复制 |
-| `ProgressBar` / `Scrollbar` | `Progress` / 原生滚动 | 进度事件节流 |
-| `ScrollPage` | `ScrollArea` | 整页纵向滚动 + 表格保底高度 |
-| `Toplevel` + `dialogs.py` | `Dialog` / `ConfirmDialog` | 主题化弹窗、跟随父窗口、Enter/Space/Esc |
-| `Treeview` + 列宽记忆 + 悬停 | `DataTable` | TanStack Table + Virtual；列宽存配置 |
-| `Listbox` | `VirtualList` | 拖入文件列表、分块填充 |
+| `Button` / `StepButton` | `Button` + `NumberField` | 自绘；主/次/幽灵/危险四档 |
+| `Label` / `RowLabel` | `Text` + `FieldRow` | 说明文字用布局换行，不再算 `wraplength` |
+| `Entry` / `Combobox` / `Checkbutton` / `Radiobutton` / `Slider` | `TextField` / `SelectField` / `Checkbox` / `Segmented` / `Slider` | 自绘，统一 32px 高 |
+| `Textbox`（日志） | `LogPanel` | 等宽 11.5px，自动跟随末尾 |
+| `ProgressBar` | `ProgressStrip` | 3px 线 + 百分比 + 停止 |
+| `ScrollPage` | `ScrollView` + `PageShell` | 页头/页脚固定，仅内容滚动 |
+| `Toplevel` + `dialogs.py` | `Modal` | 520/640/720/900 四档，遮罩 + 面板 |
+| `Treeview` | `DataTable` | 虚拟化 + 列宽 + 跨页选择 + 右键 + Tooltip |
+| `Listbox` | `VirtualList` / `ListView` | 拖入文件列表、分组预览 |
 
 ---
 
@@ -195,7 +187,7 @@ rust/
 ├─ Cargo.toml                  # workspace
 ├─ rust-toolchain.toml         # 固定 stable 版本，保证可复现
 ├─ crates/
-│  ├─ ft-core/                 # 领域逻辑：不依赖 UI / Tauri
+│  ├─ ft-core/                 # 领域逻辑：不依赖 UI
 │  │  ├─ src/fsops.rs          # move/copy/unique/two-phase/长路径/原子写
 │  │  ├─ src/naming.rs         # 自然排序、后缀解析、文件名清洗、输出命名
 │  │  ├─ src/plan.rs           # Plan/Step 通用模型、预览结果
@@ -206,14 +198,14 @@ rust/
 │  ├─ ft-image/                # WebP、图片压缩、TXT→图片
 │  ├─ ft-archive/              # zip/rar/7z 加密检测、ReSoBackup
 │  ├─ ft-hashdb/               # SQLite 扫描/检索/合并/比对
-│  ├─ ft-platform-win/         # robocopy、回收站、OEM 代码页、剪贴板、提示音
-│  └─ ft-app/                  # Tauri commands / state / main
+│  ├─ ft-platform-win/         # robocopy、回收站、OEM 代码页、剪贴板、提示音、外部拖放
+│  └─ ft-app/                  # Slint 组件绑定 / 页面模型 / main
 ├─ ui/
-│  ├─ src/shell/               # 导航、页头、状态栏、窗口几何
-│  ├─ src/components/          # 设计系统组件
-│  ├─ src/pages/               # 22 页，一页一目录
-│  ├─ src/ipc/                 # 命令封装、事件类型
-│  └─ src/styles/
+│  ├─ app.slint                # 主窗口、导航、页面切换
+│  ├─ theme.slint              # 设计令牌
+│  ├─ models.slint             # RowData / ColumnSpec / LogLine / Status
+│  ├─ components/              # 导航、输入、按钮、表格、日志、弹窗
+│  └─ pages/                   # 22 页，一页一个 .slint
 ├─ resources/
 │  ├─ bin/mozjpeg/             # v1 sidecar（cjpeg.exe / jpegtran.exe）
 │  └─ fonts/                   # 可选：内置中文字体（TXT→图片兜底）
@@ -225,10 +217,10 @@ rust/
 
 ### 4.2 分层规则
 
-- `ft-core` 只依赖 `std` + 基础库（serde、thiserror、walkdir 等），**不依赖 Tauri、tokio、任何 UI**。
+- `ft-core` 只依赖 `std` + 基础库（serde、thiserror、walkdir 等），**不依赖 Slint、tokio、任何 UI**。
 - `ft-tasks` 依赖 tokio，负责调度；领域 crate 不直接读全局状态，通过参数拿到 `TaskCtx`（取消标记、进度回调、日志回调）。
-- `ft-app` 是唯一接触 Tauri 的 crate：命令参数校验、调用领域函数、把结果转成事件。
-- 前端不直接访问文件系统，也不做业务判断；所有“能不能做、怎么做”在 Rust 侧决定。
+- `ft-app` 是唯一接触 Slint 的 crate：创建组件、绑定模型、注册回调、把任务事件送回 UI 线程。
+- `ui/` 不直接访问文件系统，也不做业务判断；所有“能不能做、怎么做”在 Rust 侧决定。
 - 每个工具统一暴露两个入口：`plan(params) -> Result<Plan>`（纯函数，产出预览）与 `execute(plan, ctx) -> Result<Summary>`（执行）。
 
 ### 4.3 任务引擎
@@ -249,39 +241,41 @@ pub enum TaskEvent {
 }
 
 impl TaskManager {
-    pub fn start(&self, kind: TaskKind, params: Value, tx: Channel<TaskEvent>) -> TaskId;
+    pub fn start(&self, kind: TaskKind, params: Value, sink: Arc<dyn TaskSink>) -> TaskId;
     pub fn cancel(&self, id: TaskId);
 }
 ```
 
+`TaskSink` 是 UI 无关的抽象（`on_event(TaskEvent)`）；`ft-app` 用一个 Slint adapter 实现它，在 `invoke_from_event_loop` 里更新模型/属性。
+
 约束：
 
-- 进度 10 Hz、日志 20 Hz（超出合并）、Items 每 16 ms 一批；避免 IPC 把主线程打满。
+- 进度 10 Hz、日志 20 Hz（超出合并）、Items 每 16 ms 一批；避免把 Slint 事件循环打满。
 - 每个任务一个 `CancellationToken`；所有长循环每 N 项检查一次。
 - 子进程统一登记：FFmpeg / Robocopy 取消时先 `terminate`，超时再 `kill`；用 Windows Job Object 保证子进程树一起结束。
 - 同一类任务限制并发：⑧ 压制 1 个批次、⑨ 合并 1 个、㉑ 每个数据库 1 个、㉒ 1 个；⑪ 音轨提取允许 1–8 个并行（页内配置）。
 - 任务结束必须清理：临时文件、`.part`、未完成的输出、子进程句柄。
 
-### 4.4 IPC 设计
+### 4.4 UI 绑定层（同进程，无 IPC）
 
-命令（Tauri `invoke`）：
+Slint 与 Rust 在同一个进程，没有序列化边界；页面通过属性、回调和模型直接连接。
 
-```text
-start_task(kind, params) -> task_id
-cancel_task(task_id)
-get_config(section) -> Value
-set_config(section, patch) -> ()
-query_page(query) -> Page
-export_csv(query, path) -> ()
-```
+每个页面暴露一组最小接口：
+
+| 类型 | 内容 |
+| --- | --- |
+| 属性 | 表单值、`running`、`progress`、`page-info`、`selected-count` |
+| 回调 | `start-requested` / `preview-requested` / `stop-requested` / `row-toggled(key, checked)` / `page-changed(index)` / `sort-changed(column, ascending)` / `column-resized(index, width)` |
+| 模型 | `rows: [RowData]`（当前页 ≤500）、`logs: [LogLine]` |
 
 要点：
 
-- 事件用 **per-task Channel**（Tauri 2 的 `Channel<T>`），不用全局事件名；前端订阅自己发起的任务，天然隔离。
-- 表格数据**永远分页**：`PageQuery { filter, sort, offset, limit }` → `Page { rows, total, counts }`；筛选与计数在 SQL 里做，前端不拿全量。
-- 选择状态按**稳定键**（如 `rel_path`）保存，不按行号；“全选所有匹配”用一个 `all_matching` 标志 + 后端按条件操作，避免把 10 万个 id 传到前端。
-- 类型共享：Rust 侧用 `ts-rs` 导出 TS 类型，CI 检查生成文件是否最新。
-- 大文本（日志、CSV）不进事件流；日志走节流事件，导出走文件路径。
+- 回调只做参数收集，校验与业务在 Rust；回调内不阻塞 UI，启动任务后立即返回。
+- 表格**永远分页**：Rust 的 `query_page(offset, limit, filter, sort)` 只把当前页塞进 `VecModel`，总条数单独给属性。
+- 选择按**稳定键**（`rel_path` / 文件 id）保存在 Rust，跨页保留；UI 行只显示勾选状态。
+- “全选所有匹配”用一个模式标志 + Rust 按条件操作，不把 10 万个 id 传给 UI。
+- 日志走节流模型；CSV 导出由 Rust 直接写文件，不经过 UI。
+- 类型就是 `.slint` struct；Rust 侧用 `VecModel` / 自定义 `Model`，不需要 TypeScript 生成。
 
 ### 4.5 配置与状态
 
@@ -289,8 +283,8 @@ export_csv(query, path) -> ()
 - 读取时保留未知键：每个分区用 `serde_json::Map` 存原始值，再用 typed view 取已知键，写回时只改对应键。这样新版本读写不会丢掉旧版本/未来版本的设置。
 - 写入：临时文件 + `ReplaceFile`/`rename` 原子替换，进程内加锁；多任务同时保存不互相覆盖。
 - 首次启动迁移旧的 4 个分散 json（与 Python 版逻辑一致）。
-- 窗口几何：继续记录 `window.geometry` / `scale` / `zoomed` / `nav_width`，但 Rust 版写入时按 Tauri 的物理像素换算，保证 Python 版还能读、还能恢复到合理位置。
-- 表列宽：`tables` 分区按表格 key 存 `{列: 宽度}` 与 `key.scale`，与现有配置完全同构。
+- 窗口几何：继续记录 `window.geometry` / `scale` / `zoomed` / `nav_width`，Rust 版按 Slint 逻辑像素写入；保证 Python 版还能读、还能恢复到合理位置。
+- 表列宽：`tables` 分区按表格 key 存 `{列: 宽度}` 与 `key.scale`，与现有配置完全同构；Slint 的列宽拖拽回调负责写回。
 
 ### 4.6 错误与日志
 
@@ -303,7 +297,7 @@ pub struct FtError {
 }
 ```
 
-- 命令统一返回 `Result<T, FtError>`；前端只负责展示，不拼接错误文案。
+- 统一返回 `Result<T, FtError>`；UI 只负责展示，不拼接错误文案。
 - 全局 panic hook 写 `文件工具箱_错误日志.txt`（与现版同名同位置）。
 - `tracing` 分层：`toolbox.log`（运行日志）、`compressor.log`（⑬ 可选）、扫描根的 `scan_log.txt`（㉑，保持现状）。
 - 批量操作的日志必须能定位到具体文件（路径 + 原因），与现有日志字段保持一致。
@@ -332,13 +326,27 @@ CLI 层面约定：业务 crate 里不允许直接调用 `std::fs::rename` / `re
 - 进程：`tokio::process::Command` + Job Object；stdout/stderr 用 `CREATE_NO_WINDOW`（Windows）。
 - 取消：协作式检查 + 子进程终止；不做“强杀线程”。
 
+### 4.9 外部文件拖放（Slint 的硬限制）
+
+Slint 1.17–1.19 的 `DragArea` / `DropArea` 只支持应用内拖放；从资源管理器拖入文件/文件夹，仍依赖上游 winit 的跨应用拖放（尚未合并）。本项目 ①–⑲ 都依赖拖入，必须在 P0 解决：
+
+1. 从 Slint 窗口取得 HWND（`Window::window_handle()` 或平台接口）。
+2. `DragAcceptFiles(hwnd, TRUE)`，子类化 `WndProc` 拦截 `WM_DROPFILES`，并链回原窗口过程。
+3. `DragQueryFileW` 取出路径，区分文件/文件夹，通过 `slint::invoke_from_event_loop` 送回当前页模型。
+4. 若子类化不可行，退回 OLE `IDropTarget`（`windows` crate）或 `drag-rs`。
+5. 若仍失败：所有页面保留“浏览 / 粘贴路径”，拖放区改为“点击选择文件”，功能不缺失但体验降级。
+6. winit 跨应用拖放合并后，删除 Win32 桥接，改用 Slint `DropArea`。
+
+验收：单文件、多文件、文件夹、混合拖入；拖到窗口任意位置都能落入当前页；取消拖放不改变状态；不崩溃、不抢焦点。
+
 ---
 
 ## 5. 依赖替换对照表
 
 | Python | 用途 | Rust 方案 | 风险 / 备注 |
 | --- | --- | --- | --- |
-| `tkinter` / `customtkinter` | UI | Tauri 2 + React 19 + TS 5 + Vite | 需 WebView2；双栈 |
+| `tkinter` / `customtkinter` | UI | Slint 1.19（`.slint` + Rust） | 原生渲染；表格需自研；外部拖放需桥接 |
+| `tkinter.filedialog` | 文件/目录选择 | `rfd` | 原生 Windows 对话框 |
 | `Pillow` 解码 | JPG/PNG/WebP/BMP/TIFF | `image` + `webp` | WebP 编码用 `webp` crate |
 | `Pillow` JPEG 编码 | ⑫⑬ | `jpeg-encoder`（4:4:4）或 `mozjpeg` sidecar | 与 Pillow 输出不可能逐字节一致，按体积/质量验收 |
 | `Pillow` 文字绘制 | ⑯ | `ab_glyph` + `ttf-parser` + `image` | 需支持 `.ttc` 字体集合 |
@@ -350,7 +358,7 @@ CLI 层面约定：业务 crate 里不允许直接调用 `std::fs::rename` / `re
 | `ctypes` Win32 | 系统能力 | `windows` crate | 只开需要的 feature，减小编译 |
 | `subprocess` | 外部程序 | `tokio::process` | 杀进程树用 Job Object |
 | `threading` / `ThreadPoolExecutor` | 并发 | `tokio` + `rayon` | 有界并发 |
-| `queue` + `after` 轮询 | 后台→UI | `Channel` + tokio mpsc | 节流、批量 |
+| `queue` + `after` 轮询 | 后台→UI | `VecModel` + `invoke_from_event_loop` + tokio mpsc | 节流、批量 |
 | `json` | 配置/元数据 | `serde_json` | 保留未知键 |
 | `shutil.move` | 跨卷移动 | `fsops::move_no_overwrite` | 复制+校验+删除 |
 | `winsound` | 提示音 | `windows` `PlaySound` | 异步播放 |
@@ -500,7 +508,7 @@ CLI 层面约定：业务 crate 里不允许直接调用 `std::fs::rename` / `re
 - 未知键原样保留（防止 Rust 版写回时丢掉 Python 版/未来版本的设置）。
 - 原子写入；多任务并发保存串行化。
 - 旧版 4 个分散 json 首次启动自动并入（逻辑同 `config.py`）。
-- 表列宽键名尽量沿用现有 `tables.<key>` 与 `<key>.scale`；若前端表格列 id 变化，映射回旧列名，保证旧配置仍能恢复宽度。
+- 表列宽键名尽量沿用现有 `tables.<key>` 与 `<key>.scale`；若 Slint 表格列 id 变化，映射回旧列名，保证旧配置仍能恢复宽度。
 
 ### 7.2 `filehash.db`
 
@@ -539,7 +547,7 @@ CLI 层面约定：业务 crate 里不允许直接调用 `std::fs::rename` / `re
 
 | 阶段 | 范围 | 主要交付物 | 验收标准 | 人日 | 日历（单人） |
 | --- | --- | --- | --- | --: | --: |
-| P0 骨架 | workspace、Tauri shell、设计系统、TaskManager、Config、错误/日志、打包原型、CI | 能启动、能切页、能跑一个“假任务” | 22 页空壳可导航；配置读写兼容；打包出安装包 | 12 | 2 周 |
+| P0 骨架 | workspace、Slint shell、设计系统、DataTable 基线、外部拖放桥接、TaskManager、Config、错误/日志、打包原型、CI | 能启动、能切页、能跑一个“假任务” | 22 页空壳可导航；表格 500 行可滚动；资源管理器拖入可用；配置读写兼容 | 16 | 3 周 |
 | P1 文件整理 | ①–⑦ | 7 页 + 差分测试 | 7 页验收清单全过 | 18 | 4 周 |
 | P2 文本与文档 | ⑮–⑱ | 4 页 + 编码/字体测试 | 中日韩文本、BOM/CRLF、增量 MD | 16 | 3 周 |
 | P3 图片 | ⑫⑬ | 2 页 + mozjpeg sidecar + DQT | 3000 张性能、分类准确、覆盖提示 | 10 | 2 周 |
@@ -548,7 +556,7 @@ CLI 层面约定：业务 crate 里不允许直接调用 `std::fs::rename` / `re
 | P6 哈希扫描 | ㉑ | 数据层 + 主页面 + 6 个弹窗 | 41.9 万文件 ≤10s、只读零写入、合库规则 | 30 | 6 周 |
 | P7 收尾 | 全量回归、打包、文档、切换 | 发布候选 | 22/22 验收、性能达标、回退演练 | 14 | 3 周 |
 
-合计约 **148 人日**，含 10% 缓冲约 **163 人日**（按每周 5 人日顺序执行约 33 周，≈ 7.5 个月）。两人并行时：P0 后 P1–P3 与 P4/P6 分线，预计 **18–22 周**。
+合计约 **152 人日**，含 10% 缓冲约 **167 人日**（按每周 5 人日顺序执行约 33–34 周，≈ 7.5–8 个月）。两人并行时：P0 后 P1–P3 与 P4/P6 分线，预计 **18–22 周**。
 
 关键路径：P0 → P4（⑧⑨ 共享 probe/命令构建）→ P6（㉑）。㉑ 与其它页无强依赖，越早插入越好；如果只有一个人，建议在 P4 之后立刻做 P6，把 P5 的 ⑲⑳㉒ 作为调剂。
 
@@ -608,9 +616,9 @@ Python 模块可以在无 GUI 环境下 import 并直接调用纯函数。做一
 
 ### 9.4 UI 测试
 
-- Vitest + Testing Library：`DataTable` 跨页选择、列宽持久化、`PathRow` 粘贴识别、`NumberStepper` 边界、`Dialog` 的 Enter/Space/Esc。
-- Playwright / `tauri-driver` 冒烟（可选）：启动、遍历 22 页、控制台无错误、关闭无残留进程。
-- 手工冒烟清单按页维护在 `docs/parity.md`。
+- 用 Slint 的 testing 后端（`slint` 的 `testing` feature）挂载页面组件，模拟点击/键盘，断言属性和回调参数。
+- 截图回归：对 ①⑧⑬㉑ 四张基准页在 1280×840、1024×700、150% DPI 下截图，与设计稿比对（允许 2px 字体度量差异）。
+- 手工冒烟清单按页维护在 `docs/parity.md`；每页至少覆盖空/加载/错误/运行/完成五态。
 
 ### 9.5 性能基准
 
@@ -636,13 +644,15 @@ Python 模块可以在无 GUI 环境下 import 并直接调用纯函数。做一
 
 ## 10. 打包与分发
 
-- **安装包**：`tauri build` → NSIS（per-user，无需管理员）；内置 WebView2 bootstrapper（`downloadBootstrapper` 或 `embedBootstrapper`）。
-- **便携目录**：`tauri build --no-bundle` + 资源目录，拷走即用；配置/日志写在 exe 同级。WebView2 需系统已装（文档写明 Win10 1809+ / Win11 自带）。
+- **构建**：`cargo build --release`；Slint 编译进 exe，无 WebView2、无 Node/TS 构建步骤。
+- **便携目录**：exe + `resources/`（mozjpeg、可选字体）+ `toolbox_config.json`；拷走即用，配置/日志写在 exe 同级。
+- **安装包**：用 `cargo-packager` / Inno Setup 打 per-user 安装包（无需管理员）；本期可不做 MSI。
 - **FFmpeg**：不内置。搜索顺序与现版一致：配置记忆 → exe 同级 → `exe\bin\ffmpeg` → PATH；⑧⑨⑪ 页显示“未找到”与手动指定入口。
 - **mozjpeg**：v1 把 `cjpeg.exe` / `jpegtran.exe` 放 `resources/bin/mozjpeg`；缺失时回退纯 Rust JPEG 编码（质量略低），行为与现版降级一致。
 - **字体**：优先系统 `Microsoft YaHei`；⑯ 默认 `C:/Windows/Fonts/msyh.ttc`，允许用户自选；可内置 Noto Sans SC 作为兜底（约 10 MB，可选）。
-- **体积目标**：便携目录 ≤25 MB（不含 FFmpeg）；安装包 ≤15 MB。对比现版单文件 37 MB。
-- **不做**：自动更新、代码签名（本期）；预留 `tauri-plugin-updater` 接口。
+- **体积目标**：便携目录 ≤25 MB（不含 FFmpeg）；单 exe ≤20 MB。对比现版单文件 37 MB。
+- **许可**：Slint 为 GPLv3 / 免版税 / 商业三选一；个人/开源项目用 GPLv3，闭源分发用免版税许可，分发前按 Slint 条款确认署名要求。
+- **不做**：自动更新、代码签名（本期）；预留更新接口。
 
 ---
 
@@ -650,18 +660,20 @@ Python 模块可以在无 GUI 环境下 import 并直接调用纯函数。做一
 
 | # | 风险 | 概率 | 影响 | 缓解措施 | 触发信号 |
 | :--: | --- | :--: | :--: | --- | --- |
-| R1 | WebView2 缺失/被锁 | 中 | 中 | 安装包装 bootstrapper；启动检测并给中文指引；便携版文档说明 | 用户反馈白屏/启动失败 |
+| R1 | Slint 不支持外部文件拖放 | 高 | 高 | P0 做 Win32 `WM_DROPFILES` 桥接；失败则 OLE/`drag-rs`；再失败保留浏览/粘贴，体验降级 | P0 无法从资源管理器拖入 |
 | R2 | ⑧⑨ FFmpeg 行为偏差（字幕/HDR/DV/VFR） | 高 | 高 | 命令快照矩阵 + 真实样本验收；MediaInfo 字段先验证再删 | 成品抽帧异常、播放器不识别 DV |
 | R3 | ⑳ RSBK 格式不兼容 | 中 | 高 | Python↔Rust 双向恢复测试；矩阵不一致时自实现 | 恢复出乱码/长度不符 |
 | R4 | ㉑ SQLite 行为/性能不达标 | 中 | 高 | 同 schema/pragmas；40 万条基准；`LEFT JOIN` 计划复核 | 扫描慢于 Python、只读产生 `-wal` |
 | R5 | mozjpeg 构建/FFI 失败 | 中 | 中 | v1 用 sidecar，不引入 FFI；v2 再评估 | 打包机缺 nasm/CMake |
 | R6 | 迁移范围蔓延（顺手重构） | 高 | 中 | 锁定“行为等价优先”；每页 DoD；新想法进 backlog | 单页工期超估 50% |
-| R7 | 双技术栈维护成本 | 中 | 中 | `ts-rs` 生成类型；组件库集中在 P0；一人负责 IPC 契约 | 前后端类型漂移 |
+| R7 | Slint 表格需自研，功能/性能不达标 | 中 | 高 | P0 先做 `DataTable` 基线（500 行、列宽、跨页选择）；不达标回退 Tauri | 表格滚动卡顿、列宽/选择做不出 |
 | R8 | 长路径/UNC/权限 | 中 | 中 | `fsops::to_long_path`；样本覆盖 `\\?\`、UNC、中文空格 | 深层目录失败 |
-| R9 | 中文输入/字体渲染 | 低 | 中 | WebView2 原生 IME；字体栈；⑯ 字体可配 | 输入法候选框错位 |
+| R9 | 中文输入/字体/IME 在 Slint 下异常 | 中 | 中 | P0 验证 `TextInput` 中文输入；系统雅黑 + Noto 兜底；⑯ 字体可配 | 候选框错位、缺字 |
 | R10 | 管理员权限下拖放失效 | 已知 | 低 | 文档提示；保留“添加文件/文件夹”按钮 | 用户反馈拖不进 |
 | R11 | 杀软误报 | 中 | 低 | 安装包 + 后续签名；不用单文件自解压 | 下载即被拦截 |
-| R12 | 大表内存/卡顿 | 中 | 中 | 服务端分页、10 万行上限、事件节流 | 前端内存 >500 MB |
+| R12 | 大表内存/卡顿 | 中 | 中 | 当前页 500 行、10 万行上限、事件节流 | UI 内存 >300 MB |
+| R13 | Slint 许可不合规 | 低 | 中 | 分发前确定 GPLv3 或免版税许可，满足署名要求 | 闭源分发未确认许可 |
+| R14 | Slint 版本/API 变化 | 低 | 中 | 固定 1.19，升级按 release notes 逐项回归 | 升级后编译/渲染异常 |
 
 ---
 
@@ -669,14 +681,15 @@ Python 模块可以在无 GUI 环境下 import 并直接调用纯函数。做一
 
 | 编号 | 决策点 | 推荐 | 影响 |
 | :--: | --- | --- | --- |
-| D1 | UI 框架：Tauri 还是纯 Rust egui | **Tauri 2 + React** | 决定技术栈与工期；egui 需多 15–20 人日自研表格 |
+| D1 | UI 框架：Slint / Tauri / egui | **Slint 1.19（已定）**；表格或拖放 P0 失败时回退 Tauri | 决定技术栈与工期 |
 | D2 | Python 版保留多久 | 至少保留 1 个发布周期 + 源码进 `legacy/` | 回退能力 |
-| D3 | 是否要求单 exe / 无 WebView2 | 推荐“安装包 + 便携目录”，接受 WebView2 | D1 可能翻转 |
+| D3 | 是否要求单 exe / 无 WebView2 | Slint 方案可单 exe、无 WebView2；推荐“便携目录 + 安装包” | 分发形态 |
 | D4 | 打包形态 | NSIS 安装包 + 便携 zip | 分发方式 |
 | D5 | mozjpeg：sidecar 还是 FFI | **v1 sidecar，v2 评估 FFI** | 构建复杂度 vs 启动开销 |
 | D6 | MediaInfo：删除还是保留 | **先验证 ffprobe 覆盖，再删除** | ⑧ 的 DV/VFR 判定 |
 | D7 | 是否本期做深色主题 | 不做（保持浅色 1:1） | UI 工期 |
 | D8 | 是否本期做自动更新 | 不做，预留接口 | 发布运维 |
+| D9 | 外部拖放桥接方式 | **先 `WM_DROPFILES`，失败再 OLE/`drag-rs`** | ①–⑲ 的核心入口 |
 
 ---
 
@@ -698,9 +711,9 @@ Python 模块可以在无 GUI 环境下 import 并直接调用纯函数。做一
 
 | 领域 | crate |
 | --- | --- |
-| 桌面壳 | `tauri` 2、`tauri-plugin-dialog`、`tauri-plugin-opener`、`tauri-plugin-single-instance`、`tauri-plugin-log`（或 `tracing`） |
+| UI | `slint` 1.19、`slint-build`、`rfd`（原生文件对话框） |
 | 异步/并发 | `tokio`（rt-multi-thread/process/sync/time）、`rayon`、`tokio-util`（CancellationToken） |
-| 序列化 | `serde`、`serde_json`、`ts-rs` |
+| 序列化 | `serde`、`serde_json` |
 | 错误/日志 | `thiserror`、`tracing`、`tracing-subscriber`、`tracing-appender` |
 | 文件 | `walkdir`、`tempfile`、`dunce`、`fs_extra`（可选） |
 | 数据库 | `rusqlite`（features = bundled） |
@@ -709,15 +722,16 @@ Python 模块可以在无 GUI 环境下 import 并直接调用纯函数。做一
 | 图片 | `image`、`webp`、`jpeg-encoder`、`ab_glyph`、`ttf-parser` |
 | 文本编码 | `chardetng`、`encoding_rs` |
 | 压缩包 | `zip`、`unrar`（可选）、`sevenz-rust2`（可选） |
-| Windows | `windows`（Storage/Shell/Threading/Globalization/Media/Audio） |
-| 测试 | `insta`、`proptest`、`criterion`、`assert_cmd` |
+| Windows | `windows`（Storage/Shell/Threading/Globalization/Media/Audio/UI） |
+| 测试 | `insta`、`proptest`、`criterion`、`assert_cmd`、Slint testing backend |
 
 ## 附录 C：迁移检查清单（开工前）
 
-- [ ] 确认 D1（Tauri）与 D3（WebView2 可接受）
+- [ ] 确认 D1（Slint 1.19）与 D9（外部拖放桥接方案）
+- [ ] 评审 `docs/slint-ui-design.md` 与四张预览图
 - [ ] 冻结 Python 功能（只修 bug），建立 `python-v2.11-final` 基准
 - [ ] 准备 20 个真实视频样本、1000 张图片、1000 个 TXT、一个 40 万文件的扫描根
 - [ ] 采集 Python 版基线数据：各页输出目录树、命令参数、扫描耗时、内存
 - [ ] 建立 `docs/parity.md` 22 页矩阵
-- [ ] 搭好 CI：Windows runner 上 `cargo fmt/clippy/test` + 前端 `tsc/vitest/build`
+- [ ] 搭好 CI：Windows runner 上 `cargo fmt` / `clippy` / `test` / `build`，加 Slint 截图回归
 - [ ] 决定首批 Beta 范围（建议 P0–P3）

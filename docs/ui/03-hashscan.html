@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="base.css">
+</head>
+<body>
+<div class="app">
+  <script src="nav.js"></script>
+  <script>renderNav("硬盘哈希扫描");</script>
+
+  <main class="main">
+    <div class="page-head">
+      <div>
+        <div class="page-title">硬盘哈希扫描</div>
+        <div class="page-sub">为目录建立文件指纹库，快速找出新增、变更与缺失文件。只读模式不写数据库。</div>
+      </div>
+      <div class="head-actions">
+        <div class="status" style="margin-right:8px"><span class="dot ok"></span><span class="caption">数据库 419,232 条 · 只读</span></div>
+        <button class="btn btn-ghost">管理目录</button>
+      </div>
+    </div>
+    <div class="rule"></div>
+
+    <div class="flex" style="gap:8px;margin-bottom:12px">
+      <div class="select" style="width:260px">D:\资料库<span class="chev">⌄</span></div>
+      <div class="select" style="width:150px">快速建档<span class="chev">⌄</span></div>
+      <div class="field" style="flex:1;min-width:200px"><span class="placeholder">搜索路径、文件名或哈希</span><span class="trail">⌕</span></div>
+      <div class="select" style="width:120px">全部状态<span class="chev">⌄</span></div>
+      <button class="btn btn-primary">开始扫描</button>
+    </div>
+
+    <div class="stats">
+      <span class="status"><span class="dot ok"></span>新增 <b style="font-weight:500;color:var(--ink)">128</b></span>
+      <span class="status"><span class="dot warn"></span>变更 <b style="font-weight:500;color:var(--ink)">32</b></span>
+      <span class="status"><span class="dot bad"></span>缺失 <b style="font-weight:500;color:var(--ink)">5</b></span>
+      <span class="status"><span class="dot idle"></span>未变 <b style="font-weight:500;color:var(--ink)">419,067</b></span>
+      <span style="flex:1"></span>
+      <span>上次扫描 2026-11-26 22:14 · 用时 16.6 秒</span>
+    </div>
+
+    <div class="table">
+      <div class="th" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div>文件路径</div><div style="text-align:right">大小</div><div>修改时间</div><div>哈希</div><div>状态</div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box checked"></span></div>
+        <div class="cell">2024\项目\预算\2024 年度预算.xlsx</div><div class="cell num" style="text-align:right">2.4 MB</div><div class="cell num">2025-03-14 10:22</div><div class="cell mono">a1b2c3d4</div>
+        <div><span class="status" style="color:var(--success)"><span class="dot ok"></span>新增</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">2025\照片\IMG_0421.JPG</div><div class="cell num" style="text-align:right">3.1 MB</div><div class="cell num">2025-08-02 18:41</div><div class="cell mono">7f2a9c31</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>未变</span></div>
+      </div>
+      <div class="tr selected" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box checked"></span></div>
+        <div class="cell">2025\视频\2025 年会.mp4</div><div class="cell num" style="text-align:right">5.8 GB</div><div class="cell num">2026-01-12 09:03</div><div class="cell mono">e91f0a2c</div>
+        <div><span class="status" style="color:var(--warn)"><span class="dot warn"></span>变更 · 大小 +2.25 MB</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">2026\文档\会议纪要.docx</div><div class="cell num" style="text-align:right">48 KB</div><div class="cell num">2026-03-08 14:20</div><div class="cell mono">0c4d8e11</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>未变</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">备份\旧照片\DSC_0032.JPG</div><div class="cell num" style="text-align:right">4.2 MB</div><div class="cell num">2024-11-20 11:07</div><div class="cell mono">55aa90fe</div>
+        <div><span class="status" style="color:var(--danger)"><span class="dot bad"></span>缺失</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">代码\fileTools\README.md</div><div class="cell num" style="text-align:right">76 KB</div><div class="cell num">2026-11-26 21:44</div><div class="cell mono">9b3c2210</div>
+        <div><span class="status" style="color:var(--warn)"><span class="dot warn"></span>变更 · 时间 +1 天</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">音频\录音_2026-09-18.m4a</div><div class="cell num" style="text-align:right">12.8 MB</div><div class="cell num">2025-09-18 20:12</div><div class="cell mono">31fe77a0</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>未变</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">设计\海报 final.psd</div><div class="cell num" style="text-align:right">148 MB</div><div class="cell num">2026-02-11 16:55</div><div class="cell mono">cd19b3e2</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>未变</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">下载\安装包.exe</div><div class="cell num" style="text-align:right">64 MB</div><div class="cell num">2026-10-01 08:30</div><div class="cell mono">77e0a1c9</div>
+        <div><span class="status" style="color:var(--success)"><span class="dot ok"></span>新增</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">资料\扫描件\合同 2025.pdf</div><div class="cell num" style="text-align:right">8.6 MB</div><div class="cell num">2025-12-30 13:18</div><div class="cell mono">2b9d44f1</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>未变</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">临时\截图 2026-11-26.png</div><div class="cell num" style="text-align:right">1.2 MB</div><div class="cell num">2026-11-26 22:10</div><div class="cell mono">e0c7d5a3</div>
+        <div><span class="status" style="color:var(--success)"><span class="dot ok"></span>新增</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">资料\电子书\Rust 程序设计.pdf</div><div class="cell num" style="text-align:right">24 MB</div><div class="cell num">2026-05-19 10:06</div><div class="cell mono">6c2f8b0d</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>未变</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">照片\2026-11\IMG_1180.HEIC</div><div class="cell num" style="text-align:right">2.8 MB</div><div class="cell num">2026-11-26 19:32</div><div class="cell mono">4d8e1a77</div>
+        <div><span class="status" style="color:var(--success)"><span class="dot ok"></span>新增</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 78px 118px 100px 150px">
+        <div><span class="box"></span></div>
+        <div class="cell">归档\2023\年报.7z</div><div class="cell num" style="text-align:right">512 MB</div><div class="cell num">2024-01-08 09:12</div><div class="cell mono">f3a2c6e8</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>未变</span></div>
+      </div>
+      <div class="pager">
+        <span>1–500 / 419,232 · 已选 2 项</span>
+        <div class="pager-btns">
+          <span class="pg-btn">‹</span>
+          <span class="pg-btn active">1</span>
+          <span class="pg-btn">2</span>
+          <span class="pg-btn">3</span>
+          <span style="color:var(--faint)">…</span>
+          <span class="pg-btn">839</span>
+          <span class="pg-btn">›</span>
+          <span style="margin-left:8px;color:var(--text-2)">每页 500</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <div class="footer-hint">扫描只读取文件元数据，不修改任何文件；差异写回前会二次确认。</div>
+      <div class="footer-actions">
+        <button class="btn btn-ghost">导出 CSV</button>
+        <button class="btn btn-secondary">查重</button>
+        <button class="btn btn-secondary">镜像比对</button>
+      </div>
+    </div>
+  </main>
+</div>
+</body>
+</html>

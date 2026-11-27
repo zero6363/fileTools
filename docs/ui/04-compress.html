@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="base.css">
+</head>
+<body>
+<div class="app">
+  <script src="nav.js"></script>
+  <script>renderNav("图片压缩");</script>
+
+  <main class="main">
+    <div class="page-head">
+      <div>
+        <div class="page-title">图片压缩</div>
+        <div class="page-sub">使用 mozjpeg 压缩 JPG / PNG / WebP，保留 EXIF 与目录结构。</div>
+      </div>
+      <div class="head-actions">
+        <div class="status" style="margin-right:8px"><span class="dot ok"></span><span class="caption">mozjpeg 就绪</span></div>
+        <button class="btn btn-ghost">输出设置</button>
+      </div>
+    </div>
+    <div class="rule"></div>
+
+    <div class="table">
+      <div class="table-toolbar">
+        <div class="chips">
+          <div class="chip active">全部 <b>3,000</b></div>
+          <div class="chip">压缩成功 <b>1,240</b></div>
+          <div class="chip">变大 <b>12</b></div>
+          <div class="chip">跳过 <b>8</b></div>
+        </div>
+        <div class="toolbar-spacer"></div>
+        <div class="field" style="width:190px;height:28px"><span class="placeholder">搜索文件名</span><span class="trail">⌕</span></div>
+        <button class="btn btn-secondary btn-sm">添加图片</button>
+      </div>
+      <div class="th" style="grid-template-columns:32px 1fr 108px 82px 82px 58px 108px">
+        <div><span class="box"></span></div>
+        <div>文件名</div><div>尺寸</div><div style="text-align:right">原大小</div><div style="text-align:right">压缩后</div><div>质量</div><div>状态</div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 108px 82px 82px 58px 108px">
+        <div><span class="box checked"></span></div>
+        <div class="cell">2026-10\IMG_2041.JPG</div><div class="cell num">4032×3024</div><div class="cell num" style="text-align:right">6.4 MB</div><div class="cell num" style="text-align:right">3.9 MB</div><div class="cell num">82</div>
+        <div><span class="status" style="color:var(--success)"><span class="dot ok"></span>压缩成功</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 108px 82px 82px 58px 108px">
+        <div><span class="box checked"></span></div>
+        <div class="cell">2026-10\IMG_2042.JPG</div><div class="cell num">4032×3024</div><div class="cell num" style="text-align:right">5.8 MB</div><div class="cell num" style="text-align:right">3.4 MB</div><div class="cell num">80</div>
+        <div><span class="status" style="color:var(--success)"><span class="dot ok"></span>压缩成功</span></div>
+      </div>
+      <div class="tr selected" style="grid-template-columns:32px 1fr 108px 82px 82px 58px 108px">
+        <div><span class="box checked"></span></div>
+        <div class="cell">2026-10\IMG_2043.JPG</div><div class="cell num">4032×3024</div><div class="cell num" style="text-align:right">7.1 MB</div><div class="cell num" style="text-align:right">4.6 MB</div><div class="cell num">84</div>
+        <div><span class="status" style="color:var(--success)"><span class="dot ok"></span>压缩成功</span></div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 108px 82px 82px 58px 108px">
+        <div><span class="box"></span></div>
+        <div class="cell">2026-10\IMG_2044.JPG</div><div class="cell num">4032×3024</div><div class="cell num" style="text-align:right">4.2 MB</div><div class="cell num" style="text-align:right">4.3 MB</div><div class="cell num">90</div>
+        <div><span class="status" style="color:var(--warn)"><span class="dot warn"></span>变大 · 跳过</span></div>
+      </div>
+      <div class="tr muted" style="grid-template-columns:32px 1fr 108px 82px 82px 58px 108px">
+        <div><span class="box"></span></div>
+        <div class="cell">2026-10\屏幕截图.png</div><div class="cell num">1920×1080</div><div class="cell num" style="text-align:right">1.1 MB</div><div class="cell num" style="text-align:right">—</div><div class="cell num">—</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>跳过 · 非 JPEG</span></div>
+      </div>
+      <div class="tr muted" style="grid-template-columns:32px 1fr 108px 82px 82px 58px 108px">
+        <div><span class="box"></span></div>
+        <div class="cell">2026-10\动画.gif</div><div class="cell num">800×600</div><div class="cell num" style="text-align:right">12.4 MB</div><div class="cell num" style="text-align:right">—</div><div class="cell num">—</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>跳过 · 动图</span></div>
+      </div>
+    </div>
+
+    <div class="log" style="margin-top:12px">
+      <div class="log-head">
+        <div class="flex"><span>运行日志</span><span class="count">8 条</span></div>
+        <div class="flex" style="color:var(--faint);font-size:11px">收起 ⌃</div>
+      </div>
+      <div class="log-body">
+        <div><span class="t">21:04:12</span>导入 3,000 张图片 · 估算质量用时 2.6 秒</div>
+        <div><span class="t">21:04:13</span>分类：可压缩 2,980 · 动图 8 · 只读 4 · 解析失败 8</div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <div class="footer-hint">覆盖模式会直接替换原图 · 建议先备份或用“原路径重命名”</div>
+      <div class="footer-actions">
+        <button class="btn btn-secondary">预览</button>
+        <button class="btn btn-primary">开始压缩</button>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div class="overlay">
+  <div class="dialog">
+    <div class="dialog-title">覆盖原图？</div>
+    <div class="dialog-body">
+      将对 <b>2,847 张图片</b> 执行压缩，并直接替换原图。压缩后画质不可恢复，原文件不会进入回收站。
+      <div style="margin-top:10px;padding:10px 12px;background:var(--accent-soft);border-radius:6px;color:var(--accent-ink);font-size:12px">
+        预计节省 1.86 GB · 平均缩小 32%
+      </div>
+      <label class="check" style="margin-top:12px"><span class="box"></span>我已了解，本次不再提示</label>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn btn-secondary">取消</button>
+      <button class="btn btn-danger">继续压缩</button>
+    </div>
+  </div>
+</div>
+</body>
+</html>

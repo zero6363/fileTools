@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="base.css">
+</head>
+<body>
+<div class="app">
+  <script src="nav.js"></script>
+  <script>renderNav("视频常用压制");</script>
+
+  <main class="main">
+    <div class="page-head">
+      <div>
+        <div class="page-title">视频常用压制</div>
+        <div class="page-sub">H.265 / AV1 批量压制，自动选择 NVENC、QSV 或软编；支持硬烧字幕。</div>
+      </div>
+      <div class="head-actions">
+        <div class="status" style="margin-right:8px"><span class="dot ok"></span><span class="caption">FFmpeg 7.1 · NVENC</span></div>
+        <button class="btn btn-ghost">设置</button>
+      </div>
+    </div>
+    <div class="rule"></div>
+
+    <div class="section">
+      <div class="section-head"><div class="section-title">压制设置</div><div class="section-note">修改后仅影响本次任务</div></div>
+      <div class="row">
+        <div class="row-label">编码</div>
+        <div class="flex">
+          <div class="seg"><div class="seg-item">AV1</div><div class="seg-item active">H.265</div></div>
+          <div style="width:18px"></div>
+          <div class="seg"><div class="seg-item">640p</div><div class="seg-item active">原分辨率</div><div class="seg-item">转封装</div></div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-label">质量</div>
+        <div class="flex">
+          <div class="slider"><div class="track"><i></i><span class="thumb"></span></div><span class="value">24</span></div>
+          <span class="row-hint">CRF 越小越清晰，24 适合家庭录像</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-label">输出目录</div>
+        <div class="flex">
+          <div class="field" style="width:280px">D:\压制输出</div>
+          <button class="btn btn-secondary btn-sm">浏览</button>
+          <span style="width:8px"></span>
+          <label class="check"><span class="box checked"></span>硬烧字幕</label>
+          <label class="check"><span class="box checked"></span>完成后归档</label>
+        </div>
+      </div>
+    </div>
+
+    <div class="progress-strip">
+      <div class="progress-main">
+        <div class="progress-title">
+          <span>正在压制 <b style="font-weight:500">2 / 8</b> · 2026-10 家庭录像_02.mp4</span>
+          <span class="pct">42%</span>
+        </div>
+        <div class="bar"><i></i></div>
+      </div>
+      <div class="caption" style="white-space:nowrap">0.8× 实时 · 剩余 12 分钟</div>
+      <button class="btn btn-secondary btn-sm">停止</button>
+    </div>
+
+    <div class="table">
+      <div class="table-toolbar">
+        <div class="toolbar-info"><b>8</b> 个视频 · <b>2</b> 个待处理 · 1 个失败</div>
+        <div class="toolbar-spacer"></div>
+        <div class="field" style="width:200px;height:28px"><span class="placeholder">搜索文件名</span><span class="trail">⌕</span></div>
+        <button class="btn btn-ghost btn-sm">添加视频</button>
+        <button class="btn btn-ghost btn-sm">清空</button>
+      </div>
+      <div class="th" style="grid-template-columns:32px 1fr 74px 92px 76px 110px 78px">
+        <div><span class="box"></span></div>
+        <div>文件名</div><div>时长</div><div>分辨率</div><div>编码</div><div>状态</div><div style="text-align:right">大小</div>
+      </div>
+      <div class="tr selected" style="grid-template-columns:32px 1fr 74px 92px 76px 110px 78px">
+        <div><span class="box checked"></span></div>
+        <div class="cell">2026-10 家庭录像_01.mp4</div><div class="cell num">00:42:18</div><div class="cell num">1920×1080</div><div class="cell">H.265</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>等待</span></div><div class="cell num" style="text-align:right">1.86 GB</div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 74px 92px 76px 110px 78px">
+        <div><span class="box checked"></span></div>
+        <div class="cell">2026-10 家庭录像_02.mp4</div><div class="cell num">00:38:05</div><div class="cell num">1920×1080</div><div class="cell">H.265</div>
+        <div><span class="status" style="color:var(--accent-ink)"><span class="dot run"></span>压制中 42%</span></div><div class="cell num" style="text-align:right">1.62 GB</div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 74px 92px 76px 110px 78px">
+        <div><span class="box checked"></span></div>
+        <div class="cell">2026-10 家庭录像_03.mp4</div><div class="cell num">00:51:22</div><div class="cell num">1920×1080</div><div class="cell">H.265</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>等待</span></div><div class="cell num" style="text-align:right">2.14 GB</div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 74px 92px 76px 110px 78px">
+        <div><span class="box"></span></div>
+        <div class="cell">2026-10 家庭录像_04.mp4</div><div class="cell num">00:29:44</div><div class="cell num">1280×720</div><div class="cell">H.265</div>
+        <div><span class="status" style="color:var(--success)"><span class="dot ok"></span>完成</span></div><div class="cell num" style="text-align:right">860 MB</div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 74px 92px 76px 110px 78px">
+        <div><span class="box"></span></div>
+        <div class="cell">2026-10 家庭录像_05.mp4</div><div class="cell num">01:02:10</div><div class="cell num">1920×1080</div><div class="cell">H.265</div>
+        <div><span class="status" style="color:var(--danger)"><span class="dot bad"></span>失败 · 字幕轨异常</span></div><div class="cell num" style="text-align:right">2.48 GB</div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 74px 92px 76px 110px 78px">
+        <div><span class="box"></span></div>
+        <div class="cell">2026-10 家庭录像_06.mp4</div><div class="cell num">00:33:12</div><div class="cell num">1920×1080</div><div class="cell">H.265</div>
+        <div><span class="status" style="color:var(--success)"><span class="dot ok"></span>完成</span></div><div class="cell num" style="text-align:right">1.21 GB</div>
+      </div>
+      <div class="tr" style="grid-template-columns:32px 1fr 74px 92px 76px 110px 78px">
+        <div><span class="box"></span></div>
+        <div class="cell">2026-10 家庭录像_07.mp4</div><div class="cell num">00:45:39</div><div class="cell num">1920×1080</div><div class="cell">H.265</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>等待</span></div><div class="cell num" style="text-align:right">1.94 GB</div>
+      </div>
+      <div class="tr muted" style="grid-template-columns:32px 1fr 74px 92px 76px 110px 78px">
+        <div><span class="box"></span></div>
+        <div class="cell">2026-10 家庭录像_08.mp4</div><div class="cell num">00:27:08</div><div class="cell num">1280×720</div><div class="cell">H.265</div>
+        <div><span class="status dot idle-text"><span class="dot idle"></span>跳过 · 已存在成品</span></div><div class="cell num" style="text-align:right">780 MB</div>
+      </div>
+    </div>
+
+    <div class="log" style="margin-top:12px">
+      <div class="log-head">
+        <div class="flex"><span>运行日志</span><span class="count">12 条</span></div>
+        <div class="flex" style="color:var(--faint);font-size:11px">收起 ⌃</div>
+      </div>
+      <div class="log-body">
+        <div><span class="t">09:21:08</span>检测到硬件编码器：NVIDIA NVENC（H.265 / AV1）</div>
+        <div><span class="t">09:21:08</span>字幕：已加载外挂 2026-10 家庭录像_02.zh.srt，转 ASS 硬烧</div>
+        <div><span class="t">09:21:09</span>输出：D:\压制输出\2026-10 家庭录像_02.crf24.mp4</div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <div class="footer-hint">输出 原分辨率 · CRF 24 · H.265 (NVENC) · 预计剩余 12 分钟</div>
+      <div class="footer-actions">
+        <button class="btn btn-secondary">停止</button>
+        <button class="btn btn-primary">开始压制</button>
+      </div>
+    </div>
+  </main>
+</div>
+</body>
+</html>
