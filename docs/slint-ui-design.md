@@ -1,11 +1,12 @@
 # 文件工具箱 · Slint UI 设计方案（简约版）
 
-> 版本：v1.1（2026-11-27）
+> 版本：v1.2（2026-11-27）
 > 技术栈：Slint 1.19 + Rust（Windows 10/11）
 > 分支：`feat/rust-migration`
 > 配套：`docs/rust-migration-plan.md`、`docs/parity.md`
 > 状态：视觉与交互设计稿，未开始写 `.slint` 代码
-> v1.1 修订：整体提升文字、表头、边框对比度与字号，解决首版“颜色字体偏浅”的问题；四张预览图已重渲染。
+> v1.1 修订：整体提升文字、表头、边框对比度与字号，解决首版“颜色字体偏浅”的问题。
+> v1.2 修订：按 #ps8 蓝紫色系重做配色（蓝紫 `#4655B8` + 冷灰底），保持 v1.1 的对比度标准；四张预览图已重渲染。
 
 ---
 
@@ -14,7 +15,7 @@
 保留现有 22 个工具的信息架构和操作流程，只做视觉上的减法：
 
 - **白底、黑字、一条细线分组**，不用卡片、不用阴影、不用彩色大色块。
-- **只保留一个强调色**（深蓝 `#2C74B8`）：主按钮、选中行、进度、当前导航项。状态只用小圆点 + 文字，不用彩色胶囊。
+- **只保留一个强调色**（蓝紫 `#4655B8`）：主按钮、选中行、进度、当前导航项。状态只用小圆点 + 文字，不用彩色胶囊。
 - **控件 32px、表格行 36px、页面留白 28/40px**，密度适中，中文不挤。
 - **左侧 236px 导航 + 页头 + 内容 + 底部固定操作栏**，22 页共用一套骨架。
 - 交互不重做：字段顺序、默认值、按钮文案、日志内容按现有版本 1:1 复刻。
@@ -48,30 +49,33 @@
 | 令牌 | 值 | 用途 |
 | --- | --- | --- |
 | `bg` | `#FFFFFF` | 主背景 |
-| `nav-bg` | `#F7F9FC` | 左侧导航 |
-| `surface-subtle` | `#F3F6FA` | 表头、日志头 |
-| `hover` | `#EFF5FB` | 行/按钮悬停 |
-| `selected` | `#E9F3FB` | 表格选中行 |
-| `accent-soft` | `#E8F2FB` | 当前导航、选中标签、信息条 |
-| `accent` | `#2C74B8` | 主按钮、进度、当前导航竖线 |
-| `accent-ink` | `#195A92` | 强调色文字（链接、当前项） |
-| `ink` | `#111827` | 页面标题、关键数字 |
-| `text` | `#1F2937` | 正文、表格内容 |
-| `text-2` | `#344054` | 表单标签、次级正文 |
-| `text-3` | `#475467` | 按钮文字、表头、数值 |
-| `muted` | `#4B5565` | 说明、辅助信息 |
-| `faint` | `#667085` | 占位、时间戳、弱提示（最低对比档） |
-| `line` | `#D5DCE5` | 分组线、表格外框 |
-| `line-soft` | `#E4E9EF` | 表格行分隔、输入框内分隔 |
-| `success` | `#146C3A` | 完成、新增、就绪 |
-| `warning` | `#8A5300` | 变更、变大、跳过 |
-| `danger` | `#A93226` | 失败、缺失、破坏性操作 |
+| `nav-bg` | `#F7F8FC` | 左侧导航 |
+| `surface-subtle` | `#F2F4FA` | 表头、日志头 |
+| `hover` | `#EFF2FB` | 行/按钮悬停 |
+| `selected` | `#E8ECF9` | 表格选中行 |
+| `accent-soft` | `#ECEFFB` | 当前导航、选中标签、信息条 |
+| `accent` | `#4655B8` | 主按钮、进度、当前导航竖线 |
+| `accent-ink` | `#333E97` | 强调色文字（链接、当前项） |
+| `ink` | `#171A2B` | 页面标题、关键数字 |
+| `text` | `#232838` | 正文、表格内容 |
+| `text-2` | `#363D53` | 表单标签、次级正文 |
+| `text-3` | `#4A546C` | 按钮文字、表头、数值 |
+| `muted` | `#4F5870` | 说明、辅助信息 |
+| `faint` | `#687188` | 占位、时间戳、弱提示（最低对比档） |
+| `line` | `#D6DAE7` | 分组线、表格外框 |
+| `line-soft` | `#E6E9F2` | 表格行分隔、输入框内分隔 |
+| `success` | `#1D6B46` | 完成、新增、就绪 |
+| `warning` | `#8A5A12` | 变更、变大、跳过 |
+| `danger` | `#A33A3A` | 失败、缺失、破坏性操作 |
+
+配色来源：参考[配色卡 #ps8 蓝紫色](https://www.peiseka.com/webpeise.html#ps8)的三色关系（深靛 `#333366`、蓝紫 `#6666CC`、雾蓝 `#CCCCFF`），以深靛为暗端、蓝紫为亮端，取 `#4655B8` 作按钮主色，再折算成低饱和 UI 色阶。
 
 规则：
 
 - 一屏内蓝色面积不超过 5%；不使用渐变；标题用 `ink`，不用纯黑 `#000` 做大面积文字。
+- 深靛蓝 `accent` 是唯一强调色，不再混用亮蓝；钢蓝只通过 `accent-soft` / `selected` / `hover` 做冷色底。
 - 文字对比度按 WCAG AA 控制：正文/标签 ≥ 7:1，辅助 ≥ 4.5:1，**不用浅灰做正文**；`faint` 只用于时间戳、占位等非关键信息。
-- 按钮白字压在 `accent` 上约 4.9:1；强调文字用 `accent-ink`（约 7:1），不用 `accent` 直接写小字。
+- 按钮白字压在 `accent` 上约 6.5:1；强调文字用 `accent-ink`（约 9.2:1），对比度仍高于 AA 要求。
 
 ### 2.2 字体
 
@@ -102,23 +106,24 @@
 | 页脚操作栏 | 58 |
 | 圆角 | 4（标签）/ 6（控件）/ 8（面板、表格）/ 10（弹窗） |
 | 描边 | 1px，`line` / `line-soft` |
-| 焦点环 | 3px `rgba(44,116,184,.12)` + 1px `accent` |
+| 焦点环 | 3px `rgba(61,79,145,.14)` + 1px `accent` |
 | 动效 | 120ms ease-out（悬停、选中）；弹窗 160ms 淡入 |
 
-### 2.4 对比度基线（v1.1 修订）
+### 2.4 对比度基线（v1.2）
 
-首版整体偏浅，v1.1 按“正文清楚、辅助可读、弱化不抢”的原则重新定值：
+v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同一对比标准：
 
-| 项 | v1 | v1.1 | 说明 |
-| --- | --- | --- | --- |
-| 正文/表格内容 | 12.5–13px，`#3D4755` | 13.5px，`#1F2937` | 白底对比约 14:1 |
-| 表单标签 | 12.5px，`#5B6675` | 13px / 500，`#344054` | 对比约 10:1 |
-| 辅助说明 | 11.5px，`#7C8696` | 12px，`#4B5565` | 对比约 7.5:1 |
-| 弱化/时间戳 | 11px，`#9AA4B2` | 11.5–12px，`#667085` | 对比约 5:1，只用于非关键信息 |
-| 表头 | 11.5px，`#6B7686` | 12px / 600，`#475467` | 加粗 + 深色，快速扫读 |
-| 表格分隔线 | `#EFF2F5` | `#E4E9EF` | 行边界可见但不抢 |
-| 外框/分组线 | `#E7EAEE` | `#D5DCE5` | 1px 线在 100%–150% DPI 下可见 |
-| 强调蓝 | `#3B8ED0` | `#2C74B8` | 白字按钮约 4.9:1 |
+| 项 | 当前值 | 白底对比 |
+| --- | --- | --- |
+| 正文/表格内容 | 13.5px，`#232838` | 约 14.7:1 |
+| 表单标签 | 13px / 500，`#363D53` | 约 10.8:1 |
+| 辅助说明 | 12px，`#4F5870` | 约 7.1:1 |
+| 弱化/时间戳 | 11.5–12px，`#687188` | 约 4.9:1，只用于非关键信息 |
+| 表头 | 12px / 600，`#4A546C` | 约 7.7:1 |
+| 表格分隔线 | `#E6E9F2` | 行边界可见但不抢 |
+| 外框/分组线 | `#D6DAE7` | 1px 线在 100%–150% DPI 下可见 |
+| 强调色 | `#4655B8` | 白字按钮约 6.5:1 |
+| 强调文字 | `#333E97` | 约 9.2:1 |
 
 约束：正文与标签 ≥ 7:1；辅助 ≥ 4.5:1；不使用 12px 以下浅灰承载正文。
 
@@ -126,7 +131,7 @@
 
 只有两类浮层允许阴影：
 
-- 弹窗：`0 18px 48px rgba(22,24,29,.16)`，配 1px `#C9D2DC` 描边。
+- 弹窗：`0 18px 48px rgba(22,24,29,.16)`，配 1px `#C9CFE0` 描边。
 - 下拉/菜单：`0 8px 24px rgba(22,24,29,.12)`。
 
 表格、表单、日志一律不用阴影。
@@ -480,18 +485,19 @@ ui/
 ```slint
 export global Theme {
     out property <color> bg: #ffffff;
-    out property <color> nav-bg: #f7f9fc;
-    out property <color> ink: #111827;
-    out property <color> text: #1f2937;
-    out property <color> text-2: #344054;
-    out property <color> text-3: #475467;
-    out property <color> muted: #4b5565;
-    out property <color> faint: #667085;
-    out property <color> line: #d5dce5;
-    out property <color> line-soft: #e4e9ef;
-    out property <color> accent: #2c74b8;
-    out property <color> accent-ink: #195a92;
-    out property <color> accent-soft: #e8f2fb;
+    out property <color> nav-bg: #f7f8fc;
+    out property <color> ink: #171a2b;
+    out property <color> text: #232838;
+    out property <color> text-2: #363d53;
+    out property <color> text-3: #4a546c;
+    out property <color> muted: #4f5870;
+    out property <color> faint: #687188;
+    out property <color> line: #d6dae7;
+    out property <color> line-soft: #e6e9f2;
+    out property <color> accent: #4655b8;
+    out property <color> accent-ink: #333e97;
+    out property <color> accent-soft: #eceffb;
+    out property <color> selected: #e8ecf9;
     out property <length> control-height: 32px;
     out property <length> row-height: 36px;
     out property <length> radius: 6px;
