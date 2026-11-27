@@ -1,0 +1,261 @@
+import { Theme } from "../theme.slint";
+import { NavEntry } from "../models.slint";
+import { ScrollView } from "std-widgets.slint";
+
+component NavItem inherits Rectangle {
+    in property <string> num: "";
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 28px;
+    background: root.active
+        ? Theme.accent-soft
+        : (touch.has-hover ? Theme.hover : transparent);
+
+    Rectangle {
+        visible: root.active;
+        width: 2px;
+        height: parent.height;
+        background: Theme.accent;
+    }
+
+    Text {
+        x: 20px;
+        width: 16px;
+        height: parent.height;
+        text: root.num;
+        font-size: 11px;
+        font-weight: 500;
+        color: root.active ? Theme.accent-ink : Theme.muted;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: 40px;
+        width: parent.width - 54px;
+        height: parent.height;
+        text: root.label;
+        font-size: 13px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? #1b2140 : Theme.text-3;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component NavGroup inherits VerticalLayout {
+    in property <string> title: "";
+    in property <[NavEntry]> entries: [];
+    in property <int> current: 0;
+    callback navigate(int);
+
+    spacing: 0px;
+
+    Rectangle {
+        height: 9px;
+        background: transparent;
+    }
+
+    Text {
+        height: 14px;
+        x: 20px;
+        width: parent.width - 34px;
+        text: root.title;
+        font-size: 11px;
+        font-weight: 500;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+
+    Rectangle {
+        height: 3px;
+        background: transparent;
+    }
+
+    for entry in root.entries : NavItem {
+        num: entry.num;
+        label: entry.label;
+        active: root.current == entry.page;
+        clicked => {
+            root.navigate(entry.page);
+        }
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    in property <[NavEntry]> organize: [];
+    in property <[NavEntry]> media: [];
+    in property <[NavEntry]> image: [];
+    in property <[NavEntry]> text: [];
+    in property <[NavEntry]> backup: [];
+    in-out property <int> current-page: 0;
+    callback navigate(int);
+
+    width: Theme.nav-width;
+    background: Theme.nav-bg;
+
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.line;
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+
+        Rectangle {
+            height: 62px;
+            background: transparent;
+
+            Rectangle {
+                x: 20px;
+                y: 18px;
+                width: 26px;
+                height: 26px;
+                border-radius: 4px;
+                background: Theme.accent-soft;
+
+                Text {
+                    text: "文";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.accent-ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                x: 54px;
+                y: 19px;
+                width: parent.width - 70px;
+                height: 18px;
+                text: "文件工具箱";
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.ink;
+                vertical-alignment: center;
+            }
+
+            Text {
+                x: 54px;
+                y: 37px;
+                width: parent.width - 70px;
+                height: 14px;
+                text: "v3 · Rust";
+                font-size: 11px;
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: Theme.nav-width - 1px;
+            content-height: nav-list.preferred-height;
+            vertical-scrollbar-policy: root.height < 856px ? as-needed : always-off;
+
+            nav-list := VerticalLayout {
+                width: Theme.nav-width - 1px;
+                spacing: 0px;
+
+                NavGroup {
+                    title: "文件整理";
+                    entries: root.organize;
+                    current: root.current-page;
+                    navigate(page) => {
+                        root.navigate(page);
+                    }
+                }
+
+                NavGroup {
+                    title: "媒体处理";
+                    entries: root.media;
+                    current: root.current-page;
+                    navigate(page) => {
+                        root.navigate(page);
+                    }
+                }
+
+                NavGroup {
+                    title: "图片";
+                    entries: root.image;
+                    current: root.current-page;
+                    navigate(page) => {
+                        root.navigate(page);
+                    }
+                }
+
+                NavGroup {
+                    title: "文本";
+                    entries: root.text;
+                    current: root.current-page;
+                    navigate(page) => {
+                        root.navigate(page);
+                    }
+                }
+
+                NavGroup {
+                    title: "校验与备份";
+                    entries: root.backup;
+                    current: root.current-page;
+                    navigate(page) => {
+                        root.navigate(page);
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 48px;
+            background: transparent;
+
+            Rectangle {
+                y: 0px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.line;
+            }
+
+            Rectangle {
+                x: 20px;
+                y: 21px;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.success;
+            }
+
+            Text {
+                x: 32px;
+                y: 14px;
+                width: parent.width - 90px;
+                height: 20px;
+                text: "FFmpeg 就绪";
+                font-size: 11.5px;
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+
+            Text {
+                x: parent.width - 52px;
+                y: 14px;
+                width: 32px;
+                height: 20px;
+                text: "设置";
+                font-size: 11.5px;
+                color: Theme.faint;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

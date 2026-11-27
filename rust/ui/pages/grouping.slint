@@ -1,0 +1,329 @@
+import { Theme } from "../theme.slint";
+import { GroupRow, LogLine } from "../models.slint";
+import { PageHeader } from "../components/page-header.slint";
+import { PathRow } from "../components/path-row.slint";
+import { DropZone } from "../components/drop-zone.slint";
+import { Segmented } from "../components/segmented.slint";
+import { NumberField } from "../components/number-field.slint";
+import { TextField } from "../components/text-field.slint";
+import { SelectField } from "../components/select-field.slint";
+import { LogPanel } from "../components/log-panel.slint";
+import { GroupPreviewTable } from "../components/group-preview-table.slint";
+import { ActionBar } from "../components/action-bar.slint";
+
+export component GroupingPage inherits Rectangle {
+    callback preview();
+    callback start();
+    callback help();
+
+    background: Theme.white;
+
+    property <[GroupRow]> groups: [
+        { name: "组_1", count: 20, size: "8.4 MB" },
+        { name: "组_2", count: 20, size: "9.1 MB" },
+        { name: "组_3", count: 20, size: "7.8 MB" },
+        { name: "组_4", count: 20, size: "8.8 MB" },
+        { name: "组_5", count: 20, size: "9.4 MB" },
+        { name: "组_6", count: 20, size: "8.2 MB" },
+        { name: "组_7", count: 8, size: "3.1 MB" },
+    ];
+
+    property <[LogLine]> logs: [
+        { time: "09:12:04", message: "扫描完成 · 128 个文件、7 个分组", level: 0 },
+        { time: "09:12:04", message: "跳过 0 个（无同名冲突）", level: 0 },
+        { time: "09:12:04", message: "预览完成，未修改磁盘", level: 1 },
+        { time: "09:12:05", message: "组_1 ← 20 个文件（8.4 MB）", level: 0 },
+        { time: "09:12:05", message: "_ 其余 4 组已折叠", level: 0 },
+    ];
+
+    VerticalLayout {
+        y: 0px;
+        width: parent.width;
+        height: parent.height - Theme.footer-height;
+        padding-top: Theme.page-pad-top;
+        padding-bottom: 14px;
+        padding-left: Theme.page-pad-x;
+        padding-right: Theme.page-pad-x;
+        spacing: 0px;
+
+        PageHeader {
+            title: "文件分组";
+            description: "按数量或修改月份把文件分到子文件夹，原文件不覆盖、不丢失。";
+            action-label: "使用说明";
+            action => {
+                root.help();
+            }
+        }
+
+        Rectangle {
+            height: 12px;
+            background: transparent;
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 24px;
+
+            VerticalLayout {
+                width: 600px;
+                spacing: 0px;
+
+                Text {
+                    height: 20px;
+                    text: "源目录";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    height: 8px;
+                    background: transparent;
+                }
+
+                PathRow {
+                    text: "D:\\待整理\\2026 旅行照片";
+                    placeholder: "选择要分组的文件夹";
+                }
+
+                Rectangle {
+                    height: 10px;
+                    background: transparent;
+                }
+
+                DropZone {
+                    title: "拖入文件夹或文件";
+                    hint: "释放后自动填入源目录";
+                }
+
+                Rectangle {
+                    height: 18px;
+                    background: transparent;
+                }
+
+                Text {
+                    height: 20px;
+                    text: "分组选项";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    height: 10px;
+                    background: transparent;
+                }
+
+                VerticalLayout {
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 12px;
+
+                        Text {
+                            width: Theme.label-column;
+                            text: "分组方式";
+                            font-size: 12.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+
+                        Segmented {
+                            width: 180px;
+                            options: ["按数量", "按年月"];
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 12px;
+
+                        Text {
+                            width: Theme.label-column;
+                            text: "每群数量";
+                            font-size: 12.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+
+                        NumberField {
+                            width: 96px;
+                            value: 20;
+                        }
+
+                        Text {
+                            text: "个 / 组";
+                            font-size: 12.5px;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "最后一组不足也单独成组";
+                            font-size: 11.5px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 12px;
+
+                        Text {
+                            width: Theme.label-column;
+                            text: "文件后缀";
+                            font-size: 12.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+
+                        TextField {
+                            width: 220px;
+                            placeholder: "例如 * 或 mp4,jpg";
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "留空或 * 表示全部，多个用逗号分隔";
+                            font-size: 11.5px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 12px;
+
+                        Text {
+                            width: Theme.label-column;
+                            text: "排序";
+                            font-size: 12.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+
+                        SelectField {
+                            width: 150px;
+                            options: ["文件名", "修改时间", "大小"];
+                        }
+
+                        SelectField {
+                            width: 108px;
+                            options: ["升序", "降序"];
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "按修改时间分组时不排序";
+                            font-size: 11.5px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 12px;
+
+                        Text {
+                            width: Theme.label-column;
+                            text: "文件夹前缀";
+                            font-size: 12.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+
+                        TextField {
+                            width: 220px;
+                            text: "组_";
+                            placeholder: "组_";
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "生成 组_1、组_2 …";
+                            font-size: 11.5px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 0px;
+
+                HorizontalLayout {
+                    height: 22px;
+                    spacing: 0px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "分组预览";
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "128 个文件 · 7 个组";
+                        font-size: 11.5px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    height: 10px;
+                    background: transparent;
+                }
+
+                GroupPreviewTable {
+                    rows: root.groups;
+                }
+
+                Rectangle {
+                    height: 8px;
+                    background: transparent;
+                }
+
+                Text {
+                    text: "预览不写磁盘；点击“开始分组”后才创建文件夹。";
+                    font-size: 11.5px;
+                    color: Theme.faint;
+                }
+            }
+        }
+
+        LogPanel {
+            height: 118px;
+            lines: root.logs;
+        }
+    }
+
+    ActionBar {
+        y: parent.height - Theme.footer-height;
+        width: parent.width;
+        note: "将创建 7 个文件夹，移动 128 个文件";
+        action-label: "开始分组";
+        secondary-visible: true;
+        secondary-label: "预览";
+        secondary => {
+            root.preview();
+        }
+        action => {
+            root.start();
+        }
+    }
+}

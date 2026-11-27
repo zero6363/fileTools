@@ -1,0 +1,58 @@
+import { Theme } from "../theme.slint";
+
+export component PageHeader inherits Rectangle {
+    in property <string> title: "";
+    in property <string> description: "";
+    in property <string> action-label: "";
+    callback action();
+
+    height: 66px;
+    background: transparent;
+
+    Text {
+        x: 0px;
+        y: 0px;
+        width: parent.width - 120px;
+        height: 34px;
+        text: root.title;
+        font-size: Theme.font-title;
+        font-weight: 600;
+        color: Theme.ink;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: 0px;
+        y: 34px;
+        width: parent.width - 120px;
+        height: 18px;
+        text: root.description;
+        font-size: Theme.font-section;
+        color: Theme.muted;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        visible: root.action-label != "";
+        x: parent.width - 104px;
+        y: 4px;
+        width: 104px;
+        height: 24px;
+        text: root.action-label;
+        font-size: 12.5px;
+        color: Theme.accent-ink;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        x: parent.width - 112px;
+        y: 0px;
+        width: 112px;
+        height: 32px;
+        clicked => {
+            root.action();
+        }
+    }
+}

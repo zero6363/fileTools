@@ -1,0 +1,49 @@
+import { Theme } from "../theme.slint";
+
+export component TextField inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    callback edited(string);
+
+    height: Theme.control-height;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.field-border;
+    background: Theme.white;
+    clip: true;
+
+    Rectangle {
+        visible: input.has-focus;
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: 9px;
+        border-width: 3px;
+        border-color: #4655B829;
+    }
+
+    Text {
+        visible: root.text == "";
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        font-size: Theme.font-control;
+        color: Theme.faint;
+        vertical-alignment: center;
+    }
+
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.text;
+        font-size: Theme.font-control;
+        color: Theme.ink;
+        edited => {
+            root.text = input.text;
+            root.edited(input.text);
+        }
+    }
+}

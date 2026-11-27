@@ -1,0 +1,43 @@
+import { Theme } from "../theme.slint";
+import { LogLine } from "../models.slint";
+
+export component LogPanel inherits Rectangle {
+    in property <[LogLine]> lines: [];
+    in property <string> title: "运行日志";
+
+    height: 118px;
+    border-radius: Theme.radius-panel;
+    border-width: 1px;
+    border-color: Theme.line-soft;
+    background: Theme.surface-subtle;
+    clip: true;
+
+    VerticalLayout {
+        padding: 9px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 2px;
+
+        Text {
+            height: 16px;
+            text: root.title;
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.muted;
+        }
+
+        for line[index] in root.lines : Text {
+            height: 14px;
+            text: line.time + "   " + line.message;
+            font-family: "Cascadia Mono";
+            font-size: Theme.font-mono;
+            color: line.level == 2
+                ? Theme.danger
+                : line.level == 1
+                ? Theme.success
+                : Theme.faint;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+}

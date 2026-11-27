@@ -1,0 +1,55 @@
+import { Theme } from "../theme.slint";
+import { AppButton, ButtonKind } from "app-button.slint";
+
+export component ActionBar inherits Rectangle {
+    in property <string> note: "";
+    in property <string> action-label: "开始";
+    in property <bool> action-enabled: true;
+    in property <string> secondary-label: "预览";
+    in property <bool> secondary-visible: false;
+    callback action();
+    callback secondary();
+
+    height: Theme.footer-height;
+    background: Theme.white;
+
+    Rectangle {
+        y: 0px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    Text {
+        x: Theme.page-pad-x;
+        width: parent.width - Theme.page-pad-x * 2 - 260px;
+        height: parent.height;
+        text: root.note;
+        font-size: 12px;
+        color: Theme.muted;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    secondary-button := AppButton {
+        visible: root.secondary-visible;
+        x: root.width - Theme.page-pad-x - action-button.width - 8px - secondary-button.width;
+        y: (root.height - secondary-button.height) / 2;
+        label: root.secondary-label;
+        kind: ButtonKind.secondary;
+        clicked => {
+            root.secondary();
+        }
+    }
+
+    action-button := AppButton {
+        x: root.width - Theme.page-pad-x - action-button.width;
+        y: (root.height - action-button.height) / 2;
+        label: root.action-label;
+        kind: ButtonKind.primary;
+        enabled: root.action-enabled;
+        clicked => {
+            root.action();
+        }
+    }
+}

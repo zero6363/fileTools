@@ -1,0 +1,22 @@
+import { Theme } from "../theme.slint";
+import { ComboBox } from "std-widgets.slint";
+
+export component SelectField inherits Rectangle {
+    in property <[string]> options: [];
+    in-out property <int> current-index: 0;
+
+    height: Theme.control-height;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: Theme.field-border;
+    background: Theme.white;
+
+    ComboBox {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        model: root.options;
+        current-index <=> root.current-index;
+    }
+}

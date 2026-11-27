@@ -1,0 +1,92 @@
+import { Theme } from "../theme.slint";
+
+export component NumberField inherits Rectangle {
+    in-out property <int> value: 20;
+    in property <int> minimum: 1;
+    in property <int> maximum: 999;
+    callback changed(int);
+
+    height: Theme.control-height;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: Theme.field-border;
+    background: Theme.white;
+
+    Text {
+        x: 0px;
+        y: 0px;
+        width: 28px;
+        height: parent.height;
+        text: "−";
+        font-size: 14px;
+        color: Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    minus-touch := TouchArea {
+        x: 1px;
+        y: 1px;
+        width: 27px;
+        height: parent.height - 2px;
+        clicked => {
+            if root.value > root.minimum {
+                root.value -= 1;
+                root.changed(root.value);
+            }
+        }
+    }
+
+    Rectangle {
+        x: 28px;
+        width: 1px;
+        height: parent.height - 2px;
+        y: 1px;
+        background: Theme.line-soft;
+    }
+
+    Text {
+        x: 28px;
+        y: 0px;
+        width: parent.width - 56px;
+        height: parent.height;
+        text: "\{root.value}";
+        font-size: 12.5px;
+        color: Theme.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    Rectangle {
+        x: parent.width - 29px;
+        width: 1px;
+        height: parent.height - 2px;
+        y: 1px;
+        background: Theme.line-soft;
+    }
+
+    Text {
+        x: parent.width - 28px;
+        y: 0px;
+        width: 28px;
+        height: parent.height;
+        text: "+";
+        font-size: 13px;
+        color: Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    plus-touch := TouchArea {
+        x: parent.width - 28px;
+        y: 1px;
+        width: 27px;
+        height: parent.height - 2px;
+        clicked => {
+            if root.value < root.maximum {
+                root.value += 1;
+                root.changed(root.value);
+            }
+        }
+    }
+}

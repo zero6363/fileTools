@@ -1,0 +1,56 @@
+import { Theme } from "../theme.slint";
+
+export component DropZone inherits Rectangle {
+    in property <string> title: "把文件夹拖到这里";
+    in property <string> hint: "或点击选择文件夹 · 支持一次添加多个";
+    callback clicked();
+
+    height: 76px;
+    border-radius: Theme.radius-panel;
+    border-width: 1px;
+    border-color: touch.has-hover ? Theme.accent : Theme.field-border;
+    background: touch.has-hover ? Theme.accent-soft : Theme.white;
+
+    Text {
+        x: 0px;
+        y: 18px;
+        width: parent.width;
+        height: 22px;
+        text: "+";
+        font-size: 18px;
+        font-weight: 600;
+        color: Theme.accent;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: 16px;
+        y: 40px;
+        width: parent.width - 32px;
+        height: 18px;
+        text: root.title;
+        font-size: 12.5px;
+        color: Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: 16px;
+        y: 56px;
+        width: parent.width - 32px;
+        height: 14px;
+        text: root.hint;
+        font-size: 11px;
+        color: Theme.faint;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}

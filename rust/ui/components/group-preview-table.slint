@@ -1,0 +1,108 @@
+import { Theme } from "../theme.slint";
+import { GroupRow } from "../models.slint";
+
+export component GroupPreviewTable inherits Rectangle {
+    in property <[GroupRow]> rows: [];
+
+    border-radius: Theme.radius-panel;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: Theme.white;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        Rectangle {
+            height: Theme.header-height;
+            background: Theme.surface-subtle;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+
+                Text {
+                    text: "目标文件夹";
+                    horizontal-stretch: 1;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    width: 56px;
+                    text: "文件";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text-3;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    width: 84px;
+                    text: "大小";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text-3;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.line;
+            }
+        }
+
+        for row in root.rows : Rectangle {
+            height: Theme.row-height;
+            background: transparent;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+
+                Text {
+                    text: row.name;
+                    horizontal-stretch: 1;
+                    font-size: 13px;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    width: 56px;
+                    text: row.count;
+                    font-size: 12.5px;
+                    color: Theme.muted;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    width: 84px;
+                    text: row.size;
+                    font-size: 12.5px;
+                    color: Theme.muted;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.line-soft;
+            }
+        }
+    }
+}

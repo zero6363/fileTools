@@ -1,0 +1,11 @@
+[package]
+name = "ft-app"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[dependencies]
+slint = { version = "1.19", default-features = true }
+
+[build-dependencies]
+slint-build = "1.19"

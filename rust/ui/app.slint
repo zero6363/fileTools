@@ -1,0 +1,137 @@
+import { Theme } from "theme.slint";
+import { NavEntry } from "models.slint";
+import { Sidebar } from "components/sidebar.slint";
+import { GroupingPage } from "pages/grouping.slint";
+import { PlaceholderPage } from "pages/placeholder.slint";
+
+export component AppWindow inherits Window {
+    title: "文件工具箱";
+    preferred-width: 1440px;
+    preferred-height: 900px;
+    min-width: 1280px;
+    min-height: 800px;
+    background: Theme.white;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 13px;
+
+    in-out property <int> current-page: 0;
+
+    property <[NavEntry]> organize: [
+        { num: "01", label: "文件分组", page: 0 },
+        { num: "02", label: "文件名添加路径", page: 1 },
+        { num: "03", label: "移动到根目录", page: 2 },
+        { num: "04", label: "删除空文件夹", page: 3 },
+        { num: "05", label: "实况图分组", page: 4 },
+        { num: "06", label: "序号重命名", page: 5 },
+        { num: "07", label: "文件名删除", page: 6 },
+    ];
+
+    property <[NavEntry]> media: [
+        { num: "08", label: "视频常用压制", page: 7 },
+        { num: "09", label: "视频合并", page: 8 },
+        { num: "10", label: "视频横竖屏", page: 9 },
+        { num: "11", label: "音轨提取", page: 10 },
+        { num: "14", label: "视频字幕清理", page: 11 },
+    ];
+
+    property <[NavEntry]> image: [
+        { num: "12", label: "WebP 转 JPG", page: 12 },
+        { num: "13", label: "图片压缩", page: 13 },
+    ];
+
+    property <[NavEntry]> text: [
+        { num: "15", label: "图片生成 MD", page: 14 },
+        { num: "16", label: "TXT 转图片", page: 15 },
+        { num: "17", label: "TXT 合并", page: 16 },
+        { num: "18", label: "TXT 重命名", page: 17 },
+    ];
+
+    property <[NavEntry]> backup: [
+        { num: "19", label: "加密包分类", page: 18 },
+        { num: "20", label: "ReSoBackup 备份", page: 19 },
+        { num: "21", label: "硬盘哈希扫描", page: 20 },
+        { num: "22", label: "Robocopy 极速复制", page: 21 },
+    ];
+
+    property <[string]> titles: [
+        "文件分组",
+        "文件名添加路径",
+        "移动到根目录",
+        "删除空文件夹",
+        "实况图分组",
+        "序号重命名",
+        "文件名删除",
+        "视频常用压制",
+        "视频合并",
+        "视频横竖屏",
+        "音轨提取",
+        "视频字幕清理",
+        "WebP 转 JPG",
+        "图片压缩",
+        "图片生成 MD",
+        "TXT 转图片",
+        "TXT 合并",
+        "TXT 重命名",
+        "加密包分类",
+        "ReSoBackup 备份",
+        "硬盘哈希扫描",
+        "Robocopy 极速复制",
+    ];
+
+    property <[string]> descriptions: [
+        "按数量或修改月份把文件分到子文件夹，原文件不覆盖、不丢失。",
+        "把完整路径写进文件名，便于检索与回溯。",
+        "将子文件夹里的文件统一上移到根目录。",
+        "递归清理空目录，可选保留白名单。",
+        "按拍摄时间把 HEIC 与 MOV 配对分组。",
+        "按规则批量加序号，支持起始值与补零。",
+        "按关键词批量删除文件名片段。",
+        "预设 CRF 与编码，批量压到目标体积。",
+        "同参数视频无损拼接，支持容器选择。",
+        "旋转或裁切，批量输出横屏、竖屏。",
+        "提取音频轨，支持转码或直通。",
+        "清理字幕时间轴与样式，输出干净字幕。",
+        "批量转换 WebP 到 JPG，保留目录结构。",
+        "质量与尺寸双约束压缩，覆盖前二次确认。",
+        "图片目录生成 Markdown 索引。",
+        "文本按行渲染成长图，支持字体与边距。",
+        "多文本按顺序合并，统一编码。",
+        "按内容首行或规则批量重命名。",
+        "识别 RSBK 加密包并按清单分类。",
+        "增量备份、校验与恢复入口。",
+        "建立文件哈希库，比对新增、变更、缺失。",
+        "多线程复制、校验与断点续传。",
+    ];
+
+    HorizontalLayout {
+        Sidebar {
+            organize: root.organize;
+            media: root.media;
+            image: root.image;
+            text: root.text;
+            backup: root.backup;
+            current-page: root.current-page;
+            navigate(page) => {
+                root.current-page = page;
+            }
+        }
+
+        page-slot := Rectangle {
+            horizontal-stretch: 1;
+            background: Theme.white;
+
+            if root.current-page == 0 : GroupingPage {
+                width: parent.width;
+                height: parent.height;
+            }
+
+            if root.current-page != 0 : PlaceholderPage {
+                width: parent.width;
+                height: parent.height;
+                page-title: root.titles[root.current-page];
+                page-description: root.descriptions[root.current-page];
+                page-label: "\{root.current-page + 1} / 22";
+            }
+        }
+    }
+}

@@ -18,7 +18,7 @@
 | 代码组织 | Cargo workspace（7 个领域 crate）+ `ui/` Slint 工程 |
 | 兼容策略 | 配置、`filehash.db`、RSBK 分片、输出命名规则全部 1:1 兼容 |
 | 迁移方式 | Python 版继续发布；按页迁移 + 与 Python 做差分测试；全部验收后再切换 |
-| UI 设计 | 见 `docs/slint-ui-design.md`（设计令牌、组件规格、四张预览图） |
+| UI 设计 | 规范正文 `docs/ui-spec.md`；视觉说明与四张预览图见 `docs/slint-ui-design.md` |
 | 规模估算 | 约 152 人日（含 10% 缓冲约 167 人日） |
 | 周期估算 | 单人全职 7–8 个月；两人并行 4–4.5 个月 |
 | 最大风险 | Slint 外部文件拖放、⑧⑨ FFmpeg 行为一致性、㉑ 数据库行为/性能、⑳ 分片格式兼容 |

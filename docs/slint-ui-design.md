@@ -4,7 +4,7 @@
 > 技术栈：Slint 1.19 + Rust（Windows 10/11）
 > 分支：`feat/rust-migration`
 > 配套：`docs/rust-migration-plan.md`、`docs/parity.md`
-> 状态：视觉与交互设计稿，未开始写 `.slint` 代码
+> 状态：视觉说明与预览稿；规范正文见 [`ui-spec.md`](ui-spec.md)。
 > v1.1 修订：整体提升文字、表头、边框对比度与字号，解决首版“颜色字体偏浅”的问题。
 > v1.2 修订：按 #ps8 蓝紫色系重做配色（蓝紫 `#4655B8` + 冷灰底），保持 v1.1 的对比度标准；四张预览图已重渲染。
 
@@ -156,7 +156,7 @@ v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同�
 └────────────────────┴──────────────────────────────────────────────┘
 ```
 
-- 窗口默认 1280×840，最小 1024×700；导航 236px；内容区自适应。
+- 设计基准 1440×900；默认窗口 1440×900，最小 1280×800；导航 236px，内容区自适应。
 - 页头：标题 + 说明 + 右侧次要操作（“使用说明”“设置”“管理目录”）。页头下 20px 一条 1px 线。
 - 页脚：58px，固定在内容底部；左侧一行状态/预计结果，右侧“次要 + 主操作”。
 - 内容超长时只滚动中间区域，页头与页脚不动；导航独立滚动。
@@ -176,7 +176,7 @@ v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同�
 | 悬停 | `hover` 底，不加边框 |
 | 底部 | 1px 线 + FFmpeg 状态点 + 设置/关于入口 |
 
-编号保留现有 ①–㉒，直接对应用户熟悉的 README 编号；不加图标，避免 22 个图标造成视觉噪音。
+编号在界面使用 `01`–`22` 两位数字，文档沿用 ①–㉒ 指代。原因是 Slint 在当前 Windows 字体下圈号会缺字，实测显示为方框；两位数字与 16px 编号列更稳定。不加图标，避免 22 个图标造成视觉噪音。
 
 ---
 
@@ -255,19 +255,19 @@ v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同�
 | 组件 | 规格 | Slint 实现 |
 | --- | --- | --- |
 | `NavRail` | 见 §4 | `Rectangle` + `ScrollView` + 自定义 `NavItem` |
-| `PageHeader` | 标题 22/600，说明 12.5，右侧操作 | `VerticalLayout` + `HorizontalLayout` |
+| `PageHeader` | 标题 23/600，说明 13，右侧操作 | `VerticalLayout` + `HorizontalLayout` |
 | `TextField` | 32px，1px 边框，6px 圆角，左内边距 10 | `Rectangle` + `TextInput`，焦点时换边框 + 外环 |
 | `SelectField` | 同 TextField，右侧 10px 下箭头 | `Rectangle` + `PopupWindow`/`Menu` |
 | `NumberField` | 96×32，中间值，右侧 −/+ 各 27px | `Rectangle` + `TextInput` + 两个 `TouchArea` |
-| `Segmented` | 外框 `#F4F6F8`，内部 26px，当前项白底 | `HorizontalLayout` + 条件背景 |
-| `Checkbox` | 14px 方框，选中蓝底白勾，标签 12.5 | `Rectangle` + 勾线 `Path` 或两张 SVG |
+| `Segmented` | 外框 `chip`，内部 26px，当前项白底 | `HorizontalLayout` + 条件背景 |
+| `Checkbox` | 14px 方框，选中蓝紫底白勾，标签 13 | `Rectangle` + 勾线 `Path` 或两张 SVG |
 | `PathRow` | 输入 + 浏览 + 粘贴（文字按钮） | 组合组件，暴露 `browse-clicked` / `paste-clicked` |
-| `DropZone` | 60px，1px 虚线 `#D5DBE3`，8px 圆角 | `Rectangle` + `DropArea`（仅应用内）+ Win32 外部拖放 |
+| `DropZone` | 60px，1px 虚线 `#C0C7D8`，8px 圆角 | `Rectangle` + `DropArea`（仅应用内）+ Win32 外部拖放 |
 | `Button` | 32/28px，6px 圆角；primary/secondary/ghost/danger | `Rectangle` + `Text` + `TouchArea` |
 | `DataTable` | 见 §7 | 自定义：表头 + `ListView` + 列宽 |
 | `Pagination` | 44px，左“1–500 / 419,232”，右页码 | `HorizontalLayout` + 小按钮 |
-| `LogPanel` | 头 38px，正文等宽 11.5/22，自动跟随 | `Rectangle` + `ListView<LogLine>` |
-| `ProgressStrip` | 3px 进度条 + 标题行 + 百分比 + 停止 | `Rectangle` + `Rectangle` 宽度绑定 |
+| `LogPanel` | 头 38px，正文等宽 12/22，自动跟随 | `Rectangle` + `ListView<LogLine>` |
+| `ProgressStrip` | 4px 进度条 + 标题行 + 百分比 + 停止 | `Rectangle` + `Rectangle` 宽度绑定 |
 | `ActionBar` | 58px，左提示右按钮 | `HorizontalLayout` |
 | `StatusText` | 6px 圆点 + 12.5px 文字 | `Rectangle` 圆点 + `Text` |
 | `Modal` | 遮罩 + 面板，见 §5.4 | 全窗覆盖 `Rectangle` + 面板 |
@@ -362,11 +362,11 @@ v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同�
 ![文件分组](ui/01-grouping.png)
 
 - 左侧 640px 表单，右侧 448px 预览；两者之间 36px 留白。
-- 源路径框默认聚焦（蓝色外环），下方虚线拖放区整行宽。
+- 源路径框默认聚焦（蓝紫外环），下方虚线拖放区整行宽。
 - 选项只保留 5 行：分组方式、每组数量、文件后缀、排序、文件夹前缀；说明文字与控件同一行右侧，不换行。
 - 预览表只读，7 行以内不滚动；底部一行说明“分组后源目录仅保留子文件夹”。
 - 日志默认展开，显示扫描/预览/分组摘要；执行中自动跟随最后一行。
-- 页脚主按钮是唯一的大面积蓝色。
+- 页脚主按钮是唯一的大面积蓝紫色。
 
 ### 9.2 ⑧ 视频常用压制
 
@@ -374,7 +374,7 @@ v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同�
 
 - 设置条 3 行：编码/模式、质量滑杆、输出目录 + 两个勾选。
 - 进度条只在任务运行时出现；标题行左侧是当前文件，右侧百分比；速度/剩余时间放右侧灰字。
-- 表格 8–10 行，状态列用圆点 + 文字；“压制中”用蓝色圆点，“完成”绿色，“失败”红色，“跳过”灰色。
+- 表格 7–10 行，状态列用圆点 + 文字；“压制中”用蓝紫圆点，“完成”绿色，“失败”红色，“跳过”灰色。
 - 复选框只对“等待”行可勾选；完成/失败行自动禁用。
 - 日志默认 3 行，可展开；不抢表格高度。
 
@@ -382,7 +382,7 @@ v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同�
 
 ![图片压缩（覆盖确认）](ui/04-compress.png)
 
-- 表格顶部用文字标签做分类：全部 / 压缩成功 / 变大 / 跳过，当前分类用浅蓝底。
+- 表格顶部用文字标签做分类：全部 / 压缩成功 / 变大 / 跳过，当前分类用 `accent-soft` 底。
 - 状态列区分“压缩成功”“变大·跳过”“跳过·非 JPEG”“跳过·动图”。
 - 覆盖模式点“开始压缩”先弹 520px 确认框：说明影响数量、不可恢复、原文件不进回收站；信息条显示预计节省；提供“本次不再提示”勾选。
 - 破坏性主按钮用红色，取消为次要按钮。
@@ -441,8 +441,8 @@ v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同�
 
 ### 10.6 拖放
 
-- 每个页面顶部/源路径下方提供 60px 虚线拖放区。
-- 拖入悬停：边框变 `accent`、底色 `accent-soft`；释放后填入源路径/文件列表。
+- 每个页面顶部/源路径下方提供 76px 拖放区。
+- 当前 Slint 1.19 无 `stroke-dasharray`，实现用 1px 实线 `field-border`，hover 边框变 `accent`、底色 `accent-soft`；释放后填入源路径/文件列表。
 - 外部（资源管理器）拖放依赖 Win32 桥接，见 §13；没有桥接时，拖放区仍可通过“浏览/粘贴”完成同样操作。
 
 ---
@@ -455,10 +455,11 @@ v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同�
 ui/
 ├─ app.slint                 # 主窗口、导航、页面切换
 ├─ theme.slint               # global Theme：颜色/字号/间距/圆角
-├─ models.slint              # RowData、ColumnSpec、LogLine、Status
+├─ models.slint              # NavEntry、GroupRow、LogLine
 ├─ components/
-│  ├─ nav-rail.slint
+│  ├─ sidebar.slint
 │  ├─ page-header.slint
+│  ├─ app-button.slint
 │  ├─ text-field.slint
 │  ├─ select-field.slint
 │  ├─ number-field.slint
@@ -466,19 +467,15 @@ ui/
 │  ├─ segmented.slint
 │  ├─ path-row.slint
 │  ├─ drop-zone.slint
-│  ├─ data-table.slint
-│  ├─ pagination.slint
 │  ├─ log-panel.slint
-│  ├─ progress-strip.slint
 │  ├─ action-bar.slint
-│  ├─ status-text.slint
-│  ├─ modal.slint
-│  └─ empty-state.slint
+│  └─ group-preview-table.slint
 └─ pages/
    ├─ grouping.slint
-   ├─ …
-   └─ hashscan.slint
+   └─ placeholder.slint
 ```
+
+`data-table`、`pagination`、`progress-strip`、`modal`、`empty-state` 在对应页面接入时再补，避免先造空组件。
 
 ### 11.2 主题
 
@@ -527,7 +524,7 @@ export global Theme {
 
 - 默认字体：`Microsoft YaHei UI`；缺失时回退 `Microsoft YaHei`；再缺失回退内置 Noto Sans SC（可选，约 10MB）。
 - 所有尺寸使用逻辑像素（Slint `px`），由 Slint 按系统 DPI 缩放；在 100%/125%/150%/200% 下分别截图验收。
-- 使用原生 Windows 标题栏，不做自绘标题栏；窗口默认 1280×840，最小 1024×700。
+- 使用原生 Windows 标题栏，不做自绘标题栏；窗口默认 1440×900，最小 1280×800。
 - 导航宽度、窗口位置、表格列宽写入 `toolbox_config.json`，与现版字段兼容。
 - 高 DPI 下 1px 线保持 1 物理像素或按比例取整，避免发虚。
 
@@ -567,7 +564,7 @@ export global Theme {
 
 ## 15. 设计验收清单
 
-- [ ] 1440×900 / 1280×840 / 1024×700 三种尺寸无溢出、无横向滚动条（表格内部除外）
+- [ ] 1440×900 / 1280×800 两种尺寸无溢出、无横向滚动条（表格内部除外）
 - [ ] 100%/125%/150%/200% DPI 下文字不糊、1px 线不粗
 - [ ] 22 页导航可滚动，当前项始终可见
 - [ ] 表格 500 行滚动流畅；10 万行数据翻页 ≤30ms（Rust 侧）
@@ -604,3 +601,12 @@ export global Theme {
 - 共用样式：`docs/ui/base.css`，导航片段：`docs/ui/nav.js`
 
 > 预览图是 HTML 视觉稿，用于确定颜色、间距、层级；实际 Slint 渲染允许 1–2px 字体度量差异。
+
+---
+
+## 附录 B：Slint 实现截图
+
+- `docs/ui/slint-app.png`：1440×900 默认窗口，① 文件分组页，22 项导航完整。
+- `docs/ui/slint-1280.png`：1280×800 最小窗口，导航列表内部滚动，品牌区与页脚固定。
+
+截图来自 `ft-app.exe` 的 `PrintWindow`，不含桌面背景。

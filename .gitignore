@@ -30,6 +30,11 @@ hashscan_roots.json
 /_zoom_*.png
 /_recover/
 
+# Rust / Slint 构建产物
+/rust/target/
+/rust/build.log
+*.pdb
+
 # 编辑器 / 系统杂项
 .vscode/
 .idea/

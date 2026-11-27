@@ -1,0 +1,43 @@
+import { Theme } from "../theme.slint";
+
+export component Segmented inherits Rectangle {
+    in property <[string]> options: [];
+    in-out property <int> current-index: 0;
+    callback changed(int);
+
+    height: Theme.control-height;
+    border-radius: Theme.radius-control;
+    background: Theme.chip;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+
+        for option[index] in root.options : Rectangle {
+            horizontal-stretch: 1;
+            height: 24px;
+            border-radius: 4px;
+            background: root.current-index == index ? Theme.white : transparent;
+            border-width: root.current-index == index ? 1px : 0px;
+            border-color: Theme.line-soft;
+
+            Text {
+                text: option;
+                font-size: 12.5px;
+                font-weight: root.current-index == index ? 600 : 400;
+                color: root.current-index == index ? Theme.accent-ink : Theme.text-3;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            TouchArea {
+                clicked => {
+                    root.current-index = index;
+                    root.changed(index);
+                }
+            }
+        }
+    }
+}
