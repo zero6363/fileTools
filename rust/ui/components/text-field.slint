@@ -41,6 +41,7 @@ export component TextField inherits Rectangle {
         text: root.text;
         font-size: Theme.font-control;
         color: Theme.ink;
+        vertical-alignment: center;
         edited => {
             root.text = input.text;
             root.edited(input.text);

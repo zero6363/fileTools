@@ -31,4 +31,22 @@ cargo run --manifest-path rust/Cargo.toml
 - 配置读写、任务引擎、表格分页、确认弹窗。
 - 22 页的 B/C/D 类模板与实际工具逻辑。
 
+## FFmpeg 状态
+
+侧栏底部按当前页显示：
+
+- ⑧ 视频常用压制、⑨ 视频合并、⑪ 音轨提取：检测到 `ffmpeg.exe` + `ffprobe.exe` 时显示“FFmpeg 就绪”，否则显示橙点“需要 FFmpeg”。
+- 其余页面：灰点“本页无需 FFmpeg”。
+- 查找位置为 exe 同目录、`bin\ffmpeg\`、`PATH`。
+
+⑩ 视频横竖屏识别只读容器头，⑭ 视频字幕清理只做文件移动，均不依赖 FFmpeg。
+
+## 便携包
+
+```powershell
+cargo build --release
+```
+
+把 `target\release\ft-app.exe` 改名为 `文件工具箱.exe`，与 `VCRUNTIME140.dll`、`使用说明.txt`、`bin\ffmpeg\` 一起放入 `output\文件工具箱_便携版\`，再压缩为 `output\文件工具箱_便携版.zip`。发布包不包含 FFmpeg；需要视频功能的用户自行把 `ffmpeg.exe`、`ffprobe.exe` 放入程序目录或 `bin\ffmpeg\`。
+
 后续每接一页，先在 `docs/parity.md` 登记，再补 `pages/*.slint` 与 Rust 侧模型。

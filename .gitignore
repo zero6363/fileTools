@@ -33,6 +33,8 @@ hashscan_roots.json
 # Rust / Slint 构建产物
 /rust/target/
 /rust/build.log
+/rust/build-release.log
+/output/
 *.pdb
 
 # 编辑器 / 系统杂项

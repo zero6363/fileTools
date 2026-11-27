@@ -95,6 +95,8 @@ export component Sidebar inherits Rectangle {
     in property <[NavEntry]> image: [];
     in property <[NavEntry]> text: [];
     in property <[NavEntry]> backup: [];
+    in property <bool> uses-ffmpeg: false;
+    in property <bool> ffmpeg-ready: false;
     in-out property <int> current-page: 0;
     callback navigate(int);
 
@@ -231,7 +233,9 @@ export component Sidebar inherits Rectangle {
                 width: 6px;
                 height: 6px;
                 border-radius: 3px;
-                background: Theme.success;
+                background: root.uses-ffmpeg
+                    ? (root.ffmpeg-ready ? Theme.success : Theme.warning)
+                    : Theme.faint;
             }
 
             Text {
@@ -239,9 +243,13 @@ export component Sidebar inherits Rectangle {
                 y: 14px;
                 width: parent.width - 90px;
                 height: 20px;
-                text: "FFmpeg 就绪";
+                text: root.uses-ffmpeg
+                    ? (root.ffmpeg-ready ? "FFmpeg 就绪" : "需要 FFmpeg")
+                    : "本页无需 FFmpeg";
                 font-size: 11.5px;
-                color: Theme.muted;
+                color: root.uses-ffmpeg && !root.ffmpeg-ready
+                    ? Theme.warning
+                    : Theme.muted;
                 vertical-alignment: center;
             }
 

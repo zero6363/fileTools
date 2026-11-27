@@ -15,6 +15,7 @@ export component AppWindow inherits Window {
     default-font-size: 13px;
 
     in-out property <int> current-page: 0;
+    in-out property <bool> ffmpeg-ready: false;
 
     property <[NavEntry]> organize: [
         { num: "01", label: "文件分组", page: 0 },
@@ -29,7 +30,7 @@ export component AppWindow inherits Window {
     property <[NavEntry]> media: [
         { num: "08", label: "视频常用压制", page: 7 },
         { num: "09", label: "视频合并", page: 8 },
-        { num: "10", label: "视频横竖屏", page: 9 },
+        { num: "10", label: "视频横竖屏识别", page: 9 },
         { num: "11", label: "音轨提取", page: 10 },
         { num: "14", label: "视频字幕清理", page: 11 },
     ];
@@ -63,7 +64,7 @@ export component AppWindow inherits Window {
         "文件名删除",
         "视频常用压制",
         "视频合并",
-        "视频横竖屏",
+        "视频横竖屏识别",
         "音轨提取",
         "视频字幕清理",
         "WebP 转 JPG",
@@ -88,7 +89,7 @@ export component AppWindow inherits Window {
         "按关键词批量删除文件名片段。",
         "预设 CRF 与编码，批量压到目标体积。",
         "同参数视频无损拼接，支持容器选择。",
-        "旋转或裁切，批量输出横屏、竖屏。",
+        "只读容器头识别横屏、竖屏、方屏，不修改文件。",
         "提取音频轨，支持转码或直通。",
         "清理字幕时间轴与样式，输出干净字幕。",
         "批量转换 WebP 到 JPG，保留目录结构。",
@@ -111,6 +112,10 @@ export component AppWindow inherits Window {
             text: root.text;
             backup: root.backup;
             current-page: root.current-page;
+            uses-ffmpeg: root.current-page == 7
+                || root.current-page == 8
+                || root.current-page == 10;
+            ffmpeg-ready: root.ffmpeg-ready;
             navigate(page) => {
                 root.current-page = page;
             }
