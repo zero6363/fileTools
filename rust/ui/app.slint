@@ -364,7 +364,7 @@ export component AppWindow inherits Window {
         : root.current-page == 10 ? ["自动", "统一 mka"]
         : root.current-page == 12 ? ["覆盖原图", "加 _压缩", "输出到指定目录"]
         : root.current-page == 19 ? ["备份", "恢复"]
-        : root.current-page == 20 ? ["快速建档", "快速预检", "完整建档", "完整检查", "随机完整检查"]
+        : root.current-page == 20 ? ["快速建档", "快速预检", "完整建档", "完整检查", "随机完整检查", "合并库（向上/子目录）", "导出 CSV"]
         : [];
 
     callback tool-page-changed(int);
@@ -606,7 +606,9 @@ export component AppWindow inherits Window {
                 page-description: root.descriptions[root.current-page];
                 tip: root.tool-tips[root.current-page - 4];
                 source-label: root.tool-source-labels[root.current-page - 4];
-                output-label: root.tool-output-labels[root.current-page - 4];
+                output-label: root.current-page == 20 && root.tool-select == 6
+                    ? "CSV 路径："
+                    : root.tool-output-labels[root.current-page - 4];
                 text-label: root.tool-text-labels[root.current-page - 4];
                 text2-label: root.tool-text2-labels[root.current-page - 4];
                 number-label: root.tool-number-labels[root.current-page - 4];

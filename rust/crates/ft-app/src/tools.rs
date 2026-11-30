@@ -852,6 +852,39 @@ fn page_rsbackup(p: &Params, log: Logger) -> Result<String, String> {
 }
 
 fn page_hashscan(p: &Params, log: Logger) -> Result<String, String> {
+    let mut emit = |message: String, level: u8| log(message, i32::from(level));
+    // 5 = 合并库，6 = 导出 CSV
+    if p.select == 5 {
+        let plan = hashscan::plan_merge(p.source, true)?;
+        let summary = hashscan::merge_dbs(&plan, &mut emit)?;
+        return Ok(format!(
+            "合并完成：目标库 {}｜新增 {}｜更新 {}｜跳过 {}｜删除来源库 {} 个",
+            plan.target_db.display(),
+            summary.inserted,
+            summary.updated,
+            summary.skipped,
+            summary.removed
+        ));
+    }
+    if p.select == 6 {
+        let db = p.source.join("filehash.db");
+        let out = match p.output {
+            Some(path)
+                if path
+                    .extension()
+                    .map(|value| value.eq_ignore_ascii_case("csv"))
+                    .unwrap_or(false) =>
+            {
+                path.to_path_buf()
+            }
+            _ => p.source.join(format!(
+                "hash_{}.csv",
+                chrono::Local::now().format("%Y%m%d_%H%M%S")
+            )),
+        };
+        let count = hashscan::export_csv(&db, Some(p.source), &out)?;
+        return Ok(format!("已导出 {count} 行 → {}", out.display()));
+    }
     let options = hashscan::Options {
         source: p.source.to_path_buf(),
         db: p.output.unwrap_or(Path::new("")).to_path_buf(),
@@ -859,7 +892,6 @@ fn page_hashscan(p: &Params, log: Logger) -> Result<String, String> {
         recursive: p.check1,
         sample: if p.number <= 0 { 100 } else { p.number as usize },
     };
-    let mut emit = |message: String, level: u8| log(message, i32::from(level));
     let summary = hashscan::run(options, &mut emit)?;
     Ok(format!(
         "完成：文件 {} 个｜新增 {}｜变更 {}｜缺失 {}｜补哈希 {}｜一致 {}｜失败 {}",
