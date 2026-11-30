@@ -8,35 +8,36 @@ component NavItem inherits Rectangle {
     in property <bool> active: false;
     callback clicked();
 
-    height: 28px;
+    height: 36px;
     background: root.active
         ? Theme.accent-soft
         : (touch.has-hover ? Theme.hover : transparent);
 
     Rectangle {
+        x: 0px;
         visible: root.active;
-        width: 2px;
+        width: 3px;
         height: parent.height;
         background: Theme.accent;
     }
 
     Text {
-        x: 20px;
-        width: 16px;
+        x: 18px;
+        width: 20px;
         height: parent.height;
         text: root.num;
-        font-size: 11px;
+        font-size: 12.5px;
         font-weight: 500;
         color: root.active ? Theme.accent-ink : Theme.muted;
         vertical-alignment: center;
     }
 
     Text {
-        x: 40px;
+        x: 42px;
         width: parent.width - 54px;
         height: parent.height;
         text: root.label;
-        font-size: 13px;
+        font-size: 14.5px;
         font-weight: root.active ? 600 : 400;
         color: root.active ? #1b2140 : Theme.text-3;
         vertical-alignment: center;
@@ -59,16 +60,16 @@ component NavGroup inherits VerticalLayout {
     spacing: 0px;
 
     Rectangle {
-        height: 9px;
+        height: 12px;
         background: transparent;
     }
 
     Text {
-        height: 14px;
-        x: 20px;
+        height: 18px;
+        x: 18px;
         width: parent.width - 34px;
         text: root.title;
-        font-size: 11px;
+        font-size: 12.5px;
         font-weight: 500;
         color: Theme.muted;
         vertical-alignment: center;
@@ -118,16 +119,16 @@ export component Sidebar inherits Rectangle {
             background: transparent;
 
             Rectangle {
-                x: 20px;
-                y: 18px;
-                width: 26px;
-                height: 26px;
-                border-radius: 4px;
+                x: 18px;
+                y: 16px;
+                width: 32px;
+                height: 32px;
+                border-radius: 6px;
                 background: Theme.accent-soft;
 
                 Text {
                     text: "文";
-                    font-size: 13px;
+                    font-size: 16px;
                     font-weight: 600;
                     color: Theme.accent-ink;
                     horizontal-alignment: center;
@@ -136,24 +137,24 @@ export component Sidebar inherits Rectangle {
             }
 
             Text {
-                x: 54px;
-                y: 19px;
-                width: parent.width - 70px;
-                height: 18px;
+                x: 58px;
+                y: 17px;
+                width: parent.width - 74px;
+                height: 20px;
                 text: "文件工具箱";
-                font-size: 14px;
+                font-size: 16px;
                 font-weight: 600;
                 color: Theme.ink;
                 vertical-alignment: center;
             }
 
             Text {
-                x: 54px;
-                y: 37px;
-                width: parent.width - 70px;
-                height: 14px;
+                x: 58px;
+                y: 38px;
+                width: parent.width - 74px;
+                height: 15px;
                 text: "v3 · Rust";
-                font-size: 11px;
+                font-size: 12px;
                 color: Theme.muted;
                 vertical-alignment: center;
             }
