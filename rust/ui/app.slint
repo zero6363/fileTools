@@ -171,6 +171,7 @@ export component AppWindow inherits Window {
     callback edit-execute();
     callback edit-mode-changed(int);
     callback edit-dirs-mode-changed(bool);
+    callback edit-recursive-changed(bool);
     callback edit-files-dropped([string]);
     pure callback edit-dropped-files(data-transfer) -> [string];
 
@@ -521,6 +522,7 @@ export component AppWindow inherits Window {
                 execute => { root.edit-execute(); }
                 mode-changed(index) => { root.edit-mode-changed(index); }
                 dirs-mode-changed(dirs) => { root.edit-dirs-mode-changed(dirs); }
+                recursive-changed(value) => { root.edit-recursive-changed(value); }
                 files-dropped(paths) => { root.edit-files-dropped(paths); }
                 dropped-files(data) => { root.edit-dropped-files(data); }
             }

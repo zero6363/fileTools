@@ -89,6 +89,18 @@ pub fn collect_files(paths: &[PathBuf], recursive: bool) -> Vec<PathBuf> {
     dedup_sorted(items)
 }
 
+/// 按模式把原始输入展开成最终待处理项：
+/// - `dirs_only`：只收文件夹本身及直接子文件夹（忽略文件）；
+/// - 否则：收文件，`recursive` 决定文件夹是否递归到子目录。
+/// 文件名处理页在「添加/切换遍历选项」时调用，让列表直接显示实际要改名的对象。
+pub fn expand_items(paths: &[PathBuf], dirs_only: bool, recursive: bool) -> Vec<PathBuf> {
+    if dirs_only {
+        collect_dirs(paths)
+    } else {
+        collect_files(paths, recursive)
+    }
+}
+
 /// 仅文件夹模式：收集拖入的文件夹本身 + 其直接子文件夹（只一层），文件忽略。
 pub fn collect_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut items: Vec<PathBuf> = Vec::new();
@@ -325,6 +337,31 @@ mod tests {
         let plan = plan_trim(&dir, false, false, TrimMode::Delete, &options).unwrap();
         assert!(plan.changes.is_empty());
         assert_eq!(plan.skipped.len(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expand_items_matches_mode_semantics() {
+        let dir = temp_dir("expand_items");
+        fs::create_dir_all(dir.join("sub/inner")).unwrap();
+        fs::write(dir.join("a.jpg"), b"x").unwrap();
+        fs::write(dir.join("sub/b.jpg"), b"x").unwrap();
+        fs::write(dir.join("sub/inner/c.jpg"), b"x").unwrap();
+        let files_shallow = expand_items(&[dir.clone()], false, false);
+        let names: Vec<String> = files_shallow
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["a.jpg"]); // 非递归：只取当前层文件，不是文件夹名
+        let files_deep = expand_items(&[dir.clone()], false, true);
+        assert_eq!(files_deep.len(), 3); // 递归：含子目录文件
+        let root_name = dir.file_name().unwrap().to_string_lossy().to_string();
+        let dirs = expand_items(&[dir.clone()], true, true);
+        let dir_names: Vec<String> = dirs
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(dir_names, vec![root_name, "sub".to_string()]); // 仅文件夹：名字+直接子目录，忽略文件
         let _ = fs::remove_dir_all(dir);
     }
 

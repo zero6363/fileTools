@@ -690,15 +690,18 @@ fn probe_media(probe: &Path, path: &Path) -> MediaInfo {
     info
 }
 
+/// 与 Python 版 default_quality 一致：AV1 QSV=34/其余=36；HEVC QSV=24/其余=29。
+/// 软件编码器沿用同一编码格式的质量值（libx265 属 HEVC，svt/aom/rav1e 属 AV1）。
 fn default_quality(encoder: &str, codec: &str) -> i64 {
-    match (encoder, codec) {
-        ("hevc_nvenc", _) => 36,
-        ("hevc_qsv", _) => 34,
-        ("av1_nvenc", _) => 29,
-        ("av1_qsv", _) => 24,
-        ("libx265", _) => 24,
-        ("libsvtav1", _) | ("libaom-av1", _) | ("librav1e", _) => 28,
-        _ => 26,
+    let av1 = codec == "av1"
+        || encoder.starts_with("av1_")
+        || matches!(encoder, "libsvtav1" | "libaom-av1" | "librav1e");
+    if av1 {
+        if encoder == "av1_qsv" { 34 } else { 36 }
+    } else if encoder == "hevc_qsv" {
+        24
+    } else {
+        29
     }
 }
 
@@ -901,7 +904,7 @@ fn build_command(
     let mut out_height = info.height;
     if options.mode == Mode::P640 {
         if let Some((width, height)) = target_size(info.width, info.height, 640) {
-            filters.push(format!("scale={width}:{height}"));
+            filters.push(format!("scale={width}:{height}:flags=bicubic"));
             out_width = width;
             out_height = height;
         }
@@ -996,8 +999,18 @@ fn collect_videos(source: &Path, recursive: bool) -> Result<Vec<PathBuf>, String
                 if matches!(
                     ext.as_str(),
                     "mp4" | "mkv" | "mov" | "avi" | "ts" | "flv" | "wmv" | "webm" | "m4v" | "mpg"
-                        | "mpeg" | "m2ts" | "mts"
+                        | "mpeg" | "m2ts" | "mts" | "3gp" | "rmvb" | "rm" | "vob" | "f4v"
+                        | "asf" | "ogv"
                 ) {
+                    // 过滤自己生成的旧成品（*.crf24.mp4 / *.640p_crf24.mp4），避免重复压制。
+                    let stem = path
+                        .file_stem()
+                        .map(|value| value.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let stripped = strip_quality_suffix(&stem);
+                    if stripped != stem {
+                        continue;
+                    }
                     result.push(path);
                 }
             }
@@ -1072,16 +1085,22 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
             .file_name()
             .map(|value| value.to_string_lossy().to_string())
             .unwrap_or_default();
-        let dest = out_dir.join(output_name(&source, quality, options.mode));
-        if fsops::path_exists(&dest) {
-            summary.skipped += 1;
-            log(format!("跳过·成品已存在　{label}"), 0);
-            continue;
+        // 与 Python 一致：同名成品不覆盖，自动加 _1/_2 后缀继续压制。
+        let wanted = out_dir.join(output_name(&source, quality, options.mode));
+        let dest = fsops::unique_path(&wanted);
+        if dest != wanted {
+            log(format!("成品同名，改用 {} 继续压制", dest.file_name().unwrap_or_default().to_string_lossy()), 0);
         }
         let info = probe_media(&probe, &source);
         if options.mode != Mode::Remux && (info.width == 0 || info.height == 0) {
             summary.failed += 1;
             log(format!("✘ 读不出视频尺寸，跳过　{label}"), 2);
+            continue;
+        }
+        // 与 Python 一致：640p 模式下最长边已 ≤640 的直接跳过，不做无谓重编码。
+        if options.mode == Mode::P640 && info.width > 0 && info.width.max(info.height) <= 640 {
+            summary.skipped += 1;
+            log(format!("跳过·已 ≤640p　{label}"), 0);
             continue;
         }
         let work = std::env::temp_dir().join(format!(

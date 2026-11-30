@@ -42,6 +42,7 @@ export component NameEditPage inherits Rectangle {
     callback execute();
     callback mode-changed(int);
     callback dirs-mode-changed(bool);
+    callback recursive-changed(bool);
     callback files-dropped([string]);
     pure callback dropped-files(data-transfer) -> [string];
 
@@ -94,7 +95,8 @@ export component NameEditPage inherits Rectangle {
                 vertical-scrollbar-policy: always-off;
 
                 VerticalLayout {
-                    width: min(900px, parent.width - 24px);
+                    // 右侧留出滚动条宽度 + 间距，避免内容贴着滚动条。
+                    width: min(900px, parent.width - 42px);
                     spacing: 5px;
                     padding-bottom: 2px;
 
@@ -153,6 +155,9 @@ export component NameEditPage inherits Rectangle {
                             label: "添加文件夹时遍历子目录";
                             checked <=> root.recursive;
                             enabled: !root.dirs-only;
+                            toggled(value) => {
+                                root.recursive-changed(value);
+                            }
                         }
                     }
 
@@ -406,7 +411,7 @@ export component NameEditPage inherits Rectangle {
             }
 
             VerticalScrollBar {
-                x: parent.width - 18px;
+                x: parent.width - 16px;
                 y: 0px;
                 width: 12px;
                 height: parent.height;

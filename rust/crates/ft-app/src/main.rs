@@ -450,8 +450,12 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
             ui.set_tool_text("1".into());
         }
         7 => {
-            ui.set_tool_check2(true);
+            // 与 Python ⑧ 默认一致：640p + AV1 + 硬烧字幕 + 递归；归档默认关（源文件留原位）。
+            ui.set_tool_select(1);
+            ui.set_tool_check1(true);
+            ui.set_tool_check4(true);
             ui.set_tool_check3(true);
+            ui.set_tool_number(36); // 640p 实际用编码器默认值，此值仅作显示参考
         }
         8 => {
             ui.set_tool_check1(true);
@@ -542,10 +546,15 @@ fn start_tool(weak: &slint::Weak<AppWindow>) {
         show_error("请填写有效的源目录！");
         return;
     };
-    // ⑳ 备份/恢复的输入是一个文件，其余页面都要求目录。
+    // ⑳ 备份/恢复、⑧ 视频压制的输入可以是文件；其余页面要求目录。
     if page == 19 {
         if !source.is_file() {
             show_error("请填写要备份 / 恢复的文件路径（.rsmeta 或 .rs.NNN）。");
+            return;
+        }
+    } else if page == 7 {
+        if !source.is_file() && !source.is_dir() {
+            show_error("请填写有效的视频文件或目录！");
             return;
         }
     } else if !source.is_dir() {
@@ -766,10 +775,23 @@ fn execute_tool_plan(weak: &slint::Weak<AppWindow>, plan: rename_tools::Plan) {
 // ===== ⑦ 文件名处理（序号命名 + 删除 / 添加 / 替换）：文件列表模式 =====
 
 static EDIT_ITEMS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+/// 原始拖入/选择的路径（文件夹不展开）。切换「遍历子文件夹 / 仅处理文件夹」时据此重新展开。
+static EDIT_SOURCE: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static EDIT_PLAN: OnceLock<Mutex<Option<rename_tools::Plan>>> = OnceLock::new();
 
 fn edit_items() -> &'static Mutex<Vec<PathBuf>> {
     EDIT_ITEMS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn edit_source() -> &'static Mutex<Vec<PathBuf>> {
+    EDIT_SOURCE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 按当前模式把原始路径展开成最终待处理项：
+/// - 仅处理文件夹：只留文件夹本身及其直接子文件夹（忽略文件）；
+/// - 否则按 recursive 收集文件夹内的文件（recursive=true 含子目录）。
+fn expand_edit_source(source: &[PathBuf], dirs_only: bool, recursive: bool) -> Vec<PathBuf> {
+    rename_tools::expand_items(source, dirs_only, recursive)
 }
 
 fn edit_plan_slot() -> &'static Mutex<Option<rename_tools::Plan>> {
@@ -925,48 +947,60 @@ fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
-    let dirs_only = weak
+    let (dirs_only, recursive) = weak
         .upgrade()
-        .map(|ui| ui.get_edit_dirs_only())
-        .unwrap_or(false);
+        .map(|ui| (ui.get_edit_dirs_only(), ui.get_edit_recursive()))
+        .unwrap_or((false, false));
     let (paths, ignored_files) = filter_item_paths(paths, dirs_only);
     let mut added = 0usize;
-    let (total, staged) = {
-        let mut items = edit_items().lock().unwrap();
+    let staged_source = {
+        let mut source = edit_source().lock().unwrap();
         for path in paths {
-            if !items.contains(&path) {
-                items.push(path);
+            if !source.contains(&path) {
+                source.push(path);
                 added += 1;
             }
         }
-        items.sort_by(|a, b| fsops::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-        (items.len(), items.clone())
+        source.sort_by(|a, b| fsops::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+        source.clone()
     };
+    // 立即按当前模式展开：遍历子文件夹→列表显示文件夹内文件；仅处理文件夹→只显示文件夹名。
+    let expanded = expand_edit_source(&staged_source, dirs_only, recursive);
+    *edit_items().lock().unwrap() = expanded.clone();
+    let total = expanded.len();
     *edit_plan_slot().lock().unwrap() = None;
     let Some(ui) = weak.upgrade() else { return; };
     ui.set_edit_total(total as i32);
     ui.set_edit_rows(empty_rows());
     ui.set_edit_old_width(0.0);
     ui.set_edit_new_width(0.0);
-    refresh_item_list(&ui, &staged);
+    refresh_item_list(&ui, &expanded);
     let ignored_note = if ignored_files > 0 {
         format!("；已忽略 {ignored_files} 个文件（仅处理文件夹）")
     } else {
         String::new()
     };
+    let mode_note = if dirs_only {
+        "（仅文件夹）"
+    } else if recursive {
+        "（已展开子目录文件）"
+    } else {
+        ""
+    };
     set_item_status(
         &ui,
-        format!("已添加 {added} 项，共 {total} 项{ignored_note}；点击“预览”生成改名清单。"),
+        format!("已添加 {added} 项，展开后共 {total} 项{mode_note}{ignored_note}；点击“预览”生成改名清单。"),
     );
     push_item_log(
         weak,
-        format!("添加 {added} 项（列表共 {total} 项）{ignored_note}"),
+        format!("添加 {added} 项，展开后 {total} 项{mode_note}{ignored_note}"),
         0,
     );
 }
 
 fn clear_item_paths(weak: &slint::Weak<AppWindow>) {
     edit_items().lock().unwrap().clear();
+    edit_source().lock().unwrap().clear();
     *edit_plan_slot().lock().unwrap() = None;
     let Some(ui) = weak.upgrade() else { return; };
     ui.set_edit_total(0);
@@ -983,13 +1017,11 @@ fn item_dirs_mode(weak: &slint::Weak<AppWindow>, dirs_only: bool) {
     let Some(ui) = weak.upgrade() else { return; };
     ui.set_edit_dirs_only(dirs_only);
     *edit_plan_slot().lock().unwrap() = None;
-    let (total, staged) = {
-        let mut items = edit_items().lock().unwrap();
-        if dirs_only {
-            items.retain(|path| path.is_dir());
-        }
-        (items.len(), items.clone())
-    };
+    let recursive = ui.get_edit_recursive();
+    let source = edit_source().lock().unwrap().clone();
+    let staged = expand_edit_source(&source, dirs_only, recursive);
+    *edit_items().lock().unwrap() = staged.clone();
+    let total = staged.len();
     ui.set_edit_total(total as i32);
     ui.set_edit_rows(empty_rows());
     ui.set_edit_old_width(0.0);
@@ -1005,6 +1037,29 @@ fn item_dirs_mode(weak: &slint::Weak<AppWindow>, dirs_only: bool) {
     );
 }
 
+fn item_recursive_mode(weak: &slint::Weak<AppWindow>, recursive: bool) {
+    let Some(ui) = weak.upgrade() else { return; };
+    *edit_plan_slot().lock().unwrap() = None;
+    let dirs_only = ui.get_edit_dirs_only();
+    let source = edit_source().lock().unwrap().clone();
+    let staged = expand_edit_source(&source, dirs_only, recursive);
+    *edit_items().lock().unwrap() = staged.clone();
+    let total = staged.len();
+    ui.set_edit_total(total as i32);
+    ui.set_edit_rows(empty_rows());
+    ui.set_edit_old_width(0.0);
+    ui.set_edit_new_width(0.0);
+    refresh_item_list(&ui, &staged);
+    set_item_status(
+        &ui,
+        if recursive {
+            format!("已展开子目录文件，共 {total} 项；点“预览”生成改名清单。")
+        } else {
+            format!("仅取文件夹直接层，共 {total} 项；点“预览”生成改名清单。")
+        },
+    );
+}
+
 fn preview_items(weak: &slint::Weak<AppWindow>) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_edit_running() {
@@ -1015,8 +1070,7 @@ fn preview_items(weak: &slint::Weak<AppWindow>) {
         set_item_status(&ui, "请先添加文件或文件夹。");
         return;
     }
-    let dirs_only = ui.get_edit_dirs_only();
-    let recursive = ui.get_edit_recursive();
+    // EDIT_ITEMS 在添加/切换模式时已按 dirs_only / recursive 展开，这里直接作为最终待处理项。
     let seq_mode_ui = ui.get_edit_mode() == 0;
     let Some((seq_mode, width, start, trim_mode, options)) = edit_job(&ui) else {
         return;
@@ -1027,11 +1081,7 @@ fn preview_items(weak: &slint::Weak<AppWindow>) {
 
     let worker = weak.clone();
     std::thread::spawn(move || {
-        let items = if dirs_only {
-            rename_tools::collect_dirs(&raw)
-        } else {
-            rename_tools::collect_files(&raw, recursive)
-        };
+        let items = raw;
         let plan = if seq_mode_ui {
             rename_tools::plan_seq_items(&items, seq_mode, width, start)
         } else {
@@ -1108,6 +1158,7 @@ fn run_item_plan(weak: &slint::Weak<AppWindow>) {
             result.success, result.failed, result.skipped
         );
         edit_items().lock().unwrap().clear();
+        edit_source().lock().unwrap().clear();
         let worker = worker.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = worker.upgrade() {
@@ -2129,8 +2180,14 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = drop_weak.upgrade() else {
                 return slint::winit_030::EventResult::PreventDefault;
             };
-            if ui.get_current_page() == 6 {
-                add_item_paths(&drop_weak, vec![path.clone()]);
+            match ui.get_current_page() {
+                6 => add_item_paths(&drop_weak, vec![path.clone()]),
+                7 => {
+                    // ⑧ 视频压制：把拖入的视频文件/目录填入源路径输入框。
+                    ui.set_tool_source(path.to_string_lossy().to_string().into());
+                    ui.set_tool_status("已选择拖入的视频/目录，点“开始压制”。".into());
+                }
+                _ => {}
             }
             slint::winit_030::EventResult::PreventDefault
         });
@@ -2648,6 +2705,11 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_edit_dirs_mode_changed({
         let weak = weak.clone();
         move |dirs| item_dirs_mode(&weak, dirs)
+    });
+
+    ui.on_edit_recursive_changed({
+        let weak = weak.clone();
+        move |value| item_recursive_mode(&weak, value)
     });
 
     ui.on_edit_files_dropped({
