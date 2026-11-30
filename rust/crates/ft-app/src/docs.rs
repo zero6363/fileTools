@@ -286,7 +286,7 @@ fn copy_image(
     loop {
         let target_name = format!("{underline}_{stem}_{}{ext}", random_tag());
         let target = resource.join(&target_name);
-        if target.exists() {
+        if fsops::path_exists(&target) {
             continue;
         }
         fs::copy(source, &target).map_err(|error| format!("{error}"))?;
@@ -528,7 +528,7 @@ pub fn generate_md(options: MdOptions, log: &mut impl FnMut(String, u8)) -> Resu
             } else {
                 format!("{underline}_{stem}_{}.{ext}", random_tag())
             };
-            if !resource.join(&target_name).exists() {
+            if !fsops::path_exists(&resource.join(&target_name)) {
                 break;
             }
         }
@@ -668,12 +668,12 @@ fn load_font(path: &Path) -> Result<FontVec, String> {
 
 fn unique_png(directory: &Path, base: &str) -> PathBuf {
     let first = directory.join(format!("{base}.png"));
-    if !first.exists() {
+    if !fsops::path_exists(&first) {
         return first;
     }
     for index in 1..10_000 {
         let candidate = directory.join(format!("{base}_{index}.png"));
-        if !candidate.exists() {
+        if !fsops::path_exists(&candidate) {
             return candidate;
         }
     }

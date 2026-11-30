@@ -1,5 +1,8 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use crate::fsops;
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Summary {
@@ -8,6 +11,12 @@ pub struct Summary {
     pub skipped: usize,
     pub failed: usize,
     pub removed_dirs: u32,
+}
+
+fn candidate_key(path: &Path) -> String {
+    path.file_name()
+        .map(|value| value.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
 }
 
 fn split_name(name: &str) -> (String, String) {
@@ -28,7 +37,11 @@ fn collect_recursive(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
             .unwrap_or(false);
         if is_dir {
             collect_recursive(&path, root, out);
-        } else if dir != root && path.is_file() {
+        } else if dir != root
+            && fs::symlink_metadata(&path)
+                .map(|meta| meta.file_type().is_file())
+                .unwrap_or(false)
+        {
             out.push(path);
         }
     }
@@ -51,7 +64,10 @@ fn collect_one_level(root: &Path, out: &mut Vec<PathBuf>) {
         };
         for file in files.flatten() {
             let path = file.path();
-            if path.is_file() {
+            if fs::symlink_metadata(&path)
+                .map(|meta| meta.file_type().is_file())
+                .unwrap_or(false)
+            {
                 out.push(path);
             }
         }
@@ -59,7 +75,7 @@ fn collect_one_level(root: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    match fs::rename(src, dst) {
+    match fsops::rename_light(src, dst) {
         Ok(()) => Ok(()),
         Err(_) => {
             fs::copy(src, dst)?;
@@ -110,6 +126,17 @@ pub fn run(
         }
     ));
 
+    // 性能关键：原来每个候选名都要在磁盘上 exists() 一次（Windows 会打开文件句柄），
+    // 1 万个重名文件可扩展到约 50 万次探测。改为进函数时读一次根目录，
+    // 之后所有占用判断都在内存 HashSet 里完成；每次成功移动再登记新名字。
+    let mut used: HashSet<String> = match fs::read_dir(&root) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+            .collect(),
+        Err(_) => HashSet::new(),
+    };
+
     let mut summary = Summary::default();
     for src in to_move {
         let Some(name) = src.file_name().map(|value| value.to_string_lossy().to_string()) else {
@@ -117,8 +144,9 @@ pub fn run(
             log(format!("  移动失败：{}（文件名无效）", src.display()));
             continue;
         };
+        let key = name.to_lowercase();
         let final_path = root.join(&name);
-        if final_path.exists() {
+        if used.contains(&key) {
             if !rename_on_conflict {
                 summary.skipped += 1;
                 log(format!("  已存在同名文件，跳过（防止覆盖）：{name}"));
@@ -126,18 +154,23 @@ pub fn run(
             }
             let (stem, ext) = split_name(&name);
             let mut index = 1usize;
-            let mut candidate = final_path.clone();
-            while candidate.exists() {
-                candidate = root.join(format!("{stem}_{index}{ext}"));
+            let candidate = loop {
+                let candidate = root.join(format!("{stem}_{index}{ext}"));
+                if !used.contains(&candidate_key(&candidate)) {
+                    break candidate;
+                }
                 index += 1;
-            }
+            };
             summary.renamed += 1;
             log(format!(
                 "  重名自动改名：{name} -> {}",
                 candidate.file_name().unwrap_or_default().to_string_lossy()
             ));
             match move_file(&src, &candidate) {
-                Ok(()) => summary.moved += 1,
+                Ok(()) => {
+                    summary.moved += 1;
+                    used.insert(candidate_key(&candidate));
+                }
                 Err(error) => {
                     summary.failed += 1;
                     log(format!("  移动失败：{} -> {error}", src.display()));
@@ -145,7 +178,10 @@ pub fn run(
             }
         } else {
             match move_file(&src, &final_path) {
-                Ok(()) => summary.moved += 1,
+                Ok(()) => {
+                    summary.moved += 1;
+                    used.insert(key);
+                }
                 Err(error) => {
                     summary.failed += 1;
                     log(format!("  移动失败：{} -> {error}", src.display()));
@@ -193,6 +229,22 @@ mod tests {
         assert!(text.contains("跳过 2 个"));
         assert!(text.contains("失败 1 个"));
         assert!(text.contains("删除空文件夹 4 个"));
+    }
+
+    #[test]
+    fn renames_multiple_sources_with_in_memory_name_set() {
+        let root = temp_dir("multi");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("a").join("same.txt"), b"a").unwrap();
+        fs::write(root.join("b").join("same.txt"), b"b").unwrap();
+
+        let summary = run(&root, true, false, true, &mut |_| {}).unwrap();
+        assert_eq!(summary.moved, 2);
+        assert_eq!(summary.renamed, 1);
+        assert!(root.join("same.txt").exists());
+        assert!(root.join("same_1.txt").exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

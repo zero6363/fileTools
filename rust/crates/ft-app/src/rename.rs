@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use crate::fsops;
 
 #[derive(Clone, Debug)]
 pub struct PlanItem {
@@ -149,7 +150,7 @@ pub fn apply(plan: &Plan, mut log: impl FnMut(&str)) -> (usize, usize, Vec<Strin
     let mut failed = 0;
     let mut errors = Vec::new();
     for item in &plan.items {
-        if item.new.exists() {
+        if fsops::path_exists(&item.new) {
             failed += 1;
             let message = format!("失败：{} 原因:目标文件已存在", item.old.display());
             log(&message);

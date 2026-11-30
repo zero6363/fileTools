@@ -41,7 +41,7 @@ export component PathRenamePage inherits Rectangle {
             height: 38px;
             width: parent.width;
             text: "把文件名改成带目录层级的名称（如 根目录-子目录-原名），先预览确认后再执行。\n重命名后路径超过 255 字符的文件会被跳过，不会做截断。";
-            font-size: 12.5px;
+            font-size: 14.5px;
             color: Theme.muted;
             vertical-alignment: top;
         }
@@ -62,7 +62,7 @@ export component PathRenamePage inherits Rectangle {
                 Text {
                     width: Theme.label-column;
                     text: "目标文件夹：";
-                    font-size: 13.5px;
+                    font-size: 15.5px;
                     color: Theme.text-2;
                     vertical-alignment: center;
                 }
@@ -157,7 +157,7 @@ export component PathRenamePage inherits Rectangle {
 
                             Text {
                                 text: "原文件(相对路径)";
-                                font-size: 12.5px;
+                                font-size: 14.5px;
                                 font-weight: 600;
                                 color: Theme.muted;
                                 vertical-alignment: center;
@@ -184,7 +184,7 @@ export component PathRenamePage inherits Rectangle {
                                     old-text := Text {
                                         x: 10px;
                                         text: row.old;
-                                        font-size: 12.5px;
+                                        font-size: 14.5px;
                                         color: Theme.text-2;
                                         vertical-alignment: center;
                                     }
@@ -209,7 +209,7 @@ export component PathRenamePage inherits Rectangle {
 
                             Text {
                                 text: "重命名后(相对路径)";
-                                font-size: 12.5px;
+                                font-size: 14.5px;
                                 font-weight: 600;
                                 color: Theme.muted;
                                 vertical-alignment: center;
@@ -236,7 +236,7 @@ export component PathRenamePage inherits Rectangle {
                                     new-text := Text {
                                         x: 10px;
                                         text: row.new;
-                                        font-size: 12.5px;
+                                        font-size: 14.5px;
                                         color: Theme.text-2;
                                         vertical-alignment: center;
                                     }
@@ -262,7 +262,7 @@ export component PathRenamePage inherits Rectangle {
                     Text {
                         height: 16px;
                         text: "因重命名后路径超过 255 字符被跳过的文件";
-                        font-size: 12.5px;
+                        font-size: 14.5px;
                         font-weight: 600;
                         color: Theme.muted;
                         vertical-alignment: center;
@@ -272,7 +272,7 @@ export component PathRenamePage inherits Rectangle {
                         vertical-stretch: 1;
                         text: root.long-paths;
                         read-only: true;
-                        font-size: 12.5px;
+                        font-size: 14.5px;
                     }
                 }
             }
@@ -287,7 +287,7 @@ export component PathRenamePage inherits Rectangle {
             height: 22px;
             width: parent.width;
             text: root.status-note;
-            font-size: 12.5px;
+            font-size: 14.5px;
             color: Theme.faint;
             vertical-alignment: center;
             overflow: elide;

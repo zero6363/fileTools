@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
+use crate::fsops;
 
 pub const ALL_FILES: &str = "*";
 
@@ -289,7 +290,7 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
 
     for group_index in 1..=total_groups {
         let group_dir = options.source.join(format!("{prefix}_{group_index}"));
-        if group_dir.exists() && !group_dir.is_dir() {
+        if fsops::path_exists(&group_dir) && !group_dir.is_dir() {
             return Err(format!(
                 "目标路径已被同名文件占用，无法创建文件夹：{}",
                 group_dir.display()
@@ -329,7 +330,7 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
                     continue;
                 }
             }
-            if target_path.exists() {
+            if fsops::path_exists(&target_path) {
                 summary.skipped += 1;
                 log(
                     format!("  跳过（分组文件夹内已存在同名文件，防止覆盖）：{name}"),
@@ -400,7 +401,7 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
         let folder_path = options.source.join(&folder_name);
 
         if !folders.contains(&folder_name) {
-            if folder_path.exists() && !folder_path.is_dir() {
+            if fsops::path_exists(&folder_path) && !folder_path.is_dir() {
                 summary.failed += 1;
                 log(
                     format!("目标路径已被同名文件占用，跳过：{name} -> {folder_name}"),
@@ -430,7 +431,7 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
                 continue;
             }
         }
-        if target_path.exists() {
+        if fsops::path_exists(&target_path) {
             summary.skipped += 1;
             log(
                 format!("  跳过（{folder_name} 内已存在同名文件，防止覆盖）：{name}"),

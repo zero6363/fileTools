@@ -16,6 +16,7 @@ use crate::flatten;
 use crate::grouping;
 use crate::rename;
 use crate::tools;
+use crate::fsops;
 
 struct Args {
     page: i64,
@@ -186,7 +187,7 @@ pub fn run(argv: &[String]) -> i32 {
     };
 
     // ① ReSoBackup 的输入是文件（或 .rsmeta），其余页面要求路径存在。
-    if args.page != 20 && !args.source.exists() {
+    if args.page != 20 && !fsops::path_exists(&args.source) {
         println!("RESULT\tERR\t路径不存在：{}", args.source.display());
         return 1;
     }

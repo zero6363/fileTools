@@ -17,6 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::ffmpeg;
+use crate::fsops;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -829,7 +830,7 @@ fn move_into(source: &Path, folder: &Path) -> Result<PathBuf, String> {
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_default();
     let mut target = folder.join(&name);
-    if target.exists() {
+    if fsops::path_exists(&target) {
         let stem = source
             .file_stem()
             .map(|value| value.to_string_lossy().to_string())
@@ -844,7 +845,7 @@ fn move_into(source: &Path, folder: &Path) -> Result<PathBuf, String> {
             } else {
                 folder.join(format!("{stem}_{index}.{ext}"))
             };
-            if !candidate.exists() {
+            if !fsops::path_exists(&candidate) {
                 target = candidate;
                 break;
             }
@@ -1072,7 +1073,7 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
             .map(|value| value.to_string_lossy().to_string())
             .unwrap_or_default();
         let dest = out_dir.join(output_name(&source, quality, options.mode));
-        if dest.exists() {
+        if fsops::path_exists(&dest) {
             summary.skipped += 1;
             log(format!("跳过·成品已存在　{label}"), 0);
             continue;

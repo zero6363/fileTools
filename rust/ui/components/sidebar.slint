@@ -26,7 +26,7 @@ component NavItem inherits Rectangle {
         width: 22px;
         height: parent.height;
         text: root.num;
-        font-size: 14px;
+        font-size: 16px;
         font-weight: 500;
         color: root.active ? Theme.accent-ink : Theme.muted;
         vertical-alignment: center;
@@ -37,7 +37,7 @@ component NavItem inherits Rectangle {
         width: parent.width - 60px;
         height: parent.height;
         text: root.label;
-        font-size: 16px;
+        font-size: 18px;
         font-weight: root.active ? 600 : 400;
         color: root.active ? #1b2140 : Theme.text-3;
         vertical-alignment: center;
@@ -69,7 +69,7 @@ component NavGroup inherits VerticalLayout {
         x: 20px;
         width: parent.width - 36px;
         text: root.title;
-        font-size: 14px;
+        font-size: 16px;
         font-weight: 500;
         color: Theme.muted;
         vertical-alignment: center;
@@ -128,7 +128,7 @@ export component Sidebar inherits Rectangle {
 
                 Text {
                     text: "文";
-                    font-size: 18px;
+                    font-size: 20px;
                     font-weight: 600;
                     color: Theme.accent-ink;
                     horizontal-alignment: center;
@@ -142,7 +142,7 @@ export component Sidebar inherits Rectangle {
                 width: parent.width - 80px;
                 height: 22px;
                 text: "文件工具箱";
-                font-size: 18px;
+                font-size: 20px;
                 font-weight: 600;
                 color: Theme.ink;
                 vertical-alignment: center;
@@ -154,7 +154,7 @@ export component Sidebar inherits Rectangle {
                 width: parent.width - 80px;
                 height: 16px;
                 text: "v3 · Rust";
-                font-size: 13px;
+                font-size: 15px;
                 color: Theme.muted;
                 vertical-alignment: center;
             }
@@ -247,7 +247,7 @@ export component Sidebar inherits Rectangle {
                 text: root.uses-ffmpeg
                     ? (root.ffmpeg-ready ? "FFmpeg 就绪" : "需要 FFmpeg")
                     : "本页无需 FFmpeg";
-                font-size: 12.5px;
+                font-size: 14.5px;
                 color: root.uses-ffmpeg && !root.ffmpeg-ready
                     ? Theme.warning
                     : Theme.muted;
@@ -260,7 +260,7 @@ export component Sidebar inherits Rectangle {
                 width: 36px;
                 height: 24px;
                 text: "设置";
-                font-size: 12.5px;
+                font-size: 14.5px;
                 color: Theme.faint;
                 horizontal-alignment: right;
                 vertical-alignment: center;

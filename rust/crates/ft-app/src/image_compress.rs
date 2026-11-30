@@ -12,6 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::ffmpeg;
+use crate::fsops;
 
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"];
 
@@ -186,7 +187,7 @@ fn is_animated(path: &Path) -> bool {
 }
 
 fn avoid_collision(target: &Path, source: &Path) -> PathBuf {
-    if target == source || !target.exists() {
+    if target == source || !fsops::path_exists(&target) {
         return target.to_path_buf();
     }
     let parent = target.parent().unwrap_or(Path::new("."));
@@ -205,7 +206,7 @@ fn avoid_collision(target: &Path, source: &Path) -> PathBuf {
             format!("{stem}_{index}.{ext}")
         };
         let candidate = parent.join(name);
-        if !candidate.exists() {
+        if !fsops::path_exists(&candidate) {
             return candidate;
         }
     }
@@ -412,7 +413,7 @@ fn compress_one(
             "压缩后体积更大"
         }));
     }
-    if target != source && target.exists() {
+    if target != source && fsops::path_exists(&target) {
         let _ = fs::remove_file(&target);
     }
     fs::rename(&temp, &target).map_err(|error| {
@@ -420,7 +421,7 @@ fn compress_one(
         format!("替换目标文件失败：{error}")
     })?;
     // 统一 JPG 且覆盖原图：旧扩展名文件（如 .png）删除
-    if options.save_mode == 0 && target != source && source.exists() {
+    if options.save_mode == 0 && target != source && fsops::path_exists(&source) {
         let _ = fs::remove_file(source);
     }
     Ok(Outcome::Ok { before, after })

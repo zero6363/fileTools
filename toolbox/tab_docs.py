@@ -515,18 +515,21 @@ def merge_files(target_dir, target_suffix, scan_subdir, out_suffix=None):
 
     success_count = 0
     error_log = ""
-    total_text = ""
+    # 性能：原来 total_text += block 每轮都会复制已累积的整段文本，
+    # 3000 个 16 KB 文件累计搬运约 72 GB。改为先收集分片再一次性 join。
+    parts = []
     for index, (fpath, fname) in enumerate(file_list):
         try:
             content = read_text_auto(fpath)
             block = f"===== 文件：{fname} 路径：{fpath} =====\n{content}"
             if index != len(file_list) - 1:
                 block += split_line
-            total_text += block
+            parts.append(block)
             success_count += 1
         except Exception as e:
             error_log += f"读取失败 {fpath}：{str(e)}\n"
             continue
+    total_text = "".join(parts)
 
     # 输出文件名 = 第一个文件名（去掉目标后缀）+ _合并结果 + 输出后缀
     first_name = file_list[0][1]

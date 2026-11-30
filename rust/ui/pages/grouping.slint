@@ -51,7 +51,7 @@ export component GroupingPage inherits Rectangle {
             height: 54px;
             width: parent.width;
             text: "按数量：按后缀分组（.jpg / .txt / .mp4，* = 所有文件、任意后缀），每组数量可自定义；\n可先按文件名或文件大小升/降序排列，再依次切分每组（默认文件名升序）；\n按年月：按修改时间归入 年-月 文件夹。同名文件自动跳过，不覆盖。";
-            font-size: 12.5px;
+            font-size: 14.5px;
             color: Theme.muted;
             vertical-alignment: top;
         }
@@ -72,7 +72,7 @@ export component GroupingPage inherits Rectangle {
                 Text {
                     width: Theme.label-column;
                     text: "分组方式：";
-                    font-size: 13.5px;
+                    font-size: 15.5px;
                     color: Theme.text-2;
                     vertical-alignment: center;
                 }
@@ -91,7 +91,7 @@ export component GroupingPage inherits Rectangle {
                     text: root.mode-index == 0
                         ? "每组 N 个文件一个文件夹：前缀_1、前缀_2 …"
                         : "按修改时间归入 2026-11 这类年-月文件夹";
-                    font-size: 12.5px;
+                    font-size: 14.5px;
                     color: Theme.faint;
                     vertical-alignment: center;
                     overflow: elide;
@@ -105,7 +105,7 @@ export component GroupingPage inherits Rectangle {
                 Text {
                     width: Theme.label-column;
                     text: "源目录：";
-                    font-size: 13.5px;
+                    font-size: 15.5px;
                     color: Theme.text-2;
                     vertical-alignment: center;
                 }
@@ -130,7 +130,7 @@ export component GroupingPage inherits Rectangle {
                 Text {
                     width: Theme.label-column;
                     text: "文件后缀：";
-                    font-size: 13.5px;
+                    font-size: 15.5px;
                     color: Theme.text-2;
                     vertical-alignment: center;
                 }
@@ -155,7 +155,7 @@ export component GroupingPage inherits Rectangle {
                     text: root.mode-index == 0
                         ? "任意后缀可直接输入；* = 所有文件（不限后缀）"
                         : "默认 * = 所有文件；也可限定 .jpg / .mp4 等";
-                    font-size: 12.5px;
+                    font-size: 14.5px;
                     color: Theme.faint;
                     vertical-alignment: center;
                     overflow: elide;
@@ -169,7 +169,7 @@ export component GroupingPage inherits Rectangle {
 
                 Text {
                     text: "快选：";
-                    font-size: 12.5px;
+                    font-size: 14.5px;
                     color: Theme.faint;
                     vertical-alignment: center;
                 }
@@ -191,7 +191,7 @@ export component GroupingPage inherits Rectangle {
                 Text {
                     width: Theme.label-column;
                     text: "每组数量：";
-                    font-size: 13.5px;
+                    font-size: 15.5px;
                     color: Theme.text-2;
                     vertical-alignment: center;
                 }
@@ -206,7 +206,7 @@ export component GroupingPage inherits Rectangle {
 
                 Text {
                     text: "个 / 组";
-                    font-size: 13.5px;
+                    font-size: 15.5px;
                     color: Theme.text-3;
                     vertical-alignment: center;
                 }
@@ -214,7 +214,7 @@ export component GroupingPage inherits Rectangle {
                 Text {
                     horizontal-stretch: 1;
                     text: "1 ~ 1000000；最后一组不足也单独成组";
-                    font-size: 12.5px;
+                    font-size: 14.5px;
                     color: Theme.faint;
                     vertical-alignment: center;
                     overflow: elide;
@@ -228,7 +228,7 @@ export component GroupingPage inherits Rectangle {
                 Text {
                     width: Theme.label-column;
                     text: "文件夹前缀：";
-                    font-size: 13.5px;
+                    font-size: 15.5px;
                     color: Theme.text-2;
                     vertical-alignment: center;
                 }
@@ -242,7 +242,7 @@ export component GroupingPage inherits Rectangle {
                 Text {
                     horizontal-stretch: 1;
                     text: "随后缀自动变化，生成前缀_1、前缀_2 …";
-                    font-size: 12.5px;
+                    font-size: 14.5px;
                     color: Theme.faint;
                     vertical-alignment: center;
                     overflow: elide;
@@ -256,7 +256,7 @@ export component GroupingPage inherits Rectangle {
                 Text {
                     width: Theme.label-column;
                     text: "排序方式：";
-                    font-size: 13.5px;
+                    font-size: 15.5px;
                     color: Theme.text-2;
                     vertical-alignment: center;
                 }
@@ -276,7 +276,7 @@ export component GroupingPage inherits Rectangle {
                 Text {
                     horizontal-stretch: 1;
                     text: "先按此顺序排列，再依次切分每组";
-                    font-size: 12.5px;
+                    font-size: 14.5px;
                     color: Theme.faint;
                     vertical-alignment: center;
                     overflow: elide;
@@ -334,7 +334,7 @@ export component GroupingPage inherits Rectangle {
             height: 26px;
             width: parent.width;
             text: root.status-note;
-            font-size: 12.5px;
+            font-size: 14.5px;
             color: Theme.muted;
             vertical-alignment: center;
             overflow: elide;

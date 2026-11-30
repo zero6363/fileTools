@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use crate::fsops;
 
 const MP4_EXTS: &[&str] = &["mp4", "m4v", "mov", "3gp", "3g2", "f4v", "m4a", "m4b"];
 const MKV_EXTS: &[&str] = &["mkv", "webm", "mka"];
@@ -836,7 +837,7 @@ fn normalize_exts(text: &str) -> HashSet<String> {
 }
 
 fn unique_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+    if !fsops::path_exists(&path) {
         return path.to_path_buf();
     }
     let stem = path
@@ -855,7 +856,7 @@ fn unique_path(path: &Path) -> PathBuf {
             format!("{stem}_{index}.{ext}")
         };
         let candidate = parent.join(name);
-        if !candidate.exists() {
+        if !fsops::path_exists(&candidate) {
             return candidate;
         }
     }

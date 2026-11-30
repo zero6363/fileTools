@@ -16,6 +16,7 @@ use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use crate::fsops;
 
 const SHARD_MAGIC: &[u8; 4] = b"RSBK";
 const SHARD_HEADER: usize = 31;
@@ -959,7 +960,7 @@ pub fn run_restore(
     };
     fs::create_dir_all(&out_dir).map_err(|error| format!("创建输出目录失败：{error}"))?;
     let mut dest = out_dir.join(&original_name);
-    if dest.exists() {
+    if fsops::path_exists(&dest) {
         let stem = dest
             .file_stem()
             .map(|value| value.to_string_lossy().to_string())
@@ -974,7 +975,7 @@ pub fn run_restore(
             } else {
                 out_dir.join(format!("{stem}_{index}.{ext}"))
             };
-            if !candidate.exists() {
+            if !fsops::path_exists(&candidate) {
                 dest = candidate;
                 break;
             }

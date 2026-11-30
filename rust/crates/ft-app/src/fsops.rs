@@ -73,6 +73,43 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     left.len().cmp(&right.len())
 }
 
+/// 只判断路径是否占用：Windows 上比 `Path::exists()` 轻得多，
+/// 后者会打开文件句柄再关闭（海量文件改名时差距明显）。
+#[inline]
+pub fn path_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+}
+
+#[cfg(windows)]
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// 不覆盖目标的轻量改名。`std::fs::rename` 在 Windows 上会带
+/// MOVEFILE_REPLACE_EXISTING，杀软过滤驱动下每次都更贵；调用方已确认目标不存在。
+#[cfg(windows)]
+pub fn rename_light(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_wide = wide_path(src);
+    let dst_wide = wide_path(dst);
+    let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn rename_light(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
 pub fn sort_natural<T: AsRef<Path>>(items: &mut [T]) {
     items.sort_by(|a, b| {
         natural_cmp(
@@ -84,7 +121,7 @@ pub fn sort_natural<T: AsRef<Path>>(items: &mut [T]) {
 
 /// 目标已存在时生成 `_1`、`_2` 后缀的唯一路径（与 `get_unique_path` 一致）。
 pub fn unique_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+    if !path_exists(path) {
         return path.to_path_buf();
     }
     let stem = path
@@ -97,7 +134,7 @@ pub fn unique_path(path: &Path) -> PathBuf {
         .unwrap_or_default();
     for index in 1..10_000 {
         let candidate = path.with_file_name(format!("{stem}_{index}{ext}"));
-        if !candidate.exists() {
+        if !path_exists(&candidate) {
             return candidate;
         }
     }
@@ -173,7 +210,7 @@ pub fn apply_two_phase(changes: &[Change], log: &mut impl FnMut(String)) -> Appl
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
 
     for (index, change) in changes.iter().enumerate() {
-        if !change.old.exists() {
+        if !path_exists(&change.old) {
             result.skipped += 1;
             log(format!("跳过（原文件不存在）：{}", change.old.display()));
             continue;
@@ -186,14 +223,14 @@ pub fn apply_two_phase(changes: &[Change], log: &mut impl FnMut(String)) -> Appl
         let mut temp = change
             .old
             .with_file_name(format!(".__tb_tmp_{index}_{name}"));
-        while temp.exists() {
+        while path_exists(&temp) {
             let current = temp
                 .file_name()
                 .map(|value| value.to_string_lossy().to_string())
                 .unwrap_or_default();
             temp = temp.with_file_name(format!("{current}_"));
         }
-        match fs::rename(&change.old, &temp) {
+        match rename_light(&change.old, &temp) {
             Ok(()) => staged.push((temp, change.new.clone(), change.old.clone())),
             Err(error) => {
                 result.failed += 1;
@@ -205,9 +242,9 @@ pub fn apply_two_phase(changes: &[Change], log: &mut impl FnMut(String)) -> Appl
     }
 
     for (temp, target, original) in staged {
-        if target.exists() {
+        if path_exists(&target) {
             // 目标名被计划外文件占用：还原并跳过，绝不覆盖。
-            let _ = fs::rename(&temp, &original);
+            let _ = rename_light(&temp, &original);
             result.failed += 1;
             let message = format!(
                 "失败：{} 原因:目标文件已存在，已还原原名",
@@ -217,7 +254,7 @@ pub fn apply_two_phase(changes: &[Change], log: &mut impl FnMut(String)) -> Appl
             result.errors.push(message);
             continue;
         }
-        match fs::rename(&temp, &target) {
+        match rename_light(&temp, &target) {
             Ok(()) => {
                 result.success += 1;
                 log(format!(
@@ -227,7 +264,7 @@ pub fn apply_two_phase(changes: &[Change], log: &mut impl FnMut(String)) -> Appl
                 ));
             }
             Err(error) => {
-                let _ = fs::rename(&temp, &original);
+                let _ = rename_light(&temp, &original);
                 result.failed += 1;
                 let message = format!("失败：{} -> {error}", original.display());
                 log(message.clone());

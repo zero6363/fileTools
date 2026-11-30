@@ -292,7 +292,7 @@ fn extract_one(
             }
             Err(error) => {
                 let _ = fs::remove_file(&temp);
-                if dest.exists() {
+                if fsops::path_exists(&dest) {
                     return (Ok(name), "skip");
                 }
                 return (Err(format!("改名失败 {name}：{error}")), "fail");

@@ -85,7 +85,7 @@ fn walk_files(root: &Path, recursive: bool) -> Result<Vec<PathBuf>, String> {
 }
 
 fn unique_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+    if !fsops::path_exists(&path) {
         return path.to_path_buf();
     }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
@@ -97,7 +97,7 @@ fn unique_path(path: &Path) -> PathBuf {
             format!("{stem}_{i}.{ext}")
         };
         let candidate = path.with_file_name(name);
-        if !candidate.exists() {
+        if !fsops::path_exists(&candidate) {
             return candidate;
         }
     }
@@ -105,7 +105,7 @@ fn unique_path(path: &Path) -> PathBuf {
 }
 
 fn copy_one(src: &Path, dest: &Path, overwrite: bool) -> Result<u64, String> {
-    if dest.exists() && !overwrite {
+    if fsops::path_exists(&dest) && !overwrite {
         return Ok(0);
     }
     if let Some(parent) = dest.parent() {
@@ -480,7 +480,7 @@ fn page_webp(p: &Params, log: Logger) -> Result<String, String> {
                 }
             }
             Err(error) => {
-                if file.exists() {
+                if fsops::path_exists(&file) {
                     errors += 1;
                     warn(log, format!("{}：{error}", file.display()));
                 } else {
@@ -992,7 +992,7 @@ fn page_robocopy(p: &Params, log: Logger) -> Result<String, String> {
 }
 
 pub fn run(p: Params, log: Logger) -> Result<String, String> {
-    if !p.source.exists() {
+    if !fsops::path_exists(&p.source) {
         return Err(format!("路径不存在：{}", p.source.display()));
     }
     match p.page {

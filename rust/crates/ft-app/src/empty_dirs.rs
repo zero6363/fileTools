@@ -45,6 +45,13 @@ fn visit(dir: &Path, root: &Path, log: &mut impl FnMut(String), deleted: &mut u3
     }
 }
 
+/// 完成弹窗文案：明确展示删除数量与扫描轮次。
+pub fn completion_text(rounds: u32, deleted: u32) -> String {
+    format!(
+        "完成：删除 {deleted} 个空文件夹（共扫描 {rounds} 轮）。\n详情见运行日志。"
+    )
+}
+
 pub fn remove_empty_loop(root: &Path, log: &mut impl FnMut(String)) -> Result<(u32, u32), String> {
     if !root.is_dir() {
         return Err(format!("目录不存在或无法访问：{}", root.display()));
@@ -80,6 +87,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ft-empty-{tag}-{unique}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn completion_text_shows_deleted_count() {
+        let text = completion_text(3, 12);
+        assert!(text.contains("删除 12 个空文件夹"));
+        assert!(text.contains("共扫描 3 轮"));
     }
 
     #[test]

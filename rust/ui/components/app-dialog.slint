@@ -29,7 +29,7 @@ export component AppDialog inherits Rectangle {
     }
 
     visible: root.opened;
-    background: #00000055;
+    background: #00000066;
     z: 100;
 
     key-scope := FocusScope {
@@ -54,102 +54,114 @@ export component AppDialog inherits Rectangle {
             clicked => {}
         }
 
-    card := Rectangle {
-        width: 440px;
-        height: min(360px, msg.preferred-height + 158px);
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        border-radius: Theme.radius-modal;
-        border-width: 1px;
-        border-color: Theme.line;
-        background: Theme.white;
-        drop-shadow-blur: 24px;
-        drop-shadow-color: #00000033;
-        drop-shadow-offset-y: 8px;
+        card := Rectangle {
+            width: min(640px, parent.width - 48px);
+            height: min(540px, max(220px, msg.height + 196px));
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius-modal + 4px;
+            border-width: 1px;
+            border-color: Theme.line;
+            background: Theme.white;
+            clip: true;
+            drop-shadow-blur: 32px;
+            drop-shadow-color: #00000044;
+            drop-shadow-offset-y: 10px;
 
-        VerticalLayout {
-            padding: 22px;
-            spacing: 8px;
+            VerticalLayout {
+                padding: 26px;
+                spacing: 14px;
 
-            HorizontalLayout {
-                height: 26px;
-                spacing: 10px;
+                HorizontalLayout {
+                    height: 38px;
+                    spacing: 12px;
+
+                    Rectangle {
+                        width: 34px;
+                        height: 34px;
+                        border-radius: 17px;
+                        background: root.kind == 3 ? #faeaea : root.kind == 2 ? #fbf1dc : root.kind == 1 ? #e8f4ed : root.kind == 4 ? #fff4e4 : Theme.accent-soft;
+
+                        Text {
+                            text: root.kind == 3 ? "!" : root.kind == 2 ? "!" : root.kind == 1 ? "✓" : root.kind == 4 ? "?" : "i";
+                            font-size: Theme.font-body + 1px;
+                            font-weight: 700;
+                            color: root.kind == 3 ? Theme.danger : root.kind == 2 ? Theme.warning : root.kind == 1 ? Theme.success : root.kind == 4 ? #9a6512 : Theme.accent;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.title;
+                        font-size: Theme.font-section + 4px;
+                        font-weight: 600;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    close-touch := TouchArea {
+                        width: 30px;
+                        height: 30px;
+                        clicked => {
+                            root.default-action();
+                        }
+
+                        Text {
+                            text: "✕";
+                            font-size: Theme.font-body;
+                            color: Theme.faint;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
 
                 Rectangle {
-                    width: 24px;
-                    height: 24px;
-                    border-radius: 12px;
-                    background: root.kind == 3 ? #f8e8e8 : root.kind == 2 ? #faf0dc : root.kind == 1 ? #e7f3ec : Theme.accent-soft;
-
-                    Text {
-                        text: root.kind == 3 ? "!" : root.kind == 2 ? "!" : root.kind == 1 ? "✓" : "i";
-                        font-size: 14px;
-                        font-weight: 700;
-                        color: root.kind == 3 ? Theme.danger : root.kind == 2 ? Theme.warning : root.kind == 1 ? Theme.success : Theme.accent;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                    height: 1px;
+                    background: Theme.line-soft;
                 }
 
-                Text {
-                    horizontal-stretch: 1;
-                    text: root.title;
-                    font-size: 18px;
-                    font-weight: 600;
-                    color: Theme.ink;
-                    vertical-alignment: center;
+                msg := Text {
+                    width: 100%;
+                    height: min(280px, self.preferred-height);
+                    text: root.message;
+                    font-size: Theme.font-body;
+                    color: Theme.text-2;
+                    wrap: word-wrap;
+                    vertical-alignment: top;
+                    overflow: elide;
                 }
 
-                close-touch := TouchArea {
-                    width: 24px;
-                    height: 24px;
-                    clicked => {
-                        root.secondary();
-                    }
-
-                    Text {
-                        text: "✕";
-                        font-size: 15px;
-                        color: Theme.faint;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            msg := Text {
-                height: min(200px, self.preferred-height);
-                width: parent.width;
-                text: root.message;
-                font-size: 13.5px;
-                color: Theme.text-2;
-                wrap: word-wrap;
-                vertical-alignment: top;
-                overflow: elide;
-            }
-
-            HorizontalLayout {
-                height: 32px;
-                spacing: 8px;
-                alignment: end;
-
-                if root.show-cancel : AppButton {
-                    label: root.cancel-label;
-                    kind: ButtonKind.ghost;
-                    clicked => {
-                        root.secondary();
-                    }
+                Rectangle {
+                    height: 1px;
+                    background: Theme.line-soft;
                 }
 
-                AppButton {
-                    label: root.primary-label;
-                    kind: ButtonKind.primary;
-                    clicked => {
-                        root.primary();
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 10px;
+                    alignment: end;
+
+                    if root.show-cancel : AppButton {
+                        label: root.cancel-label;
+                        kind: ButtonKind.ghost;
+                        clicked => {
+                            root.secondary();
+                        }
+                    }
+
+                    AppButton {
+                        label: root.primary-label;
+                        kind: ButtonKind.primary;
+                        clicked => {
+                            root.primary();
+                        }
                     }
                 }
             }
         }
-    }
     }
 }

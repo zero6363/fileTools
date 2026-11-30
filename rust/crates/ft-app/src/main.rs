@@ -99,10 +99,31 @@ fn pending_slot() -> &'static Mutex<Option<PendingAction>> {
     PENDING_ACTION.get_or_init(|| Mutex::new(None))
 }
 
+/// 弹窗正文按字符数预换行：Slint 的 word-wrap 不会拆开长路径/英文串，
+/// 直接塞给 Text 会出现右侧溢出；这里提前断行，保证完整可读。
+fn wrap_dialog_message(message: &str, limit: usize) -> String {
+    let chars: Vec<char> = message.chars().collect();
+    let mut out = String::with_capacity(message.len() + 16);
+    let mut line = 0usize;
+    for (index, ch) in chars.iter().enumerate() {
+        out.push(*ch);
+        if *ch == '\n' {
+            line = 0;
+            continue;
+        }
+        line += 1;
+        if line >= limit && index + 1 < chars.len() && chars[index + 1] != '\n' {
+            out.push('\n');
+            line = 0;
+        }
+    }
+    out
+}
+
 fn post_dialog(kind: DialogKind, title: &str, message: &str, show_cancel: bool, primary: &str) {
     let Some(weak) = ui_slot().lock().unwrap().clone() else { return; };
     let title = title.to_string();
-    let message = message.to_string();
+    let message = wrap_dialog_message(message, 32);
     let primary = primary.to_string();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = weak.upgrade() {
@@ -364,11 +385,15 @@ fn begin_empty(weak: &slint::Weak<AppWindow>, source: PathBuf) {
         let logger = worker.clone();
         let mut log = move |message: String| push_empty_log(&logger, message, 0);
         let result = empty_dirs::remove_empty_loop(&source, &mut log);
-        let (status, succeeded) = match &result {
-            Ok((_rounds, deleted)) => (format!("完成：删除 {deleted} 个空文件夹"), true),
+        let (status, succeeded, completion) = match &result {
+            Ok((rounds, deleted)) => (
+                format!("完成：删除 {deleted} 个空文件夹"),
+                true,
+                empty_dirs::completion_text(*rounds, *deleted),
+            ),
             Err(message) => {
                 push_empty_log(&worker, format!("清理失败：{message}"), 2);
-                (format!("清理失败：{message}"), false)
+                (format!("清理失败：{message}"), false, String::new())
             }
         };
         let worker = worker.clone();
@@ -377,7 +402,7 @@ fn begin_empty(weak: &slint::Weak<AppWindow>, source: PathBuf) {
                 ui.set_empty_status(status.into());
                 ui.set_empty_running(false);
                 if succeeded {
-                    show_info("完成", "清理结束，详情见日志。");
+                    show_info("完成", &completion);
                 }
             }
         });
@@ -2614,6 +2639,22 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.run()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_dialog_message;
+
+    #[test]
+    fn dialog_message_breaks_long_paths_without_losing_text() {
+        let raw = "将删除【C:\\Users\\Admin\\AppData\\Local\\Temp\\超长中文路径名称\\子目录】下所有空文件夹。\n确认继续？";
+        let wrapped = wrap_dialog_message(raw, 12);
+        assert!(wrapped.lines().count() >= 4);
+        assert!(wrapped.lines().all(|line| line.chars().count() <= 12));
+        let compact: String = wrapped.chars().filter(|ch| *ch != '\n').collect();
+        assert!(compact.contains("确认继续？"));
+        assert!(compact.contains("AppData"));
+    }
 }
 
 

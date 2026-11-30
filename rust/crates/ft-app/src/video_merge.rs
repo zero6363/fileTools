@@ -16,6 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::ffmpeg;
+use crate::fsops;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -557,7 +558,7 @@ fn suffix_for(items: &[&PlanItem], sig: &Signature) -> &'static str {
 }
 
 fn unique_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+    if !fsops::path_exists(&path) {
         return path.to_path_buf();
     }
     let stem = path
@@ -575,7 +576,7 @@ fn unique_path(path: &Path) -> PathBuf {
         } else {
             parent.join(format!("{stem}_{index}.{ext}"))
         };
-        if !candidate.exists() {
+        if !fsops::path_exists(&candidate) {
             return candidate;
         }
     }
@@ -982,7 +983,7 @@ fn free_space(path: &Path) -> Option<u64> {
     {
         use std::os::windows::ffi::OsStrExt;
         let mut probe = path.to_path_buf();
-        while !probe.exists() {
+        while !fsops::path_exists(&probe) {
             if !probe.pop() {
                 return None;
             }
