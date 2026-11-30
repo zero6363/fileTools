@@ -810,6 +810,63 @@ def run_interop(exe, base):
     return problems
 
 
+
+# --------------------------------------------------------------------------
+# ㉑ 哈希库互操作：Rust 建档 → Python 读库校验 → 变更后再预检
+# --------------------------------------------------------------------------
+
+def run_hashscan_interop(exe, base):
+    from toolbox import tab_hashscan
+
+    work = os.path.join(base, "hash")
+    os.makedirs(work, exist_ok=True)
+    original = {"a.txt": b"alpha", "b.bin": bytes(range(256))}
+    write_tree(work, original)
+    db = os.path.join(work, "filehash.db")
+    problems = []
+
+    case = {"page": 21, "args": {"select": 2, "check1": True, "out": db}, "timeout": 600}
+    _code, ok, result, _body = run_rust(exe, case, work, base)
+    if not ok:
+        return [f"Rust 完整建档失败：{result}"]
+
+    handle = tab_hashscan.HashDB(db)
+    handle.open(readonly=True)
+    total, active, deleted, total_bytes, nohash = handle.stats()
+    if (total, active, deleted) != (2, 2, 0):
+        problems.append(f"库统计不符：total={total} active={active} deleted={deleted}")
+    if total_bytes != 261:
+        problems.append(f"有效字节数不符：{total_bytes} != 261")
+    if nohash != 0:
+        problems.append(f"完整建档后仍有 {nohash} 条没有哈希")
+    row = handle.get("a.txt")
+    if not row or row[1] != hashlib.sha256(b"alpha").hexdigest():
+        problems.append(f"a.txt 的 sha256 不对：{row[1] if row else '缺失'}")
+    handle.close()
+
+    # 改一个、加一个、删一个，再让 Rust 快速预检
+    write_tree(work, {"a.txt": b"alpha2", "c.txt": b"gamma"})
+    os.remove(os.path.join(work, "b.bin"))
+    case = {"page": 21, "args": {"select": 1, "check1": True, "out": db}, "timeout": 600}
+    _code, ok, result, _body = run_rust(exe, case, work, base)
+    if not ok:
+        problems.append(f"Rust 快速预检失败：{result}")
+        return problems
+    for token in ("新增 1", "变更 1", "缺失 1"):
+        if token not in result:
+            problems.append(f"预检汇总缺少「{token}」：{result}")
+
+    # Python 再读一次，确认预检没有把库写乱（只读模式不应改库）
+    handle = tab_hashscan.HashDB(db)
+    handle.open(readonly=True)
+    total_after = handle.stats()[0]
+    handle.close()
+    if total_after != 2:
+        problems.append(f"预检后库记录数变了：{total_after} != 2")
+
+    return problems
+
+
 # --------------------------------------------------------------------------
 # 主流程
 # --------------------------------------------------------------------------
@@ -917,6 +974,18 @@ def main():
             print(f"       现场：{os.path.join(base, slug)}")
         else:
             print(f"[ OK ] {case['name']}")
+
+    # ㉑ 哈希库互操作
+    if not wanted or 21 in wanted:
+        ran += 1
+        problems = run_hashscan_interop(exe, base)
+        if problems:
+            failures += 1
+            print("[FAIL] ㉑ 哈希库互操作（Rust 建档 → Python 读库）")
+            for item in problems:
+                print("       - " + item)
+        else:
+            print("[ OK ] ㉑ 哈希库互操作（Rust 建档 → Python 读库）")
 
     # ⑳ 跨实现互操作（不是并行跑，而是 A 备份 B 恢复）
     if not wanted or 20 in wanted:

@@ -44,12 +44,12 @@ ft-app.exe --cli 7  --src D:\样本 --select 0 --text 2 --number 2
 
 ```powershell
 cargo test --release -p ft-app          # 71 项单测
-python rust\tests\diff\run_diff.py      # 27 项 Python ↔ Rust 差分
+python rust\tests\diff\run_diff.py      # 28 项 Python ↔ Rust 差分
 ```
 
 差分脚本对同一份样本跑两遍（Python 真实函数 vs Rust CLI），比对整棵目录树
-（相对路径 + 内容哈希 + 空目录），覆盖 ①②③④⑤⑥⑦⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲㉒ 与 ⑳ 双向互操作。
-⑧ 压制、⑨ 合并、㉑ 哈希扫描目前只有手工冒烟——它们依赖真实转码 / 大目录，见 `docs/parity.md`。
+（相对路径 + 内容哈希 + 空目录），覆盖 ①②③④⑤⑥⑦⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲㉒，以及 ⑳ 双向备份恢复、㉑ 哈希库互操作。
+⑧ 压制、⑨ 合并目前只有手工冒烟——它们依赖真实转码与分组勾选，见 `docs/parity.md`。
 
 ## 结构
 

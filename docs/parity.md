@@ -27,7 +27,7 @@
 | ⑱ | TXT重命名 | ✅ | ✅ | ⬜ | 🟨 代码完成 | 首行、剔除非法字符、200 字、不递归 |
 | ⑲ | 加密包分类 | ✅ | ✅ | ⬜ | 🟨 代码完成 | zip 标志位 / 7z 头 / rar 保守判断 |
 | ⑳ | ReSoBackup备份 | ✅ | ✅ | ⬜ | 🟨 代码完成 | RS(2⁸) + scrypt + AES-256-GCM；仅备份/恢复 |
-| ㉑ | 硬盘哈希扫描 | ⬜ | ✅ | ⬜ | 🟨 代码完成 | 五模式、SQLite 同库结构、缺失即删 |
+| ㉑ | 硬盘哈希扫描 | ✅ | ✅ | ⬜ | 🟨 代码完成 | 五模式、SQLite 同库结构；互操作差分：Rust 建档 → Python 读库/校验 sha/统计，变更后预检 1 新增 1 变更 1 缺失 |
 | ㉒ | Robocopy极速复制 | ✅ | ✅ | ⬜ | 🟨 代码完成 | 真实调用 robocopy + 返回码 + 输出解码 |
 
 ## 验收记录
@@ -42,5 +42,6 @@
 | 2026-11-28 | ⑧⑨⑩⑪⑬⑮⑯⑳㉑ | 🟨 代码完成 | 九页补齐：encode / video_merge / orientation / audio_extract / image_compress / docs / rsbackup / hashscan；GNU 目标 65 个单测全过；逐页启动冒烟通过 |
 | 2026-11-28 | 打包环境 | ✅ 可用 | 固定 GNU 工具链（`rust-toolchain.toml`）；`rust/打包.bat`（ASCII 入口 `build-release.bat`）产出 `dist\FileToolbox-Rust\FileToolbox-Rust.exe` + `bin\mozjpeg` + zip，并自动冒烟启动 |
 | 2026-11-30 | 全量同步 v2.12 | ✅ 通过 | `main` 的 v2.12（⑨ 跳过 5 分钟以上视频）已合入；Rust 侧补 `skip_long` + 第四个复选框 |
-| 2026-11-30 | 差分测试落地 | ✅ 27/27 | `rust/tests/diff/run_diff.py`：①–⑦⑩–⑲㉒ 整树比对 + ⑳ 双向互操作；另 71 项单测通过（MSVC） |
+| 2026-11-30 | 差分测试落地 | ✅ 28/28 | `rust/tests/diff/run_diff.py`：①–⑦⑩–⑲㉒ 整树比对 + ⑳ 双向互操作；另 71 项单测通过（MSVC） |
 | 2026-11-30 | 打包切 MSVC | ✅ 可用 | `rust-toolchain.toml` 默认 MSVC，CRT 静态链接；`打包.bat` 仍支持 `--gnu` |
+| 2026-11-30 | ㉑ 哈希库互操作 | ✅ 通过 | Rust 完整建档 → Python `HashDB` 读 stats/sha；改/增/删后快速预检汇总正确，只读模式不写库 |

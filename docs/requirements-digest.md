@@ -20,7 +20,7 @@
 3. **配置向下兼容**：单一 `toolbox_config.json`、固定分区名、只更新本分区内的单个键，不整段覆盖。
 4. **输出命名不变**：`.crf{q}.mp4`、`001.ext`、`<首片段>_合并.<容器>`、`success/` `error/` `已合并/` `novideo/` `nosrt/`、`appdata/Image`、`~ae_xxxx.part`。
 
-**迁移现状一句话**：Slint 骨架 + 22 项导航已完成，**22 页全部可用**（71 个单测 + 27 项 Python↔Rust 差分全过，基线 v2.12）；原先「做了别的事」的占位实现已全部替换为与 Python 语义一致的实现，不再有「点了开始却执行别的功能」的页面。
+**迁移现状一句话**：Slint 骨架 + 22 项导航已完成，**22 页全部可用**（71 个单测 + 28 项 Python↔Rust 差分全过，基线 v2.12）；原先「做了别的事」的占位实现已全部替换为与 Python 语义一致的实现，不再有「点了开始却执行别的功能」的页面。
 
 **怎么用这份文档**：§2 看全貌，§3 逐页对齐行为，§4 是全站横切规则，§5 是用户历年提过的具体要求，§6 是保真契约，§7 是当前 Rust 差距。
 
@@ -484,7 +484,7 @@
   - ⑬⑮⑯：`image_compress.rs`、`docs.rs`
   - ⑭⑲⑳㉑㉒：`subtitle_clean.rs`、`archives.rs`、`rsbackup.rs`、`hashscan.rs`、`robocopy.rs`
 - 71 个单测通过；`rust-toolchain.toml` 固定 MSVC（本机 VS 生成工具 2022 在 `D:\ProgramData\VSBuildTools`），`rust/打包.bat`（ASCII 入口 `build-release.bat`）一键产出 `dist\FileToolbox-Rust\FileToolbox-Rust.exe` + `bin\mozjpeg` + zip；CRT 静态链接，只依赖系统 DLL。
-- **差分测试**：`rust/tests/diff/run_diff.py` 用同一份样本分别跑 Python 真实函数与 Rust `--cli`，比对整棵目录树；27 项覆盖 ①–⑦、⑩–⑲、㉒，⑳ 走「Python 备份 → Rust 恢复 / Rust 备份 → Python 恢复」双向互操作。
+- **差分测试**：`rust/tests/diff/run_diff.py` 用同一份样本分别跑 Python 真实函数与 Rust `--cli`，比对整棵目录树；28 项覆盖 ①–⑦、⑩–⑲、㉒，⑳ 走「Python 备份 → Rust 恢复 / Rust 备份 → Python 恢复」双向互操作，㉑ 走「Rust 建档 → Python 读库校验」。
 - 剪贴板与路径识别（`looks_like_windows_path` / `clipboard_source`）；弹窗、日志、确认预览模型。
 
 ### 7.2 完成情况与已知限制（2026-11-28）
