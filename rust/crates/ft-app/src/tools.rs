@@ -691,6 +691,9 @@ fn page_merge(p: &Params, log: Logger) -> Result<String, String> {
         dry_run: p.check3,
         skip_long: p.check4,
         single_default: p.check5,
+        // 页码 9 的 --select 1 = 添加书签（章节）
+        bookmarks: p.select == 1,
+        move_dir: None,
     };
     let mut emit = |message: String, level: u8| log(message, i32::from(level));
     let summary = video_merge::run(options, &mut emit)?;

@@ -114,6 +114,8 @@ export component AppWindow inherits Window {
     in-out property <bool> vm-move: true;
     in-out property <bool> vm-single: false;
     in-out property <bool> vm-skip-long: true;
+    in-out property <bool> vm-bookmarks: false;
+    in-out property <string> vm-move-dir: "";
     in-out property <[MergeRow]> vm-rows: [];
     in-out property <[LogLine]> vm-logs: [];
     in-out property <string> vm-status: "先扫描分组，再逐组勾选要合并的片段。";
@@ -123,6 +125,8 @@ export component AppWindow inherits Window {
 
     callback vm-browse-source();
     callback vm-browse-output();
+    callback vm-browse-move();
+    callback vm-paste-move();
     callback vm-paste-source();
     callback vm-scan();
     callback vm-start();
@@ -551,6 +555,8 @@ export component AppWindow inherits Window {
                 move-sources <=> root.vm-move;
                 single-default <=> root.vm-single;
                 skip-long <=> root.vm-skip-long;
+                bookmarks <=> root.vm-bookmarks;
+                move-dir <=> root.vm-move-dir;
                 rows <=> root.vm-rows;
                 logs <=> root.vm-logs;
                 status-note <=> root.vm-status;
@@ -563,6 +569,12 @@ export component AppWindow inherits Window {
                 }
                 browse-output => {
                     root.vm-browse-output();
+                }
+                browse-move => {
+                    root.vm-browse-move();
+                }
+                paste-move => {
+                    root.vm-paste-move();
                 }
                 paste-source => {
                     root.vm-paste-source();

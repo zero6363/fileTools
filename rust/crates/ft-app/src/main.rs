@@ -69,6 +69,13 @@ struct ToolRequest {
     text2: String,
 }
 
+struct MergeRun {
+    plan: video_merge::Plan,
+    options: video_merge::Options,
+    key: String,
+    param_key: String,
+}
+
 enum PendingAction {
     Empty(PathBuf),
     Tool(ToolRequest),
@@ -77,6 +84,8 @@ enum PendingAction {
     RenameTool(rename_tools::Plan),
     /// ⑥⑦ 列表模式已生成预览，确认后执行
     ItemPlan(ItemMode),
+    /// ⑨ 磁盘空间不足时确认后合并
+    MergeRun(Box<MergeRun>),
 }
 
 static UI_HANDLE: OnceLock<Mutex<Option<slint::Weak<AppWindow>>>> = OnceLock::new();
@@ -1504,6 +1513,8 @@ fn vm_options(ui: &AppWindow) -> Result<video_merge::Options, String> {
         dry_run: false,
         skip_long: ui.get_vm_skip_long(),
         single_default: ui.get_vm_single(),
+        bookmarks: ui.get_vm_bookmarks(),
+        move_dir: raw_path(&ui.get_vm_move_dir().to_string()),
     })
 }
 
@@ -1782,10 +1793,19 @@ fn vm_execute_plan(
         ui.set_vm_running(false);
         match result {
             Ok(summary) => {
-                let status = format!(
+                let mut status = format!(
                     "完成：{} 组，生成 {} 个文件（单文件 {}），失败 {} 个",
                     summary.groups, summary.merged, summary.singles, summary.failed
                 );
+                if summary.retried > 0 {
+                    status.push_str(&format!(" · 重整重试 {} 组", summary.retried));
+                }
+                if summary.moved > 0 {
+                    status.push_str(&format!(" · 移动源文件 {}", summary.moved));
+                }
+                if summary.move_failed > 0 {
+                    status.push_str(&format!(" · 移动失败 {}", summary.move_failed));
+                }
                 ui.set_vm_status(status.clone().into());
                 if summary.failed > 0 {
                     show_warning(&format!("{status}\n有失败项，详情见日志。"));
@@ -1823,12 +1843,45 @@ fn vm_start(weak: &slint::Weak<AppWindow>) {
                 return;
             }
             let param_key = vm_param_key(&options);
+            if let Some(message) = merge_space_warning(&plan, &options) {
+                request_confirm(
+                    &message,
+                    PendingAction::MergeRun(Box::new(MergeRun {
+                        plan,
+                        options,
+                        key,
+                        param_key,
+                    })),
+                );
+                return;
+            }
             ui.set_vm_running(true);
             ui.set_vm_status("正在合并…".into());
-            vm_execute_plan(weak.clone(), plan, options, key, param_key);
+            let worker = weak.clone();
+            std::thread::spawn(move || vm_execute_plan(worker, plan, options, key, param_key));
         }
         _ => vm_scan(weak, true),
     }
+}
+
+/// 空间预检：只返回需要用户确认的提示，够用就返回 None。
+fn merge_space_warning(plan: &video_merge::Plan, options: &video_merge::Options) -> Option<String> {
+    let (reports, _) = video_merge::check_space(plan, options);
+    let short: Vec<&video_merge::SpaceReport> = reports.iter().filter(|item| !item.ok).collect();
+    if short.is_empty() {
+        return None;
+    }
+    let mut message = String::from("预计成品超出磁盘剩余空间：\n");
+    for report in short {
+        message.push_str(&format!(
+            "· {} 需要 {}，可用 {}\n",
+            report.target.display(),
+            video_merge::format_size(report.need),
+            video_merge::format_size(report.free.unwrap_or(0))
+        ));
+    }
+    message.push_str("\n继续执行？");
+    Some(message)
 }
 
 fn vm_toggle(weak: &slint::Weak<AppWindow>, index: usize) {
@@ -2223,6 +2276,40 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    ui.on_vm_browse_move({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_vm_running() {
+                return;
+            }
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("选择源视频移动目录")
+                .pick_folder()
+            {
+                ui.set_vm_move_dir(path.to_string_lossy().to_string().into());
+                ui.set_vm_status("已选择源视频移动目录。".into());
+            }
+        }
+    });
+
+    ui.on_vm_paste_move({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_vm_running() {
+                return;
+            }
+            match clipboard_source() {
+                Some(path) => {
+                    ui.set_vm_move_dir(path.to_string_lossy().to_string().into());
+                    ui.set_vm_status("已粘贴移动目录。".into());
+                }
+                None => show_warning("剪贴板里没有可用的路径。"),
+            }
+        }
+    });
+
     ui.on_vm_paste_source({
         let weak = weak.clone();
         move || {
@@ -2447,6 +2534,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 Some(PendingAction::Rename(plan)) => execute_rename_plan(&weak, plan),
                 Some(PendingAction::RenameTool(plan)) => execute_tool_plan(&weak, plan),
                 Some(PendingAction::ItemPlan(mode)) => run_item_plan(&weak, mode),
+                Some(PendingAction::MergeRun(run)) => {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_vm_running(true);
+                        ui.set_vm_status("正在合并…".into());
+                    }
+                    let worker = weak.clone();
+                    let run = *run;
+                    std::thread::spawn(move || {
+                        vm_execute_plan(worker, run.plan, run.options, run.key, run.param_key)
+                    });
+                }
                 None => {}
             }
         }
@@ -2463,7 +2561,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 Some(PendingAction::Rename(plan)) => {
                     *rename_plan.lock().unwrap() = Some(plan);
                 }
-                Some(PendingAction::RenameTool(_)) | Some(PendingAction::Tool(_)) | Some(PendingAction::Empty(_)) | Some(PendingAction::ItemPlan(_)) | None => {}
+                Some(PendingAction::RenameTool(_)) | Some(PendingAction::Tool(_)) | Some(PendingAction::Empty(_)) | Some(PendingAction::ItemPlan(_)) | Some(PendingAction::MergeRun(_)) | None => {}
             }
         }
     });

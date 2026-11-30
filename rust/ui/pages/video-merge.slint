@@ -14,6 +14,8 @@ export component VideoMergePage inherits Rectangle {
     in-out property <bool> move-sources: true;
     in-out property <bool> single-default: false;
     in-out property <bool> skip-long: true;
+    in-out property <bool> bookmarks: false;
+    in-out property <string> move-dir: "";
     in-out property <[MergeRow]> rows: [];
     in-out property <[LogLine]> logs: [];
     in-out property <string> status-note: "";
@@ -23,6 +25,8 @@ export component VideoMergePage inherits Rectangle {
 
     callback browse-source();
     callback browse-output();
+    callback browse-move();
+    callback paste-move();
     callback paste-source();
     callback scan();
     callback start();
@@ -127,8 +131,13 @@ export component VideoMergePage inherits Rectangle {
                 }
 
                 Checkbox {
-                    label: "合并后把源视频移到「已合并」";
+                    label: "合并后移动源视频";
                     checked <=> root.move-sources;
+                }
+
+                Checkbox {
+                    label: "添加书签（章节）";
+                    checked <=> root.bookmarks;
                 }
             }
 
@@ -152,6 +161,32 @@ export component VideoMergePage inherits Rectangle {
                     enabled: !root.running;
                     toggled(value) => {
                         root.skip-long-changed(value);
+                    }
+                }
+            }
+
+            if root.move-sources : HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: "移动源视频到：";
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                PathRow {
+                    horizontal-stretch: 1;
+                    text <=> root.move-dir;
+                    placeholder: "留空 = 各视频所在目录\\已合并";
+                    browse-label: "浏览...";
+                    browse => {
+                        root.browse-move();
+                    }
+                    paste => {
+                        root.paste-move();
                     }
                 }
             }
