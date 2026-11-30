@@ -42,8 +42,10 @@
 | 2026-11-28 | ⑧⑨⑩⑪⑬⑮⑯⑳㉑ | 🟨 代码完成 | 九页补齐：encode / video_merge / orientation / audio_extract / image_compress / docs / rsbackup / hashscan；GNU 目标 65 个单测全过；逐页启动冒烟通过 |
 | 2026-11-28 | 打包环境 | ✅ 可用 | 固定 GNU 工具链（`rust-toolchain.toml`）；`rust/打包.bat`（ASCII 入口 `build-release.bat`）产出 `dist\FileToolbox-Rust\FileToolbox-Rust.exe` + `bin\mozjpeg` + zip，并自动冒烟启动 |
 | 2026-11-30 | 全量同步 v2.12 | ✅ 通过 | `main` 的 v2.12（⑨ 跳过 5 分钟以上视频）已合入；Rust 侧补 `skip_long` + 第四个复选框 |
-| 2026-11-30 | 差分测试落地 | ✅ 29/29 | `rust/tests/diff/run_diff.py`：①–⑦⑩–⑲㉒ 整树比对 + ⑳ 双向互操作；另 82 项单测通过（MSVC） |
+| 2026-11-30 | 差分测试落地 | ✅ 29/29 | `rust/tests/diff/run_diff.py`：①–⑦⑩–⑲㉒ 整树比对 + ⑳ 双向互操作；另 86 项单测通过（MSVC） |
 | 2026-11-30 | ⑨ 逐组勾选表 | ✅ 79 单测 | `video_merge` 拆成 `plan` / `execute`；Slint 新增 `VideoMergePage`（组行 + 片段行、全选/全不选、单文件组联动）；GUI 实机点选验证通过 |
 | 2026-11-30 | ⑮ 增量更新 | ✅ 29/29 差分 | 已有非空 md 时只追加未引用图片，按自然序插入并保留手写内容；新增差分用例覆盖 |
+| 2026-11-30 | ⑧ 字幕 / DV | ✅ 86 单测 | 硬烧内嵌文字轨（优先中文）或同名外挂字幕；libx265 写回 DV RPU；编码器改为真跑一帧探测，无显卡自动退 QSV/软件 |
+| 2026-11-30 | ㉑ 合并库 / CSV | ✅ 86 单测 | 合并库（有上级库向上并，否则并子库）+ CSV 导出（UTF-8 BOM，列与 Python 一致）；实机建库→合并→导出验证 |
 | 2026-11-30 | 打包切 MSVC | ✅ 可用 | `rust-toolchain.toml` 默认 MSVC，CRT 静态链接；`打包.bat` 仍支持 `--gnu` |
 | 2026-11-30 | ㉑ 哈希库互操作 | ✅ 通过 | Rust 完整建档 → Python `HashDB` 读 stats/sha；改/增/删后快速预检汇总正确，只读模式不写库 |

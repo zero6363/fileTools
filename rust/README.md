@@ -43,7 +43,7 @@ ft-app.exe --cli 7  --src D:\样本 --select 0 --text 2 --number 2
 ## 测试
 
 ```powershell
-cargo test --release -p ft-app          # 82 项单测
+cargo test --release -p ft-app          # 86 项单测
 python rust\tests\diff\run_diff.py      # 29 项 Python ↔ Rust 差分
 ```
 
