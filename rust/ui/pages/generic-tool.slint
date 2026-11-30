@@ -24,6 +24,7 @@ export component GenericToolPage inherits Rectangle {
     in property <string> check1-label: "";
     in property <string> check2-label: "";
     in property <string> check3-label: "";
+    in property <string> check4-label: "";
 
     in-out property <string> source-text: "";
     in-out property <string> output-text: "";
@@ -34,6 +35,7 @@ export component GenericToolPage inherits Rectangle {
     in-out property <bool> check1: false;
     in-out property <bool> check2: false;
     in-out property <bool> check3: false;
+    in-out property <bool> check4: false;
     in-out property <[LogLine]> logs: [];
     in-out property <string> status-note: "";
     in-out property <bool> running: false;
@@ -226,6 +228,18 @@ export component GenericToolPage inherits Rectangle {
                 if root.check3-label != "" : Checkbox {
                     label: root.check3-label;
                     checked <=> root.check3;
+                }
+            }
+
+            // 第四个选项单独一行：⑨ 的四个复选框并排放不下。
+            if root.check4-label != "" : HorizontalLayout {
+                height: 24px;
+                spacing: 20px;
+                padding-left: Theme.label-column + 12px;
+
+                Checkbox {
+                    label: root.check4-label;
+                    checked <=> root.check4;
                 }
             }
 

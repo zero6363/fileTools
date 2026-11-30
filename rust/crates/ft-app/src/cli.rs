@@ -28,6 +28,7 @@ struct Args {
     check1: bool,
     check2: bool,
     check3: bool,
+    check4: bool,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -36,7 +37,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut output: Option<PathBuf> = None;
     let (mut text, mut text2) = (String::new(), String::new());
     let (mut number, mut select) = (0i64, 0i64);
-    let (mut check1, mut check2, mut check3) = (false, false, false);
+    let (mut check1, mut check2, mut check3, mut check4) = (false, false, false, false);
 
     let mut index = 0usize;
     while index < args.len() {
@@ -58,6 +59,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--check1" => check1 = true,
             "--check2" => check2 = true,
             "--check3" => check3 = true,
+            "--check4" => check4 = true,
             other => return Err(format!("未知参数：{other}")),
         }
         index += 1;
@@ -74,6 +76,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         check1,
         check2,
         check3,
+        check4,
     })
 }
 
@@ -159,6 +162,7 @@ fn run_tool(args: &Args, page: usize) -> Result<String, String> {
         check1: args.check1,
         check2: args.check2,
         check3: args.check3,
+        check4: args.check4,
         select: args.select,
         text2: &args.text2,
     };

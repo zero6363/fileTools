@@ -63,6 +63,7 @@ struct ToolRequest {
     check1: bool,
     check2: bool,
     check3: bool,
+    check4: bool,
     select: i32,
     text2: String,
 }
@@ -385,6 +386,7 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
     ui.set_tool_check1(false);
     ui.set_tool_check2(false);
     ui.set_tool_check3(false);
+    ui.set_tool_check4(false);
     ui.set_tool_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
     ui.set_tool_status("设置路径与参数后点击开始。".into());
     match page {
@@ -407,6 +409,8 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
         }
         8 => {
             ui.set_tool_check1(true);
+            // v2.12：默认跳过 5 分钟以上的片段
+            ui.set_tool_check4(true);
         }
         9 => {
             ui.set_tool_text("mp4 mkv mov avi ts flv wmv webm m4v".into());
@@ -527,6 +531,7 @@ fn start_tool(weak: &slint::Weak<AppWindow>) {
         check1: ui.get_tool_check1(),
         check2: ui.get_tool_check2(),
         check3: ui.get_tool_check3(),
+        check4: ui.get_tool_check4(),
         select: ui.get_tool_select(),
         text2: ui.get_tool_text2().to_string(),
     };
@@ -1117,6 +1122,7 @@ fn begin_tool(weak: &slint::Weak<AppWindow>, request: ToolRequest) {
                 check1: request.check1,
                 check2: request.check2,
                 check3: request.check3,
+                check4: request.check4,
                 select: i64::from(request.select),
                 text2: &request.text2,
             },

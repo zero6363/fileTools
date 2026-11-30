@@ -4,7 +4,7 @@
 > 方法：逐页读 Python 实现与 Rust 实现，按「行为是否等价」判定，不把「能编译、能点击」当完成。
 > 配套：`docs/requirements-digest.md`（需求口径）、`docs/parity.md`（验收状态）
 >
-> **当前结论：22 页全部有与 Python 语义一致的实现，65 个单测通过，逐页启动冒烟通过。**
+> **当前结论（2026-11-30）：已同步 Python v2.12；22 页全部有与 Python 语义一致的实现，71 个单测 + 27 项差分测试通过，逐页启动冒烟通过。**
 > 第一轮（11-27）先把「做了别的事」的页面停用；第二轮（11-28）把停用的 9 页全部补齐。
 
 ## 判定口径
@@ -46,7 +46,8 @@
 | # | 模块 | 实现要点 |
 | :--: | --- | --- |
 | ⑧ | `encode.rs` | 转封装 / 640p / 高清 / 自定义；NVENC→QSV→软件自动挑编码器；音频逐轨 copy 或转 AAC；VFR 透传；success/error/oversize 归档。未做字幕硬烧与 DV/HDR10 元数据。 |
-| ⑨ | `video_merge.rs` | 自然排序；按编码/分辨率/像素格式/profile/帧率/像素比/旋转/音轨签名分组；单文件重封装；多文件 concat；`_合并<suffix>` 命名。 |
+| ⑨ | `video_merge.rs` | 自然排序；按编码/分辨率/像素格式/profile/帧率/像素比/旋转/音轨签名分组；单文件重封装；多文件 concat；`_合并<suffix>` 命名。
+| ⑨（v2.12） | `video_merge.rs` | 「跳过 5 分钟以上视频」默认开：>300 s 的片段不入组、日志逐条标 `↷ 超过 5 分钟已跳过`，汇总记 `skipped_long`；界面第四个复选框（单独一行）。 | |
 | ⑩ | `orientation.rs` | MP4(tkhd)/MKV(EBML)/AVI(avih)/FLV(onMetaData)/ASF/TS(H.264·HEVC SPS)/PS 容器头解析；横/竖/未识别分目录。 |
 | ⑪ | `audio_extract.rs` | `-c:a copy`；编码→容器映射；`.part` 临时文件 + rename；已存在同名音频跳过；多线程。 |
 | ⑬ | `image_compress.rs` | mozjpeg cjpeg → jpegtran 回退；PPM 中转；DQT 反推质量；覆盖/`_压缩`/输出目录；不变小保留原图；动图/只读跳过。 |

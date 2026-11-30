@@ -23,6 +23,8 @@ pub struct Options {
     pub move_sources: bool,
     /// 只列出分组，不执行
     pub dry_run: bool,
+    /// 跳过 5 分钟以上的片段（v2.12 新增，默认开启）
+    pub skip_long: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -31,6 +33,16 @@ pub struct Summary {
     pub merged: usize,
     pub failed: usize,
     pub singles: usize,
+    /// 因超过 5 分钟被剔除的片段数
+    pub skipped_long: usize,
+}
+
+/// Python v2.12：超过这个时长的片段默认不参与合并。
+pub const LONG_VIDEO_SEC: f64 = 300.0;
+
+/// v2.12：严格大于 5 分钟才算超长，正好 5:00 的片段仍然参与合并。
+fn exceeds_long_limit(duration: f64) -> bool {
+    duration > LONG_VIDEO_SEC
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -322,9 +334,21 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
     let mut buckets: HashMap<Signature, Vec<Item>> = HashMap::new();
     let mut order: Vec<Signature> = Vec::new();
     let mut unreadable = 0usize;
+    let mut skipped_long = 0usize;
     for path in files {
         match probe_item(&probe, &path) {
             Some(item) => {
+                if options.skip_long && exceeds_long_limit(item.duration) {
+                    skipped_long += 1;
+                    log(
+                        format!(
+                            "  ↷ 超过 5 分钟已跳过：{}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                        0,
+                    );
+                    continue;
+                }
                 let key = item.signature.clone();
                 if !buckets.contains_key(&key) {
                     order.push(key.clone());
@@ -344,6 +368,16 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
         }
     }
     if order.is_empty() {
+        if skipped_long > 0 {
+            log(
+                format!("{skipped_long} 个片段都超过 5 分钟，已按选项全部跳过。"),
+                1,
+            );
+            return Ok(Summary {
+                skipped_long,
+                ..Summary::default()
+            });
+        }
         return Err("所有文件都无法读取视频参数。".into());
     }
 
@@ -363,8 +397,15 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
 
     let mut summary = Summary {
         groups: order.len(),
+        skipped_long,
         ..Summary::default()
     };
+    if skipped_long > 0 {
+        log(
+            format!("已按选项跳过 {skipped_long} 个超过 5 分钟的片段。"),
+            0,
+        );
+    }
     let mut moved = Vec::new();
     for (index, key) in order.iter().enumerate() {
         let items = &buckets[key];
@@ -524,6 +565,7 @@ mod tests {
                 recursive: false,
                 move_sources: false,
                 dry_run: false,
+                skip_long: false,
             },
             &mut |message, _| lines.push(message),
         )
@@ -534,6 +576,15 @@ mod tests {
         assert!(merged.is_file(), "lines: {lines:?}");
         assert!(merged.metadata().unwrap().len() > 0);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn long_videos_are_skipped_only_when_over_five_minutes() {
+        assert!(exceeds_long_limit(300.1));
+        assert!(exceeds_long_limit(301.0));
+        assert!(!exceeds_long_limit(300.0));
+        assert!(!exceeds_long_limit(299.9));
+        assert_eq!(LONG_VIDEO_SEC, 300.0);
     }
 
 }

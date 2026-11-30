@@ -95,6 +95,7 @@ export component AppWindow inherits Window {
     in-out property <bool> tool-check1: false;
     in-out property <bool> tool-check2: false;
     in-out property <bool> tool-check3: false;
+    in-out property <bool> tool-check4: false;
     in-out property <[LogLine]> tool-logs: [];
     in-out property <string> tool-status: "";
     in-out property <bool> tool-running: false;
@@ -310,6 +311,12 @@ export component AppWindow inherits Window {
         "", "", "", "", "", "",
     ];
 
+    property <[string]> tool-check4-labels: [
+        "", "", "", "", "跳过 5 分钟以上的视频", "",
+        "", "", "", "", "", "",
+        "", "", "", "", "", "",
+    ];
+
     property <[string]> tool-select-labels: [
         "", "", "处理方式", "模式", "", "", "容器", "", "保存方式", "", "",
         "", "", "", "", "操作", "模式", "",
@@ -519,6 +526,7 @@ export component AppWindow inherits Window {
                 check1-label: root.tool-check1-labels[root.current-page - 4];
                 check2-label: root.tool-check2-labels[root.current-page - 4];
                 check3-label: root.tool-check3-labels[root.current-page - 4];
+                check4-label: root.tool-check4-labels[root.current-page - 4];
 
                 source-text <=> root.tool-source;
                 output-text <=> root.tool-output;
@@ -529,6 +537,7 @@ export component AppWindow inherits Window {
                 check1 <=> root.tool-check1;
                 check2 <=> root.tool-check2;
                 check3 <=> root.tool-check3;
+                check4 <=> root.tool-check4;
                 logs <=> root.tool-logs;
                 status-note <=> root.tool-status;
                 running <=> root.tool-running;
