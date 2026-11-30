@@ -25,6 +25,8 @@ pub struct Options {
     pub dry_run: bool,
     /// 跳过 5 分钟以上的片段（v2.12 新增，默认开启）
     pub skip_long: bool,
+    /// 单文件组也单独输出（Python 默认关；关时单文件组不产出）
+    pub single_default: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -35,6 +37,8 @@ pub struct Summary {
     pub singles: usize,
     /// 因超过 5 分钟被剔除的片段数
     pub skipped_long: usize,
+    /// 因「单文件组不单独输出」而跳过的组数
+    pub skipped_single: usize,
 }
 
 /// Python v2.12：超过这个时长的片段默认不参与合并。
@@ -435,6 +439,11 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
                 0,
             );
         }
+        if items.len() == 1 && !options.single_default {
+            summary.skipped_single += 1;
+            log("  ↷ 单文件组不单独输出（可在页面上勾选「单文件组也单独输出」）".into(), 0);
+            continue;
+        }
         if options.dry_run {
             continue;
         }
@@ -566,6 +575,7 @@ mod tests {
                 move_sources: false,
                 dry_run: false,
                 skip_long: false,
+                single_default: true,
             },
             &mut |message, _| lines.push(message),
         )

@@ -96,6 +96,7 @@ export component AppWindow inherits Window {
     in-out property <bool> tool-check2: false;
     in-out property <bool> tool-check3: false;
     in-out property <bool> tool-check4: false;
+    in-out property <bool> tool-check5: false;
     in-out property <[LogLine]> tool-logs: [];
     in-out property <string> tool-status: "";
     in-out property <bool> tool-running: false;
@@ -308,6 +309,12 @@ export component AppWindow inherits Window {
     property <[string]> tool-check3-labels: [
         "提取视频 → LivePhotos/videos", "递归子目录", "仅处理文件夹", "递归子目录", "只列出分组", "",
         "", "", "源质量低于目标也强行重编码", "仅列出（不移动）", "md 添加原图名称", "",
+        "", "", "", "", "", "",
+    ];
+
+    property <[string]> tool-check5-labels: [
+        "", "", "", "", "单文件组也单独输出", "",
+        "", "", "", "", "", "",
         "", "", "", "", "", "",
     ];
 
@@ -527,6 +534,7 @@ export component AppWindow inherits Window {
                 check2-label: root.tool-check2-labels[root.current-page - 4];
                 check3-label: root.tool-check3-labels[root.current-page - 4];
                 check4-label: root.tool-check4-labels[root.current-page - 4];
+                check5-label: root.tool-check5-labels[root.current-page - 4];
 
                 source-text <=> root.tool-source;
                 output-text <=> root.tool-output;
@@ -538,6 +546,7 @@ export component AppWindow inherits Window {
                 check2 <=> root.tool-check2;
                 check3 <=> root.tool-check3;
                 check4 <=> root.tool-check4;
+                check5 <=> root.tool-check5;
                 logs <=> root.tool-logs;
                 status-note <=> root.tool-status;
                 running <=> root.tool-running;

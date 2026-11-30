@@ -25,6 +25,7 @@ export component GenericToolPage inherits Rectangle {
     in property <string> check2-label: "";
     in property <string> check3-label: "";
     in property <string> check4-label: "";
+    in property <string> check5-label: "";
 
     in-out property <string> source-text: "";
     in-out property <string> output-text: "";
@@ -36,6 +37,7 @@ export component GenericToolPage inherits Rectangle {
     in-out property <bool> check2: false;
     in-out property <bool> check3: false;
     in-out property <bool> check4: false;
+    in-out property <bool> check5: false;
     in-out property <[LogLine]> logs: [];
     in-out property <string> status-note: "";
     in-out property <bool> running: false;
@@ -240,6 +242,11 @@ export component GenericToolPage inherits Rectangle {
                 Checkbox {
                     label: root.check4-label;
                     checked <=> root.check4;
+                }
+
+                if root.check5-label != "" : Checkbox {
+                    label: root.check5-label;
+                    checked <=> root.check5;
                 }
             }
 

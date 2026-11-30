@@ -31,6 +31,8 @@ pub struct Params<'a> {
     pub check3: bool,
     /// 第四个复选框（⑨ 的「跳过 5 分钟以上视频」）
     pub check4: bool,
+    /// 第五个复选框（⑨ 的「单文件组也单独输出」）
+    pub check5: bool,
     /// 下拉框当前项（⑦ 的处理方式、⑧ 的模式等）
     pub select: i64,
     /// 第二个文本参数（⑦ 的「替换为」、⑰ 的输出后缀）
@@ -688,6 +690,7 @@ fn page_merge(p: &Params, log: Logger) -> Result<String, String> {
         move_sources: p.check2,
         dry_run: p.check3,
         skip_long: p.check4,
+        single_default: p.check5,
     };
     let mut emit = |message: String, level: u8| log(message, i32::from(level));
     let summary = video_merge::run(options, &mut emit)?;
@@ -1021,6 +1024,7 @@ mod tests {
             select: 0,
             text2: "",
             check4: false,
+            check5: false,
         }, &log).unwrap();
         assert!(result.contains("实况 1"));
         assert!(dir.join("LivePhotos").join("videos").join("IMG_001.mp4").is_file());
@@ -1045,6 +1049,7 @@ mod tests {
             select: 0,
             text2: "",
             check4: false,
+            check5: false,
         }, &log).unwrap();
         let names: Vec<String> = fs::read_dir(&dir).unwrap().flatten()
             .map(|e| e.file_name().to_string_lossy().to_string()).collect();
@@ -1069,6 +1074,7 @@ mod tests {
             select: 0,
             text2: "",
             check4: false,
+            check5: false,
         }, &log).unwrap();
         assert!(dir.join("acdef.txt").is_file());
         assert!(!dir.join("abcdef.txt").exists());
@@ -1106,6 +1112,7 @@ mod tests {
                 select: 0,
                 text2: "",
                 check4: false,
+            check5: false,
             },
             &log,
         )
@@ -1136,6 +1143,7 @@ mod tests {
                 select: 0,
                 text2: "",
                 check4: false,
+            check5: false,
             },
             &log,
         )
@@ -1161,6 +1169,7 @@ mod tests {
                 select: 1,
                 text2: "",
                 check4: false,
+            check5: false,
             },
             &log,
         )
@@ -1179,6 +1188,7 @@ mod tests {
                 select: 2,
                 text2: "b",
                 check4: false,
+            check5: false,
             },
             &log,
         )
