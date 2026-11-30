@@ -1,0 +1,151 @@
+import { Theme } from "../theme.slint";
+import { LogLine } from "../models.slint";
+import { PageHeader } from "../components/page-header.slint";
+import { PathRow } from "../components/path-row.slint";
+import { Checkbox } from "../components/checkbox.slint";
+import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { LogPanel } from "../components/log-panel.slint";
+
+export component FlattenPage inherits Rectangle {
+    in-out property <string> source-text: "";
+    in-out property <bool> recursive: true;
+    in-out property <bool> rename-conflict: false;
+    in-out property <bool> delete-empty: true;
+    in-out property <[LogLine]> logs: [];
+    in-out property <string> status-note: "同名文件默认跳过，绝不覆盖原文件。";
+    in-out property <bool> running: false;
+
+    callback browse();
+    callback paste();
+    callback start();
+
+    background: Theme.white;
+
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-top: Theme.page-pad-top;
+        padding-bottom: 14px;
+        padding-left: Theme.page-pad-x;
+        padding-right: Theme.page-pad-x;
+        spacing: 0px;
+
+        PageHeader {
+            title: "③ 移动到根目录";
+            description: "";
+        }
+
+        Text {
+            height: 54px;
+            width: parent.width;
+            text: "把子目录里的文件全部移动到根目录。默认遇到同名文件跳过不移动；\n勾选后自动改名移动，两种模式都不会覆盖已有文件。\n移动完成后默认删除变空的子文件夹（含嵌套空目录，根目录本身保留）。";
+            font-size: 11.5px;
+            color: Theme.muted;
+            vertical-alignment: top;
+        }
+
+        Rectangle {
+            height: 8px;
+            background: transparent;
+        }
+
+        VerticalLayout {
+            width: min(760px, parent.width - Theme.page-pad-x * 2);
+            spacing: 8px;
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: "根目录：";
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                PathRow {
+                    horizontal-stretch: 1;
+                    text <=> root.source-text;
+                    placeholder: "选择或粘贴根目录";
+                    browse-label: "选择根目录";
+                    browse => {
+                        root.browse();
+                    }
+                    paste => {
+                        root.paste();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 26px;
+                spacing: 24px;
+                padding-left: Theme.label-column + 12px;
+
+                Checkbox {
+                    label: "递归所有层级的子目录（取消勾选只处理一级子目录）";
+                    checked <=> root.recursive;
+                }
+            }
+
+            HorizontalLayout {
+                height: 26px;
+                spacing: 24px;
+                padding-left: Theme.label-column + 12px;
+
+                Checkbox {
+                    label: "同名重命名移动（不勾选则跳过同名文件）";
+                    checked <=> root.rename-conflict;
+                }
+            }
+
+            HorizontalLayout {
+                height: 26px;
+                spacing: 24px;
+                padding-left: Theme.label-column + 12px;
+
+                Checkbox {
+                    label: "移动完成后删除空的子文件夹";
+                    checked <=> root.delete-empty;
+                }
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                padding-top: 2px;
+                padding-left: Theme.label-column + 12px;
+
+                AppButton {
+                    label: "开始移动";
+                    kind: ButtonKind.primary;
+                    enabled: !root.running;
+                    clicked => {
+                        root.start();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 10px;
+            background: transparent;
+        }
+
+        LogPanel {
+            vertical-stretch: 1;
+            lines: root.logs;
+            empty-text: "尚无日志。选择根目录后点击“开始移动”。";
+        }
+
+        Text {
+            height: 22px;
+            text: root.status-note;
+            font-size: 11.5px;
+            color: Theme.faint;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}

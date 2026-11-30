@@ -1,6 +1,6 @@
 # 文件工具箱 · Slint UI 设计方案（简约版）
 
-> 版本：v1.3（2026-11-27）
+> 版本：v1.4（2026-11-27）
 > 技术栈：Slint 1.19 + Rust（Windows 10/11）
 > 分支：`feat/rust-migration`
 > 配套：`docs/rust-migration-plan.md`、`docs/parity.md`
@@ -8,6 +8,7 @@
 > v1.1 修订：整体提升文字、表头、边框对比度与字号，解决首版“颜色字体偏浅”的问题。
 > v1.2 修订：按 #ps8 蓝紫色系重做配色（蓝紫 `#4655B8` + 冷灰底），保持 v1.1 的对比度标准；四张预览图已重渲染。
 > v1.3 修订：输入框文字垂直居中；表头与单元格统一左对齐；FFmpeg 状态条按当前页显示（仅 ⑧/⑨/⑪ 依赖）。
+> v1.4 修订：① 文件分组改为单列表单 + 运行日志，去掉拖放区与预览表；日志区随窗口高度拉伸。
 
 ---
 
@@ -201,7 +202,7 @@ v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同�
 提示：将创建 7 个文件夹            [预览] [开始分组]
 ```
 
-适用：所有“选来源 → 设选项 → 执行 → 看日志”的工具。右侧可加 300–460px 预览面板（①⑥⑦⑭⑮⑳ 有预览/结果时）。
+适用：所有“选来源 → 设选项 → 执行 → 看日志”的工具。右侧可加 300–460px 预览面板（⑥⑦⑭⑮⑳ 有预览/结果时）。① 文件分组不设拖放区与预览表，采用单列表单 + 日志，见 `ui-spec.md` §7.1。
 
 ### 5.2 模板 B：工作台（⑧⑨⑪⑬㉑）
 
@@ -259,7 +260,7 @@ v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同�
 | `PageHeader` | 标题 23/600，说明 13，右侧操作 | `VerticalLayout` + `HorizontalLayout` |
 | `TextField` | 32px，1px 边框，6px 圆角，左内边距 10 | `Rectangle` + `TextInput`，焦点时换边框 + 外环 |
 | `SelectField` | 同 TextField，右侧 10px 下箭头 | `Rectangle` + `PopupWindow`/`Menu` |
-| `NumberField` | 96×32，中间值，右侧 −/+ 各 27px | `Rectangle` + `TextInput` + 两个 `TouchArea` |
+| `NumberField` | 96×32，中间值可直接键入，右侧 −/+ 各 27px | `Rectangle` + `TextInput` + 两个 `TouchArea` |
 | `Segmented` | 外框 `chip`，内部 26px，当前项白底 | `HorizontalLayout` + 条件背景 |
 | `Checkbox` | 14px 方框，选中蓝紫底白勾，标签 13 | `Rectangle` + 勾线 `Path` 或两张 SVG |
 | `PathRow` | 输入 + 浏览 + 粘贴（文字按钮） | 组合组件，暴露 `browse-clicked` / `paste-clicked` |
@@ -267,7 +268,7 @@ v1.1 把文字加深、字号加大；v1.2 换用 #ps8 蓝紫色系后保持同�
 | `Button` | 32/28px，6px 圆角；primary/secondary/ghost/danger | `Rectangle` + `Text` + `TouchArea` |
 | `DataTable` | 见 §7 | 自定义：表头 + `ListView` + 列宽 |
 | `Pagination` | 44px，左“1–500 / 419,232”，右页码 | `HorizontalLayout` + 小按钮 |
-| `LogPanel` | 头 38px，正文等宽 12/22，自动跟随 | `Rectangle` + `ListView<LogLine>` |
+| `LogPanel` | 头 38px，正文等宽 12/22，自动跟随；可拉伸填满剩余高度 | `Rectangle` + `ScrollView` + `VerticalLayout` |
 | `ProgressStrip` | 4px 进度条 + 标题行 + 百分比 + 停止 | `Rectangle` + `Rectangle` 宽度绑定 |
 | `ActionBar` | 58px，左提示右按钮 | `HorizontalLayout` |
 | `StatusText` | 6px 圆点 + 12.5px 文字 | `Rectangle` 圆点 + `Text` |

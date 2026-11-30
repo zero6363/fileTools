@@ -1,0 +1,209 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Summary {
+    pub moved: usize,
+    pub renamed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub removed_dirs: u32,
+}
+
+fn split_name(name: &str) -> (String, String) {
+    match name.rfind('.') {
+        Some(0) | None => (name.to_string(), String::new()),
+        Some(pos) => (name[..pos].to_string(), name[pos..].to_string()),
+    }
+}
+
+fn collect_recursive(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_dir = fs::symlink_metadata(&path)
+            .map(|meta| meta.file_type().is_dir())
+            .unwrap_or(false);
+        if is_dir {
+            collect_recursive(&path, root, out);
+        } else if dir != root && path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn collect_one_level(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let sub = entry.path();
+        let is_dir = fs::symlink_metadata(&sub)
+            .map(|meta| meta.file_type().is_dir())
+            .unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&sub) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.is_file() {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)?;
+            fs::remove_file(src)
+        }
+    }
+}
+
+pub fn run(
+    root: &Path,
+    recursive: bool,
+    delete_empty: bool,
+    rename_on_conflict: bool,
+    log: &mut impl FnMut(String),
+) -> Result<Summary, String> {
+    if !root.is_dir() {
+        return Err(format!("根目录不存在或无法访问：{}", root.display()));
+    }
+    let root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("获取当前目录失败：{error}"))?
+            .join(root)
+    };
+
+    let mut to_move = Vec::new();
+    if recursive {
+        collect_recursive(&root, &root, &mut to_move);
+    } else {
+        collect_one_level(&root, &mut to_move);
+    }
+    log(format!(
+        "共找到 {} 个待移动文件（{}）...",
+        to_move.len(),
+        if recursive {
+            "递归所有层级子目录"
+        } else {
+            "仅一级子目录"
+        }
+    ));
+
+    let mut summary = Summary::default();
+    for src in to_move {
+        let Some(name) = src.file_name().map(|value| value.to_string_lossy().to_string()) else {
+            summary.failed += 1;
+            log(format!("  移动失败：{}（文件名无效）", src.display()));
+            continue;
+        };
+        let final_path = root.join(&name);
+        if final_path.exists() {
+            if !rename_on_conflict {
+                summary.skipped += 1;
+                log(format!("  已存在同名文件，跳过（防止覆盖）：{name}"));
+                continue;
+            }
+            let (stem, ext) = split_name(&name);
+            let mut index = 1usize;
+            let mut candidate = final_path.clone();
+            while candidate.exists() {
+                candidate = root.join(format!("{stem}_{index}{ext}"));
+                index += 1;
+            }
+            summary.renamed += 1;
+            log(format!(
+                "  重名自动改名：{name} -> {}",
+                candidate.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            match move_file(&src, &candidate) {
+                Ok(()) => summary.moved += 1,
+                Err(error) => {
+                    summary.failed += 1;
+                    log(format!("  移动失败：{} -> {error}", src.display()));
+                }
+            }
+        } else {
+            match move_file(&src, &final_path) {
+                Ok(()) => summary.moved += 1,
+                Err(error) => {
+                    summary.failed += 1;
+                    log(format!("  移动失败：{} -> {error}", src.display()));
+                }
+            }
+        }
+        if summary.moved > 0 && summary.moved % 500 == 0 {
+            log(format!("  已移动 {} 个 ...", summary.moved));
+        }
+    }
+
+    log(format!(
+        "移动完成：成功 {} 个，重名改名 {} 个，跳过同名 {} 个，失败 {} 个。",
+        summary.moved, summary.renamed, summary.skipped, summary.failed
+    ));
+
+    if delete_empty {
+        let (_, removed) = super::empty_dirs::remove_empty_loop(&root, log)?;
+        summary.removed_dirs = removed;
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ft-flatten-{tag}-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn moves_files_and_skips_conflicts() {
+        let root = temp_dir("skip");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("same.txt"), b"root").unwrap();
+        fs::write(root.join("sub").join("same.txt"), b"sub").unwrap();
+        fs::write(root.join("sub").join("other.txt"), b"other").unwrap();
+
+        let summary = run(&root, true, false, false, &mut |_| {}).unwrap();
+        assert_eq!(summary.moved, 1);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"root");
+        assert!(!root.join("sub").join("other.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn renames_conflicts_without_overwriting() {
+        let root = temp_dir("rename");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("same.txt"), b"root").unwrap();
+        fs::write(root.join("sub").join("same.txt"), b"sub").unwrap();
+
+        let summary = run(&root, true, false, true, &mut |_| {}).unwrap();
+        assert_eq!(summary.moved, 1);
+        assert_eq!(summary.renamed, 1);
+        assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"root");
+        assert!(root.join("same_1.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+}

@@ -1,0 +1,114 @@
+import { Theme } from "../theme.slint";
+import { LogLine } from "../models.slint";
+import { PageHeader } from "../components/page-header.slint";
+import { PathRow } from "../components/path-row.slint";
+import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { LogPanel } from "../components/log-panel.slint";
+
+export component EmptyDirsPage inherits Rectangle {
+    in-out property <string> source-text: "";
+    in-out property <[LogLine]> logs: [];
+    in-out property <string> status-note: "根目录本身会保留，只删除空文件夹。";
+    in-out property <bool> running: false;
+
+    callback browse();
+    callback paste();
+    callback start();
+
+    background: Theme.white;
+
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-top: Theme.page-pad-top;
+        padding-bottom: 14px;
+        padding-left: Theme.page-pad-x;
+        padding-right: Theme.page-pad-x;
+        spacing: 0px;
+
+        PageHeader {
+            title: "④ 删除空文件夹";
+            description: "";
+        }
+
+        Text {
+            height: 38px;
+            width: parent.width;
+            text: "循环删除目录下的所有空文件夹（包括嵌套的空目录），根目录本身会保留。\n删除前会再次确认；只删除空目录，不删除文件。";
+            font-size: 11.5px;
+            color: Theme.muted;
+            vertical-alignment: top;
+        }
+
+        Rectangle {
+            height: 8px;
+            background: transparent;
+        }
+
+        VerticalLayout {
+            width: min(760px, parent.width - Theme.page-pad-x * 2);
+            spacing: 8px;
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: "目标目录：";
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                PathRow {
+                    horizontal-stretch: 1;
+                    text <=> root.source-text;
+                    placeholder: "选择或粘贴目标目录";
+                    browse-label: "选择目标目录";
+                    browse => {
+                        root.browse();
+                    }
+                    paste => {
+                        root.paste();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                padding-top: 2px;
+                padding-left: Theme.label-column + 12px;
+
+                AppButton {
+                    label: "开始清理";
+                    kind: ButtonKind.primary;
+                    enabled: !root.running;
+                    clicked => {
+                        root.start();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 10px;
+            background: transparent;
+        }
+
+        LogPanel {
+            vertical-stretch: 1;
+            lines: root.logs;
+            empty-text: "尚无日志。选择目标目录后点击“开始清理”。";
+        }
+
+        Text {
+            height: 22px;
+            text: root.status-note;
+            font-size: 11.5px;
+            color: Theme.faint;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}

@@ -1,0 +1,268 @@
+import { Theme } from "../theme.slint";
+import { LogLine } from "../models.slint";
+import { PageHeader } from "../components/page-header.slint";
+import { PathRow } from "../components/path-row.slint";
+import { TextField } from "../components/text-field.slint";
+import { NumberField } from "../components/number-field.slint";
+import { Checkbox } from "../components/checkbox.slint";
+import { SelectField } from "../components/select-field.slint";
+import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { LogPanel } from "../components/log-panel.slint";
+
+export component GenericToolPage inherits Rectangle {
+    in property <string> page-title: "";
+    in property <string> page-description: "";
+    in property <string> tip: "";
+    in property <string> source-label: "源目录：";
+    in property <string> output-label: "";
+    in property <string> text-label: "";
+    in property <string> text2-label: "";
+    in property <string> number-label: "";
+    in property <string> select-label: "";
+    in property <[string]> select-options: [];
+    in property <string> start-label: "开始处理";
+    in property <string> check1-label: "";
+    in property <string> check2-label: "";
+    in property <string> check3-label: "";
+
+    in-out property <string> source-text: "";
+    in-out property <string> output-text: "";
+    in-out property <string> text-value: "";
+    in-out property <string> text2-value: "";
+    in-out property <int> number-value: 0;
+    in-out property <int> select-index: 0;
+    in-out property <bool> check1: false;
+    in-out property <bool> check2: false;
+    in-out property <bool> check3: false;
+    in-out property <[LogLine]> logs: [];
+    in-out property <string> status-note: "";
+    in-out property <bool> running: false;
+
+    callback browse-source();
+    callback browse-output();
+    callback paste-source();
+    callback start();
+
+    background: Theme.white;
+
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-top: Theme.page-pad-top;
+        padding-bottom: 14px;
+        padding-left: Theme.page-pad-x;
+        padding-right: Theme.page-pad-x;
+        spacing: 0px;
+
+        PageHeader {
+            title: root.page-title;
+            description: root.page-description;
+        }
+
+        Text {
+            height: 44px;
+            width: parent.width;
+            text: root.tip;
+            font-size: 11.5px;
+            color: Theme.muted;
+            vertical-alignment: top;
+            wrap: word-wrap;
+        }
+
+        Rectangle {
+            height: 8px;
+            background: transparent;
+        }
+
+        VerticalLayout {
+            width: min(760px, parent.width - Theme.page-pad-x * 2);
+            spacing: 8px;
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: root.source-label;
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                PathRow {
+                    horizontal-stretch: 1;
+                    text <=> root.source-text;
+                    placeholder: "选择或粘贴路径";
+                    browse-label: "浏览...";
+                    browse => {
+                        root.browse-source();
+                    }
+                    paste => {
+                        root.paste-source();
+                    }
+                }
+            }
+
+            if root.output-label != "" : HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: root.output-label;
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                PathRow {
+                    horizontal-stretch: 1;
+                    text <=> root.output-text;
+                    placeholder: "选择或粘贴输出路径";
+                    browse-label: "浏览...";
+                    browse => {
+                        root.browse-output();
+                    }
+                    paste => {
+                        root.paste-source();
+                    }
+                }
+            }
+
+            if root.text-label != "" : HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: root.text-label;
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                TextField {
+                    width: 260px;
+                    text <=> root.text-value;
+                    placeholder: "填写参数";
+                }
+            }
+
+            if root.number-label != "" : HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: root.number-label;
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                NumberField {
+                    width: 150px;
+                    value <=> root.number-value;
+                    minimum: 0;
+                    maximum: 1000000;
+                    step: 1;
+                }
+            }
+
+            if root.text2-label != "" : HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: root.text2-label;
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                TextField {
+                    width: 260px;
+                    text <=> root.text2-value;
+                    placeholder: "填写参数";
+                }
+            }
+
+            if root.select-label != "" : HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: root.select-label;
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                SelectField {
+                    width: 260px;
+                    options: root.select-options;
+                    current-index <=> root.select-index;
+                }
+            }
+
+            if root.check1-label != "" || root.check2-label != "" || root.check3-label != "" : HorizontalLayout {
+                height: 24px;
+                spacing: 20px;
+                padding-left: Theme.label-column + 12px;
+
+                if root.check1-label != "" : Checkbox {
+                    label: root.check1-label;
+                    checked <=> root.check1;
+                }
+
+                if root.check2-label != "" : Checkbox {
+                    label: root.check2-label;
+                    checked <=> root.check2;
+                }
+
+                if root.check3-label != "" : Checkbox {
+                    label: root.check3-label;
+                    checked <=> root.check3;
+                }
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                padding-top: 2px;
+                padding-left: Theme.label-column + 12px;
+
+                AppButton {
+                    label: root.start-label;
+                    kind: ButtonKind.primary;
+                    enabled: !root.running;
+                    clicked => {
+                        root.start();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 10px;
+            background: transparent;
+        }
+
+        LogPanel {
+            vertical-stretch: 1;
+            lines: root.logs;
+            empty-text: "尚无日志。选择路径并设置参数后点击“开始”。";
+        }
+
+        Text {
+            height: 22px;
+            text: root.status-note;
+            font-size: 11.5px;
+            color: Theme.faint;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}

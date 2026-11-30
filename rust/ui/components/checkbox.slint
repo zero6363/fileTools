@@ -3,11 +3,13 @@ import { Theme } from "../theme.slint";
 export component Checkbox inherits Rectangle {
     in property <string> label: "";
     in-out property <bool> checked: false;
+    in property <bool> enabled: true;
     callback toggled(bool);
 
     height: 20px;
     width: label-text.preferred-width + 24px;
     background: transparent;
+    opacity: root.enabled ? 1.0 : 0.45;
 
     Rectangle {
         x: 0px;
@@ -40,8 +42,10 @@ export component Checkbox inherits Rectangle {
 
     TouchArea {
         clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+            if (root.enabled) {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+            }
         }
     }
 }

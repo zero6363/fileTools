@@ -4,6 +4,7 @@ export component NumberField inherits Rectangle {
     in-out property <int> value: 20;
     in property <int> minimum: 1;
     in property <int> maximum: 999;
+    in property <int> step: 1;
     callback changed(int);
 
     height: Theme.control-height;
@@ -31,7 +32,7 @@ export component NumberField inherits Rectangle {
         height: parent.height - 2px;
         clicked => {
             if root.value > root.minimum {
-                root.value -= 1;
+                root.value = max(root.minimum, root.value - root.step);
                 root.changed(root.value);
             }
         }
@@ -45,16 +46,30 @@ export component NumberField inherits Rectangle {
         background: Theme.line-soft;
     }
 
-    Text {
+    value-input := TextInput {
         x: 28px;
         y: 0px;
         width: parent.width - 56px;
         height: parent.height;
         text: "\{root.value}";
+        input-type: number;
         font-size: 12.5px;
         color: Theme.ink;
         horizontal-alignment: center;
         vertical-alignment: center;
+        edited => {
+            if value-input.text.is-float() {
+                root.value = max(
+                    root.minimum,
+                    min(root.maximum, round(value-input.text.to-float())),
+                );
+                root.changed(root.value);
+            }
+        }
+    }
+
+    changed value => {
+        value-input.text = "\{root.value}";
     }
 
     Rectangle {
@@ -84,7 +99,7 @@ export component NumberField inherits Rectangle {
         height: parent.height - 2px;
         clicked => {
             if root.value < root.maximum {
-                root.value += 1;
+                root.value = min(root.maximum, root.value + root.step);
                 root.changed(root.value);
             }
         }

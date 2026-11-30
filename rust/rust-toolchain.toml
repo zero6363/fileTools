@@ -1,0 +1,5 @@
+[toolchain]
+# 本机已装 VS 生成工具 2022（D:\ProgramData\VSBuildTools），默认走 MSVC：
+# CRT 静态链接，发布包只需系统 DLL。
+# 没有 MSVC 的机器可显式覆盖：cargo +stable-x86_64-pc-windows-gnu --target x86_64-pc-windows-gnu build --release
+channel = "stable-x86_64-pc-windows-msvc"

@@ -4,6 +4,11 @@ import { ComboBox } from "std-widgets.slint";
 export component SelectField inherits Rectangle {
     in property <[string]> options: [];
     in-out property <int> current-index: 0;
+    callback selection-changed(int);
+
+    changed current-index => {
+        root.selection-changed(root.current-index);
+    }
 
     height: Theme.control-height;
     border-radius: Theme.radius-control;

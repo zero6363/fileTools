@@ -1,0 +1,123 @@
+import { Theme } from "../theme.slint";
+import { AppButton, ButtonKind } from "app-button.slint";
+
+export component AppDialog inherits Rectangle {
+    in property <bool> opened: false;
+    in property <string> title: "提示";
+    in property <string> message: "";
+    in property <int> kind: 0; // 0 info, 1 success, 2 warning, 3 error, 4 confirm
+    in property <bool> show-cancel: false;
+    in property <string> primary-label: "知道了";
+    in property <string> cancel-label: "取消";
+
+    callback primary();
+    callback secondary();
+
+    visible: root.opened;
+    background: #00000055;
+    z: 100;
+
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => {}
+    }
+
+    card := Rectangle {
+        width: 440px;
+        height: min(360px, msg.preferred-height + 158px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-modal;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.white;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000033;
+        drop-shadow-offset-y: 8px;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                height: 26px;
+                spacing: 10px;
+
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 12px;
+                    background: root.kind == 3 ? #f8e8e8 : root.kind == 2 ? #faf0dc : root.kind == 1 ? #e7f3ec : Theme.accent-soft;
+
+                    Text {
+                        text: root.kind == 3 ? "!" : root.kind == 2 ? "!" : root.kind == 1 ? "✓" : "i";
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: root.kind == 3 ? Theme.danger : root.kind == 2 ? Theme.warning : root.kind == 1 ? Theme.success : Theme.accent;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.title;
+                    font-size: 17px;
+                    font-weight: 600;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                }
+
+                close-touch := TouchArea {
+                    width: 24px;
+                    height: 24px;
+                    clicked => {
+                        root.secondary();
+                    }
+
+                    Text {
+                        text: "✕";
+                        font-size: 14px;
+                        color: Theme.faint;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            msg := Text {
+                height: min(200px, self.preferred-height);
+                width: parent.width;
+                text: root.message;
+                font-size: 12.5px;
+                color: Theme.text-2;
+                wrap: word-wrap;
+                vertical-alignment: top;
+                overflow: elide;
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 8px;
+                alignment: end;
+
+                if root.show-cancel : AppButton {
+                    label: root.cancel-label;
+                    kind: ButtonKind.ghost;
+                    clicked => {
+                        root.secondary();
+                    }
+                }
+
+                AppButton {
+                    label: root.primary-label;
+                    kind: ButtonKind.primary;
+                    clicked => {
+                        root.primary();
+                    }
+                }
+            }
+        }
+    }
+}

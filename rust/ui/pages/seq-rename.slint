@@ -1,0 +1,349 @@
+import { Theme } from "../theme.slint";
+import { ListView } from "std-widgets.slint";
+import { RenameRow, LogLine } from "../models.slint";
+import { PageHeader } from "../components/page-header.slint";
+import { Checkbox } from "../components/checkbox.slint";
+import { Segmented } from "../components/segmented.slint";
+import { NumberField } from "../components/number-field.slint";
+import { LogPanel } from "../components/log-panel.slint";
+import { AppButton, ButtonKind } from "../components/app-button.slint";
+
+export component SeqRenamePage inherits Rectangle {
+    in-out property <bool> recursive: true;
+    in-out property <bool> dirs-only: false;
+    in-out property <int> mode-index: 0;
+    in-out property <int> seq-width: 3;
+    in-out property <int> start-number: 1;
+    in-out property <int> item-count: 0;
+    in-out property <[RenameRow]> rows: [];
+    in-out property <[LogLine]> logs: [];
+    in-out property <string> status-note: "先添加文件/文件夹并预览，确认无误后再执行；操作前请备份。";
+    in-out property <bool> running: false;
+
+    callback add-files();
+    callback add-folder();
+    callback clear-list();
+    callback preview();
+    callback execute();
+    callback dirs-mode-changed(bool);
+    callback files-dropped([string]);
+    pure callback dropped-files(data-transfer) -> [string];
+
+    background: Theme.white;
+
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-top: Theme.page-pad-top;
+        padding-bottom: 14px;
+        padding-left: Theme.page-pad-x;
+        padding-right: Theme.page-pad-x;
+        spacing: 0px;
+
+        PageHeader {
+            title: "⑥ 序号重命名";
+            description: "";
+        }
+
+        Text {
+            height: 52px;
+            width: parent.width;
+            text: "拖入文件/文件夹，自然排序后重命名：可全部改为序号，或原文件名前加序号。\n"
+                + "勾选「仅处理文件夹」只重命名文件夹（含添加的文件夹本身与其子文件夹）。\n"
+                + "执行采用两阶段重命名，目标同名时还原并跳过，绝不覆盖。";
+            font-size: 11.5px;
+            color: Theme.muted;
+            vertical-alignment: top;
+        }
+
+        Rectangle {
+            height: 6px;
+            background: transparent;
+        }
+
+        VerticalLayout {
+            width: min(900px, parent.width - 80px);
+            spacing: 8px;
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 8px;
+
+                AppButton {
+                    label: "添加文件";
+                    enabled: !root.running && !root.dirs-only;
+                    clicked => {
+                        root.add-files();
+                    }
+                }
+
+                AppButton {
+                    label: "添加文件夹";
+                    enabled: !root.running;
+                    clicked => {
+                        root.add-folder();
+                    }
+                }
+
+                AppButton {
+                    label: "清空列表";
+                    kind: ButtonKind.ghost;
+                    enabled: !root.running;
+                    clicked => {
+                        root.clear-list();
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "共 \{root.item-count} 个" + (root.dirs-only ? "文件夹" : "文件");
+                    font-size: 11.5px;
+                    color: Theme.muted;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                height: 24px;
+                spacing: 24px;
+                padding-left: 2px;
+
+                Checkbox {
+                    label: "添加文件夹时遍历子目录";
+                    checked <=> root.recursive;
+                    enabled: !root.dirs-only;
+                }
+            }
+
+            HorizontalLayout {
+                height: 30px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: "模式：";
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                Segmented {
+                    width: 330px;
+                    options: ["全部重命名为序号", "添加序号到前面"];
+                    current-index <=> root.mode-index;
+                }
+
+                Checkbox {
+                    label: "仅处理文件夹";
+                    checked <=> root.dirs-only;
+                    toggled(value) => {
+                        root.dirs-mode-changed(value);
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 10px;
+                padding-left: 2px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: "序号位数：";
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                NumberField {
+                    width: 112px;
+                    value <=> root.seq-width;
+                    minimum: 1;
+                    maximum: 10;
+                }
+
+                Text {
+                    width: Theme.label-column;
+                    text: "起始序号：";
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+
+                NumberField {
+                    width: 132px;
+                    value <=> root.start-number;
+                    minimum: 1;
+                    maximum: 99999999;
+                }
+
+                Text {
+                    text: "位数 1-10，起始序号 ≥1";
+                    font-size: 11px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 8px;
+                padding-top: 2px;
+                padding-left: Theme.label-column + 8px;
+
+                AppButton {
+                    label: "预览重命名结果";
+                    kind: ButtonKind.primary;
+                    enabled: !root.running;
+                    clicked => {
+                        root.preview();
+                    }
+                }
+
+                AppButton {
+                    label: "执行重命名";
+                    enabled: !root.running;
+                    clicked => {
+                        root.execute();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                min-height: 200px;
+                spacing: 8px;
+
+                Rectangle {
+                    width: 58%;
+                    border-radius: Theme.radius-panel;
+                    border-width: 1px;
+                    border-color: Theme.line-soft;
+                    background: Theme.surface-subtle;
+                    clip: true;
+
+                    VerticalLayout {
+                        HorizontalLayout {
+                            height: 28px;
+                            padding-left: 10px;
+
+                            Text {
+                                text: "原文件（完整路径）";
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.line-soft;
+                        }
+
+                        ListView {
+                            vertical-stretch: 1;
+                            for row[index] in root.rows : Rectangle {
+                                height: 24px;
+                                background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
+
+                                Text {
+                                    x: 10px;
+                                    width: parent.width - 18px;
+                                    text: row.old;
+                                    font-size: 11.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: Theme.radius-panel;
+                    border-width: 1px;
+                    border-color: Theme.line-soft;
+                    background: Theme.surface-subtle;
+                    clip: true;
+
+                    VerticalLayout {
+                        HorizontalLayout {
+                            height: 28px;
+                            padding-left: 10px;
+
+                            Text {
+                                text: "重命名后（新文件名）";
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.line-soft;
+                        }
+
+                        ListView {
+                            vertical-stretch: 1;
+                            for row[index] in root.rows : Rectangle {
+                                height: 24px;
+                                background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
+
+                                Text {
+                                    x: 10px;
+                                    width: parent.width - 18px;
+                                    text: row.new;
+                                    font-size: 11.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            LogPanel {
+                height: 112px;
+                lines: root.logs;
+                title: "执行日志";
+                empty-text: "暂无日志。";
+            }
+        }
+
+        Rectangle {
+            height: 6px;
+            background: transparent;
+        }
+
+        Text {
+            height: 22px;
+            width: parent.width;
+            text: root.status-note;
+            font-size: 11.5px;
+            color: Theme.faint;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    DropArea {
+        width: parent.width;
+        height: parent.height;
+        can-drop(event) => {
+            root.dropped-files(event.data).length > 0 ? DragAction.copy : DragAction.none
+        }
+        dropped(event) => {
+            root.files-dropped(root.dropped-files(event.data));
+            return event.proposed-action;
+        }
+    }
+}

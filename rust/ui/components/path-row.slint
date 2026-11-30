@@ -5,6 +5,7 @@ import { AppButton, ButtonKind } from "app-button.slint";
 export component PathRow inherits HorizontalLayout {
     in-out property <string> text: "";
     in property <string> placeholder: "";
+    in property <string> browse-label: "浏览...";
     callback browse();
     callback paste();
     callback edited(string);
@@ -12,19 +13,11 @@ export component PathRow inherits HorizontalLayout {
     spacing: 8px;
 
     TextField {
-        text: root.text;
+        text <=> root.text;
         placeholder: root.placeholder;
         horizontal-stretch: 1;
         edited(value) => {
-            root.text = value;
             root.edited(value);
-        }
-    }
-
-    AppButton {
-        label: "浏览";
-        clicked => {
-            root.browse();
         }
     }
 
@@ -33,6 +26,13 @@ export component PathRow inherits HorizontalLayout {
         kind: ButtonKind.ghost;
         clicked => {
             root.paste();
+        }
+    }
+
+    AppButton {
+        label: root.browse-label;
+        clicked => {
+            root.browse();
         }
     }
 }

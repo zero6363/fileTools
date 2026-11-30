@@ -1,21 +1,156 @@
 import { Theme } from "theme.slint";
-import { NavEntry } from "models.slint";
+import { NavEntry, LogLine, RenameRow } from "models.slint";
 import { Sidebar } from "components/sidebar.slint";
 import { GroupingPage } from "pages/grouping.slint";
-import { PlaceholderPage } from "pages/placeholder.slint";
+import { PathRenamePage } from "pages/path-rename.slint";
+import { FlattenPage } from "pages/flatten.slint";
+import { EmptyDirsPage } from "pages/empty-dirs.slint";
+import { GenericToolPage } from "pages/generic-tool.slint";
+import { SeqRenamePage } from "pages/seq-rename.slint";
+import { NameEditPage } from "pages/name-edit.slint";
+import { AppDialog } from "components/app-dialog.slint";
 
 export component AppWindow inherits Window {
     title: "文件工具箱";
-    preferred-width: 1440px;
-    preferred-height: 900px;
-    min-width: 1280px;
-    min-height: 800px;
+    preferred-width: 1204px;
+    preferred-height: 761px;
+    min-width: 1100px;
+    min-height: 720px;
     background: Theme.white;
     default-font-family: "Microsoft YaHei UI";
     default-font-size: 13px;
 
     in-out property <int> current-page: 0;
     in-out property <bool> ffmpeg-ready: false;
+
+    in-out property <bool> dialog-open: false;
+    in-out property <string> dialog-title: "提示";
+    in-out property <string> dialog-message: "";
+    in-out property <int> dialog-kind: 0;
+    in-out property <bool> dialog-show-cancel: false;
+    in-out property <string> dialog-primary-label: "知道了";
+    in-out property <string> dialog-cancel-label: "取消";
+    callback dialog-primary();
+    callback dialog-secondary();
+
+    in-out property <string> group-source: "";
+    in-out property <int> group-mode: 0;
+    in-out property <string> group-suffix-count: ".jpg";
+    in-out property <string> group-suffix-ym: "*";
+    in-out property <int> group-per: 1500;
+    in-out property <string> group-prefix: "jpg";
+    in-out property <int> group-sort: 0;
+    in-out property <int> group-order: 0;
+    in-out property <[LogLine]> group-logs: [];
+    in-out property <string> group-status: "同名文件自动跳过，不覆盖原文件";
+    in-out property <bool> group-running: false;
+
+    callback group-browse();
+    callback group-paste();
+    callback group-start();
+    callback group-suffix-changed(string);
+    callback group-mode-changed(int);
+
+    in-out property <string> rename-source: "";
+    in-out property <bool> rename-recursive: true;
+    in-out property <bool> rename-root-name: true;
+    in-out property <[RenameRow]> rename-rows: [];
+    in-out property <string> rename-long-paths: "无超长路径文件";
+    in-out property <string> rename-status: "先预览，确认无误后再执行；操作前请备份文件。";
+    in-out property <bool> rename-running: false;
+
+    callback rename-browse();
+    callback rename-paste();
+    callback rename-preview();
+    callback rename-execute();
+    callback rename-clear();
+
+    in-out property <string> flatten-source: "";
+    in-out property <bool> flatten-recursive: true;
+    in-out property <bool> flatten-rename: false;
+    in-out property <bool> flatten-delete: true;
+    in-out property <[LogLine]> flatten-logs: [];
+    in-out property <string> flatten-status: "同名文件默认跳过，绝不覆盖原文件。";
+    in-out property <bool> flatten-running: false;
+
+    callback flatten-browse();
+    callback flatten-paste();
+    callback flatten-start();
+
+    in-out property <string> empty-source: "";
+    in-out property <[LogLine]> empty-logs: [];
+    in-out property <string> empty-status: "根目录本身会保留，只删除空文件夹。";
+    in-out property <bool> empty-running: false;
+
+    callback empty-browse();
+    callback empty-paste();
+    callback empty-start();
+
+    in-out property <string> tool-source: "";
+    in-out property <string> tool-output: "";
+    in-out property <string> tool-text: "";
+    in-out property <string> tool-text2: "";
+    in-out property <int> tool-number: 0;
+    in-out property <int> tool-select: 0;
+    in-out property <bool> tool-check1: false;
+    in-out property <bool> tool-check2: false;
+    in-out property <bool> tool-check3: false;
+    in-out property <[LogLine]> tool-logs: [];
+    in-out property <string> tool-status: "";
+    in-out property <bool> tool-running: false;
+
+    callback tool-browse-source();
+    callback tool-browse-output();
+    callback tool-paste-source();
+    callback tool-start();
+
+    // ⑥ 序号重命名
+    in-out property <bool> seq-recursive: true;
+    in-out property <bool> seq-dirs-only: false;
+    in-out property <int> seq-mode: 0;
+    in-out property <int> seq-width: 3;
+    in-out property <int> seq-start: 1;
+    in-out property <int> seq-count: 0;
+    in-out property <[RenameRow]> seq-rows: [];
+    in-out property <[LogLine]> seq-logs: [];
+    in-out property <string> seq-status: "先添加文件/文件夹并预览，确认无误后再执行；操作前请备份。";
+    in-out property <bool> seq-running: false;
+
+    callback seq-add-files();
+    callback seq-add-folder();
+    callback seq-clear();
+    callback seq-preview();
+    callback seq-execute();
+    callback seq-dirs-mode-changed(bool);
+    callback seq-files-dropped([string]);
+    pure callback seq-dropped-files(data-transfer) -> [string];
+
+    // ⑦ 文件名删除
+    in-out property <bool> edit-recursive: true;
+    in-out property <bool> edit-dirs-only: false;
+    in-out property <int> edit-mode: 0;
+    in-out property <int> edit-start: 1;
+    in-out property <int> edit-count: 1;
+    in-out property <bool> edit-from-end: false;
+    in-out property <string> edit-add-text: "";
+    in-out property <bool> edit-add-at-end: false;
+    in-out property <string> edit-find-text: "";
+    in-out property <string> edit-repl-text: "";
+    in-out property <bool> edit-include-ext: false;
+    in-out property <int> edit-total: 0;
+    in-out property <[RenameRow]> edit-rows: [];
+    in-out property <[LogLine]> edit-logs: [];
+    in-out property <string> edit-status: "先添加文件/文件夹并预览，确认无误后再执行；操作前请备份。";
+    in-out property <bool> edit-running: false;
+
+    callback edit-add-files();
+    callback edit-add-folder();
+    callback edit-clear();
+    callback edit-preview();
+    callback edit-execute();
+    callback edit-dirs-mode-changed(bool);
+    callback edit-files-dropped([string]);
+    pure callback edit-dropped-files(data-transfer) -> [string];
 
     property <[NavEntry]> organize: [
         { num: "01", label: "文件分组", page: 0 },
@@ -83,26 +218,117 @@ export component AppWindow inherits Window {
         "按数量或修改月份把文件分到子文件夹，原文件不覆盖、不丢失。",
         "把完整路径写进文件名，便于检索与回溯。",
         "将子文件夹里的文件统一上移到根目录。",
-        "递归清理空目录，可选保留白名单。",
-        "按拍摄时间把 HEIC 与 MOV 配对分组。",
-        "按规则批量加序号，支持起始值与补零。",
-        "按关键词批量删除文件名片段。",
-        "预设 CRF 与编码，批量压到目标体积。",
-        "同参数视频无损拼接，支持容器选择。",
-        "只读容器头识别横屏、竖屏、方屏，不修改文件。",
-        "提取音频轨，支持转码或直通。",
-        "清理字幕时间轴与样式，输出干净字幕。",
-        "批量转换 WebP 到 JPG，保留目录结构。",
-        "质量与尺寸双约束压缩，覆盖前二次确认。",
-        "图片目录生成 Markdown 索引。",
-        "文本按行渲染成长图，支持字体与边距。",
-        "多文本按顺序合并，统一编码。",
-        "按内容首行或规则批量重命名。",
-        "识别 RSBK 加密包并按清单分类。",
-        "增量备份、校验与恢复入口。",
-        "建立文件哈希库，比对新增、变更、缺失。",
-        "多线程复制、校验与断点续传。",
+        "递归清理空目录，保留用户选择的根目录本身。",
+        "识别 JPEG 内嵌视频，分流实况图与静态图，可提取 mp4。",
+        "按自然顺序批量加序号，可全部改序号或前加序号。",
+        "删除/添加/替换文件名片段，默认只改主文件名。",
+        "FFmpeg 批量压制，支持极速转封装 / 640p / 高清 / 自定义。",
+        "同参数视频无损拼接，自动按编码参数分组。",
+        "只读容器头识别横竖屏，分别移入「横屏」「竖屏」。",
+        "音轨原样提取（-c:a copy），按编码自动选容器。",
+        "清理字幕与视频的配对残留：无视频字幕移入 novideo，反向移无字幕视频到 nosrt。",
+        "WebP 批量转 JPG，可调质量，成功后可删除原文件。",
+        "mozjpeg 重编码 / jpegtran 无损优化，压缩后不变小就保留原图。",
+        "把目录中的图片整理成 Markdown，图片复制到 appdata/Image。",
+        "把 TXT 批量渲染为 950px 宽的 PNG 长图（中文自动换行）。",
+        "多个文本按相对路径自然排序合并，带来源头与分隔线。",
+        "用每个 TXT 第一行作为文件名，自动清理非法字符。",
+        "识别 zip/7z/rar 是否加密，把加密包移入目标文件夹。",
+        "Reed-Solomon 分片备份 / 恢复，可选 AES-256-GCM 加密。",
+        "文件哈希库建档 / 预检 / 校验（SQLite，与 Python 版同库结构）。",
+        "封装系统 Robocopy，多线程、断点续传、限定重试。",
     ];
+
+    property <[string]> tool-tips: [
+        "识别安卓实况图（JPEG 内嵌视频）：静态图可移入 StaticPhotos，实况图可移入 LivePhotos，并提取内嵌 mp4。只处理当前层。",
+        "按自然顺序生成序号：可全部改成 001、002，也可在原文件名前加序号；执行前会先列出预览并确认。",
+        "三模式：删除字符（1 起、可从末尾数）、添加文字（前/后）、替换文字（留空即删除）。默认只改主文件名。",
+        "极速转封装只换容器不重编码；640p 最长边压到 640；高清固定 CRF 18；自定义用填写的质量。成功后源文件归档到 success/，失败归档 error/，成品比源大则进 oversize/。",
+        "按编码/分辨率/像素格式/帧率/音轨结构分组，参数完全一致的才同组；单文件组只重新封装。输出名 <首个文件名>_合并<suffix>。",
+        "支持 MP4/MOV、MKV/WebM、AVI、FLV、WMV、TS、MPG；只处理当前层，不递归。",
+        "按音轨编码自动选容器（AAC→m4a、MP3、FLAC、Opus、Vorbis→ogg，其余 mka）；已有同名音频直接跳过。",
+        "WebP 只扫描当前层；输出留空则写回源目录；同名自动加 _1/_2；透明区域按 RGB 转出（会变黑，与 Python 版一致）。",
+        "保存方式：覆盖原图 / 加「_压缩」/ 输出到指定目录；统一 JPG 会把 PNG/WebP 也转成 .jpg；压缩后不变小一律保留原图。",
+        "默认：没有视频伴生的字幕移入 novideo/；勾选反向后：没有字幕的视频移入 nosrt/，字幕不动。按主名匹配，不要求同目录；abc.zh.srt 可配到 abc.mp4。",
+        "图片复制到 <输出文件夹>/appdata/Image，生成 <源目录名>.md；Rust 版为全量生成（不追加已有 md）。",
+        "每行字数到上限时优先在标点处断开；空行保留；默认字体 C:/Windows/Fonts/simhei.ttf。",
+        "按相对路径自然排序；每块带「===== 文件：… 路径：… =====」来源头，块间 50 个等号；输出名 <首个文件名>_合并结果<suffix>。",
+        "只处理当前层 .txt；首行为空跳过；非法字符直接去掉，重名加 _1/_2。",
+        "zip 读标志位；7z 读 next header；rar 只做保守判断，判不了会列出来。只移动加密包，绝不覆盖。",
+        "备份：输入文件填要备份的文件，输出目录填分片存放位置；恢复：输入文件填 .rsmeta 或 .rs.NNN，密码填备份时的密码。与 Go/Python 版格式逐字节兼容。",
+        "快速=只比大小和时间；完整=算 SHA-256；随机完整检查从库里按体积均匀抽样。改库模式会写入 filehash.db，只读模式只列差异。",
+        "直接调用 robocopy.exe：/E /MT /R:1 /W:2 /XJ，不用 /MIR；返回码 0–7 算正常。",
+    ];
+
+    property <[string]> tool-source-labels: [
+        "视频目录：", "目标文件夹：", "目标文件夹：", "视频目录：", "视频目录：", "视频目录：",
+        "视频目录：", "WebP目录：", "图片目录：", "视频目录：", "图片目录：", "TXT目录：",
+        "TXT文件或目录：", "TXT目录：", "加密包目录：", "输入文件：", "扫描目录：", "源目录：",
+    ];
+
+    property <[string]> tool-output-labels: [
+        "", "", "", "输出目录：", "输出目录：", "", "输出目录：", "输出目录：",
+        "输出目录：", "", "", "输出目录：", "", "", "", "输出目录：", "库路径：", "目标目录：",
+    ];
+
+    property <[string]> tool-text-labels: [
+        "", "起始序号", "起始位置", "", "", "视频格式", "视频格式", "",
+        "", "视频格式", "输出文件夹名", "字体文件", "目标后缀", "", "目标文件夹名", "恢复阈值", "", "",
+    ];
+
+    property <[string]> tool-text2-labels: [
+        "", "", "替换为", "", "", "", "", "",
+        "", "字幕格式", "", "每行字数", "输出后缀", "", "后缀列表", "密码", "", "",
+    ];
+
+    property <[string]> tool-number-labels: [
+        "", "补零宽度", "删除个数", "质量", "", "", "线程数", "JPG质量",
+        "质量", "", "", "字号", "", "", "", "分片数", "抽样条数", "多线程数",
+    ];
+
+    property <[string]> tool-start-labels: [
+        "开始处理", "开始重命名", "开始处理", "开始压制", "开始合并", "开始识别",
+        "开始提取", "开始转换", "开始压缩", "开始清理", "生成MD", "开始转换",
+        "开始合并", "开始重命名", "开始分类", "开始", "开始扫描", "开始复制",
+    ];
+
+    property <[string]> tool-check1-labels: [
+        "静态图 → StaticPhotos", "原文件名前加序号", "从末尾数", "编码 AV1（不勾=H.265）", "递归子目录", "未识别的移入「未识别」",
+        "递归子目录", "转换成功后删除原webp", "统一转为 JPG", "反向：处理无字幕视频", "递归子目录", "",
+        "递归子目录", "", "递归子目录", "启用加密", "递归子目录", "断点续传（/Z）",
+    ];
+
+    property <[string]> tool-check2-labels: [
+        "实况图 → LivePhotos", "仅处理文件夹", "连同扩展名", "完成后归档源文件", "合并后移动源文件", "",
+        "保持目录结构", "", "递归子目录", "递归子目录", "md 添加文件夹名称", "",
+        "", "", "", "加密文件名", "", "逐文件日志",
+    ];
+
+    property <[string]> tool-check3-labels: [
+        "提取视频 → LivePhotos/videos", "递归子目录", "仅处理文件夹", "递归子目录", "只列出分组", "",
+        "", "", "源质量低于目标也强行重编码", "仅列出（不移动）", "md 添加原图名称", "",
+        "", "", "", "", "", "",
+    ];
+
+    property <[string]> tool-select-labels: [
+        "", "", "处理方式", "模式", "", "", "容器", "", "保存方式", "", "",
+        "", "", "", "", "操作", "模式", "",
+    ];
+
+    property <[string]> tool-select-options:
+        root.current-page == 6 ? ["删除字符", "添加文字", "替换文字"]
+        : root.current-page == 7 ? ["极速转封装", "640p", "高清", "自定义"]
+        : root.current-page == 10 ? ["自动", "统一 mka"]
+        : root.current-page == 12 ? ["覆盖原图", "加 _压缩", "输出到指定目录"]
+        : root.current-page == 19 ? ["备份", "恢复"]
+        : root.current-page == 20 ? ["快速建档", "快速预检", "完整建档", "完整检查", "随机完整检查"]
+        : [];
+
+    callback tool-page-changed(int);
+
+    changed current-page => {
+        root.tool-page-changed(root.current-page);
+    }
 
     HorizontalLayout {
         Sidebar {
@@ -128,15 +354,216 @@ export component AppWindow inherits Window {
             if root.current-page == 0 : GroupingPage {
                 width: parent.width;
                 height: parent.height;
+                source-text <=> root.group-source;
+                mode-index <=> root.group-mode;
+                suffix-count <=> root.group-suffix-count;
+                suffix-ym <=> root.group-suffix-ym;
+                per-group <=> root.group-per;
+                prefix <=> root.group-prefix;
+                sort-index <=> root.group-sort;
+                order-index <=> root.group-order;
+                logs <=> root.group-logs;
+                status-note <=> root.group-status;
+                running <=> root.group-running;
+                browse => {
+                    root.group-browse();
+                }
+                paste => {
+                    root.group-paste();
+                }
+                start => {
+                    root.group-start();
+                }
+                suffix-changed(value) => {
+                    root.group-suffix-changed(value);
+                }
+                mode-changed(index) => {
+                    root.group-mode-changed(index);
+                }
             }
 
-            if root.current-page != 0 : PlaceholderPage {
+            if root.current-page == 1 : PathRenamePage {
+                width: parent.width;
+                height: parent.height;
+                source-text <=> root.rename-source;
+                recursive <=> root.rename-recursive;
+                use-root-name <=> root.rename-root-name;
+                rows <=> root.rename-rows;
+                long-paths <=> root.rename-long-paths;
+                status-note <=> root.rename-status;
+                running <=> root.rename-running;
+                browse => {
+                    root.rename-browse();
+                }
+                paste => {
+                    root.rename-paste();
+                }
+                preview => {
+                    root.rename-preview();
+                }
+                execute => {
+                    root.rename-execute();
+                }
+                clear-preview => {
+                    root.rename-clear();
+                }
+            }
+
+            if root.current-page == 2 : FlattenPage {
+                width: parent.width;
+                height: parent.height;
+                source-text <=> root.flatten-source;
+                recursive <=> root.flatten-recursive;
+                rename-conflict <=> root.flatten-rename;
+                delete-empty <=> root.flatten-delete;
+                logs <=> root.flatten-logs;
+                status-note <=> root.flatten-status;
+                running <=> root.flatten-running;
+                browse => {
+                    root.flatten-browse();
+                }
+                paste => {
+                    root.flatten-paste();
+                }
+                start => {
+                    root.flatten-start();
+                }
+            }
+
+            if root.current-page == 3 : EmptyDirsPage {
+                width: parent.width;
+                height: parent.height;
+                source-text <=> root.empty-source;
+                logs <=> root.empty-logs;
+                status-note <=> root.empty-status;
+                running <=> root.empty-running;
+                browse => {
+                    root.empty-browse();
+                }
+                paste => {
+                    root.empty-paste();
+                }
+                start => {
+                    root.empty-start();
+                }
+            }
+
+            if root.current-page == 5 : SeqRenamePage {
+                width: parent.width;
+                height: parent.height;
+                recursive <=> root.seq-recursive;
+                dirs-only <=> root.seq-dirs-only;
+                mode-index <=> root.seq-mode;
+                seq-width <=> root.seq-width;
+                start-number <=> root.seq-start;
+                item-count: root.seq-count;
+                rows <=> root.seq-rows;
+                logs <=> root.seq-logs;
+                status-note <=> root.seq-status;
+                running <=> root.seq-running;
+
+                add-files => { root.seq-add-files(); }
+                add-folder => { root.seq-add-folder(); }
+                clear-list => { root.seq-clear(); }
+                preview => { root.seq-preview(); }
+                execute => { root.seq-execute(); }
+                dirs-mode-changed(dirs) => { root.seq-dirs-mode-changed(dirs); }
+                files-dropped(paths) => { root.seq-files-dropped(paths); }
+                dropped-files(data) => { root.seq-dropped-files(data); }
+            }
+
+            if root.current-page == 6 : NameEditPage {
+                width: parent.width;
+                height: parent.height;
+                recursive <=> root.edit-recursive;
+                dirs-only <=> root.edit-dirs-only;
+                mode-index <=> root.edit-mode;
+                start-pos <=> root.edit-start;
+                del-count <=> root.edit-count;
+                from-end <=> root.edit-from-end;
+                add-text <=> root.edit-add-text;
+                add-at-end <=> root.edit-add-at-end;
+                find-text <=> root.edit-find-text;
+                repl-text <=> root.edit-repl-text;
+                include-ext <=> root.edit-include-ext;
+                item-count: root.edit-total;
+                rows <=> root.edit-rows;
+                logs <=> root.edit-logs;
+                status-note <=> root.edit-status;
+                running <=> root.edit-running;
+
+                add-files => { root.edit-add-files(); }
+                add-folder => { root.edit-add-folder(); }
+                clear-list => { root.edit-clear(); }
+                preview => { root.edit-preview(); }
+                execute => { root.edit-execute(); }
+                dirs-mode-changed(dirs) => { root.edit-dirs-mode-changed(dirs); }
+                files-dropped(paths) => { root.edit-files-dropped(paths); }
+                dropped-files(data) => { root.edit-dropped-files(data); }
+            }
+
+            if root.current-page > 3 && root.current-page != 5 && root.current-page != 6 : GenericToolPage {
                 width: parent.width;
                 height: parent.height;
                 page-title: root.titles[root.current-page];
                 page-description: root.descriptions[root.current-page];
-                page-label: "\{root.current-page + 1} / 22";
+                tip: root.tool-tips[root.current-page - 4];
+                source-label: root.tool-source-labels[root.current-page - 4];
+                output-label: root.tool-output-labels[root.current-page - 4];
+                text-label: root.tool-text-labels[root.current-page - 4];
+                text2-label: root.tool-text2-labels[root.current-page - 4];
+                number-label: root.tool-number-labels[root.current-page - 4];
+                select-label: root.tool-select-labels[root.current-page - 4];
+                select-options: root.tool-select-options;
+                start-label: root.tool-start-labels[root.current-page - 4];
+                check1-label: root.tool-check1-labels[root.current-page - 4];
+                check2-label: root.tool-check2-labels[root.current-page - 4];
+                check3-label: root.tool-check3-labels[root.current-page - 4];
+
+                source-text <=> root.tool-source;
+                output-text <=> root.tool-output;
+                text-value <=> root.tool-text;
+                text2-value <=> root.tool-text2;
+                number-value <=> root.tool-number;
+                select-index <=> root.tool-select;
+                check1 <=> root.tool-check1;
+                check2 <=> root.tool-check2;
+                check3 <=> root.tool-check3;
+                logs <=> root.tool-logs;
+                status-note <=> root.tool-status;
+                running <=> root.tool-running;
+
+                browse-source => {
+                    root.tool-browse-source();
+                }
+                browse-output => {
+                    root.tool-browse-output();
+                }
+                paste-source => {
+                    root.tool-paste-source();
+                }
+                start => {
+                    root.tool-start();
+                }
             }
         }
     }
+
+    AppDialog {
+        opened: root.dialog-open;
+        title: root.dialog-title;
+        message: root.dialog-message;
+        kind: root.dialog-kind;
+        show-cancel: root.dialog-show-cancel;
+        primary-label: root.dialog-primary-label;
+        cancel-label: root.dialog-cancel-label;
+        primary => {
+            root.dialog-primary();
+        }
+        secondary => {
+            root.dialog-secondary();
+        }
+    }
 }
+
+

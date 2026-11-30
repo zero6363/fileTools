@@ -1,11 +1,13 @@
 import { Theme } from "../theme.slint";
 import { LogLine } from "../models.slint";
+import { ScrollView } from "std-widgets.slint";
 
 export component LogPanel inherits Rectangle {
     in property <[LogLine]> lines: [];
     in property <string> title: "运行日志";
+    in property <string> empty-text: "尚无日志。选择源目录后点击“开始分组”。";
 
-    height: 118px;
+    min-height: 118px;
     border-radius: Theme.radius-panel;
     border-width: 1px;
     border-color: Theme.line-soft;
@@ -16,7 +18,7 @@ export component LogPanel inherits Rectangle {
         padding: 9px;
         padding-left: 12px;
         padding-right: 12px;
-        spacing: 2px;
+        spacing: 4px;
 
         Text {
             height: 16px;
@@ -26,18 +28,39 @@ export component LogPanel inherits Rectangle {
             color: Theme.muted;
         }
 
-        for line[index] in root.lines : Text {
-            height: 14px;
-            text: line.time + "   " + line.message;
-            font-family: "Cascadia Mono";
-            font-size: Theme.font-mono;
-            color: line.level == 2
-                ? Theme.danger
-                : line.level == 1
-                ? Theme.success
-                : Theme.faint;
-            overflow: elide;
-            vertical-alignment: center;
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: log-column.preferred-height;
+            vertical-scrollbar-policy: as-needed;
+
+            log-column := VerticalLayout {
+                width: parent.width;
+                spacing: 2px;
+
+                if root.lines.length == 0 : Text {
+                    height: 16px;
+                    text: root.empty-text;
+                    font-family: "Cascadia Mono";
+                    font-size: Theme.font-mono;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+
+                for line[index] in root.lines : Text {
+                    height: 14px;
+                    text: line.time + "   " + line.message;
+                    font-family: "Cascadia Mono";
+                    font-size: Theme.font-mono;
+                    color: line.level == 2
+                        ? Theme.danger
+                        : line.level == 1
+                        ? Theme.success
+                        : Theme.faint;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+            }
         }
     }
 }
