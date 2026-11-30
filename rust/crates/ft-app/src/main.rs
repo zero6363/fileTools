@@ -1456,6 +1456,428 @@ fn start_grouping(weak: &slint::Weak<AppWindow>) {
     });
 }
 
+// ===== ⑨ 视频合并：扫描分组 / 逐组勾选 / 执行 =====
+
+#[derive(Clone, Copy)]
+enum MergeRowRef {
+    Group(usize),
+    Item(usize, usize),
+}
+
+static MERGE_PLAN: OnceLock<Mutex<Option<video_merge::Plan>>> = OnceLock::new();
+static MERGE_REFS: OnceLock<Mutex<Vec<MergeRowRef>>> = OnceLock::new();
+static MERGE_KEY: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn merge_plan() -> &'static Mutex<Option<video_merge::Plan>> {
+    MERGE_PLAN.get_or_init(|| Mutex::new(None))
+}
+
+fn merge_refs() -> &'static Mutex<Vec<MergeRowRef>> {
+    MERGE_REFS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 扫描参数指纹：源目录 / 输出目录 / 是否递归变了就必须重扫。
+fn merge_key() -> &'static Mutex<String> {
+    MERGE_KEY.get_or_init(|| Mutex::new(String::new()))
+}
+
+static MERGE_PARAM_KEY: OnceLock<Mutex<String>> = OnceLock::new();
+
+/// 只看「路径类」参数：只变选项时保留用户勾选，只变路径才从头来。
+fn merge_param_key() -> &'static Mutex<String> {
+    MERGE_PARAM_KEY.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn vm_options(ui: &AppWindow) -> Result<video_merge::Options, String> {
+    let raw = ui.get_vm_source().to_string();
+    let Some(source) = raw_path(&raw) else {
+        return Err("请填写有效的源目录！".into());
+    };
+    if !source.is_dir() {
+        return Err("请填写有效的源目录！".into());
+    }
+    Ok(video_merge::Options {
+        source,
+        output: raw_path(&ui.get_vm_output().to_string()).unwrap_or_default(),
+        recursive: ui.get_vm_recursive(),
+        move_sources: ui.get_vm_move(),
+        dry_run: false,
+        skip_long: ui.get_vm_skip_long(),
+        single_default: ui.get_vm_single(),
+    })
+}
+
+fn vm_fingerprint(options: &video_merge::Options) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        options.source.display(),
+        options.output.display(),
+        options.recursive,
+        options.skip_long,
+        options.single_default
+    )
+}
+
+/// 只有路径 / 递归变化才需要丢弃旧勾选。
+fn vm_param_key(options: &video_merge::Options) -> String {
+    format!(
+        "{}|{}|{}",
+        options.source.display(),
+        options.output.display(),
+        options.recursive
+    )
+}
+
+fn vm_push_log(
+    weak: &slint::Weak<AppWindow>,
+    message: impl Into<slint::SharedString>,
+    level: i32,
+) {
+    let weak = weak.clone();
+    let time = chrono::Local::now().format("%H:%M:%S").to_string();
+    let message = message.into();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = weak.upgrade() {
+            let mut lines: Vec<LogLine> = ui.get_vm_logs().iter().collect();
+            lines.push(LogLine {
+                time: time.into(),
+                message,
+                level,
+            });
+            if lines.len() > 2000 {
+                lines.drain(0..lines.len() - 2000);
+            }
+            ui.set_vm_logs(ModelRc::new(VecModel::from(lines)));
+        }
+    });
+}
+
+/// 把计划铺成「组行 + 片段行」的平列表格，同时记下每行的映射。
+fn vm_refresh(ui: &AppWindow, plan: &video_merge::Plan) {
+    let mut rows: Vec<MergeRow> = Vec::new();
+    let mut refs: Vec<MergeRowRef> = Vec::new();
+    for (group_index, group) in plan.groups.iter().enumerate() {
+        let all_long = group.items.iter().all(|item| item.too_long);
+        let mut meta = group.label.clone();
+        if all_long {
+            meta.push_str(" · 均超 5 分钟，不参与合并");
+        }
+        rows.push(MergeRow {
+            kind: 0,
+            checked: group.merge,
+            muted: all_long,
+            title: format!(
+                "组{} · {} 个片段（已选 {}）",
+                group_index + 1,
+                group.items.len(),
+                group.included_count()
+            )
+            .into(),
+            meta: meta.into(),
+        });
+        refs.push(MergeRowRef::Group(group_index));
+        for (item_index, item) in group.items.iter().enumerate() {
+            let name = item
+                .path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_else(|| item.path.display().to_string());
+            let mut meta = format!(
+                "{} · {}",
+                video_merge::format_duration(item.duration),
+                video_merge::format_size(item.size)
+            );
+            if item.too_long {
+                meta.push_str(" · 超 5 分钟，已跳过");
+            }
+            rows.push(MergeRow {
+                kind: 1,
+                checked: item.include,
+                muted: item.too_long,
+                title: name.into(),
+                meta: meta.into(),
+            });
+            refs.push(MergeRowRef::Item(group_index, item_index));
+        }
+    }
+    ui.set_vm_rows(ModelRc::new(VecModel::from(rows)));
+    *merge_refs().lock().unwrap() = refs;
+    let summary = if plan.groups.is_empty() {
+        "未找到可合并的视频".to_string()
+    } else {
+        let checked = plan.groups.iter().filter(|group| group.merge).count();
+        let included: usize = plan.groups.iter().map(|group| group.included_count()).sum();
+        format!(
+            "共 {} 组 · 勾选 {} 组 · 参与 {} 段",
+            plan.groups.len(),
+            checked,
+            included
+        )
+    };
+    ui.set_vm_summary(summary.into());
+    ui.set_vm_has_plan(!plan.groups.is_empty());
+}
+
+/// 扫描分组；`then_run` 为真时扫描完直接按默认勾选执行。
+fn vm_scan(weak: &slint::Weak<AppWindow>, then_run: bool) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_vm_running() {
+        return;
+    }
+    let options = match vm_options(&ui) {
+        Ok(options) => options,
+        Err(message) => {
+            show_error(&message);
+            return;
+        }
+    };
+    let key = vm_fingerprint(&options);
+    let param_key = vm_param_key(&options);
+    // 只变选项（跳过 5 分钟 / 单文件组）时保留用户的组勾选。
+    let same_params = *merge_param_key().lock().unwrap() == param_key;
+    let (prefs, prev) = if same_params {
+        let guard = merge_plan().lock().unwrap();
+        match guard.as_ref() {
+            Some(plan) => (plan.prefs(), Some(plan.clone())),
+            None => (Default::default(), None),
+        }
+    } else {
+        (Default::default(), None)
+    };
+
+    ui.set_vm_running(true);
+    ui.set_vm_status(
+        if then_run {
+            "正在扫描分组…"
+        } else {
+            "正在读取视频参数…"
+        }
+        .into(),
+    );
+    ui.set_vm_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
+
+    let worker = weak.clone();
+    std::thread::spawn(move || {
+        let logger = worker.clone();
+        let mut log =
+            move |message: String, level: u8| vm_push_log(&logger, message, i32::from(level));
+        let planned = video_merge::plan(&options, &prefs, prev.as_ref(), &mut log);
+
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(message) => {
+                vm_push_log(&worker, format!("扫描失败：{message}"), 2);
+                let worker = worker.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = worker.upgrade() {
+                        ui.set_vm_running(false);
+                        ui.set_vm_status(format!("扫描失败：{message}").into());
+                        show_error(&message);
+                    }
+                });
+                return;
+            }
+        };
+
+        if !then_run {
+            let plan_for_ui = plan.clone();
+            let worker_ui = worker.clone();
+            let key_ui = key.clone();
+            let param_ui = param_key.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = worker_ui.upgrade() {
+                    *merge_key().lock().unwrap() = key_ui;
+                    *merge_param_key().lock().unwrap() = param_ui;
+                    *merge_plan().lock().unwrap() = Some(plan_for_ui.clone());
+                    vm_refresh(&ui, &plan_for_ui);
+                    ui.set_vm_running(false);
+                    let status = if plan_for_ui.groups.is_empty() {
+                        "未找到可合并的视频。".to_string()
+                    } else {
+                        format!(
+                            "扫描完成：{} 组，已勾选 {} 组。",
+                            plan_for_ui.groups.len(),
+                            plan_for_ui.runnable_groups()
+                        )
+                    };
+                    ui.set_vm_status(status.into());
+                }
+            });
+            return;
+        }
+
+        if plan.groups.is_empty() {
+            let message = if plan.skipped_long > 0 {
+                format!(
+                    "{} 个片段都超过 5 分钟，已按选项全部跳过。",
+                    plan.skipped_long
+                )
+            } else {
+                "未找到可合并的视频。".to_string()
+            };
+            let worker_ui = worker.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = worker_ui.upgrade() {
+                    ui.set_vm_running(false);
+                    ui.set_vm_status(message.clone().into());
+                    show_info("完成", &message);
+                }
+            });
+            return;
+        }
+        if plan.runnable_groups() == 0 {
+            let plan_for_ui = plan.clone();
+            let worker_ui = worker.clone();
+            let key_ui = key.clone();
+            let param_ui = param_key.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = worker_ui.upgrade() {
+                    *merge_key().lock().unwrap() = key_ui;
+                    *merge_param_key().lock().unwrap() = param_ui;
+                    *merge_plan().lock().unwrap() = Some(plan_for_ui.clone());
+                    vm_refresh(&ui, &plan_for_ui);
+                    ui.set_vm_running(false);
+                    ui.set_vm_status("没有选中任何要合并的分组。".into());
+                    show_warning(
+                        "没有选中任何要合并的分组。\n单文件组需要勾选「单文件组也单独输出」。",
+                    );
+                }
+            });
+            return;
+        }
+
+        vm_execute_plan(worker.clone(), plan, options, key, param_key);
+    });
+}
+
+/// 真正执行：在后台线程跑，结束后刷新列表与状态。
+fn vm_execute_plan(
+    worker: slint::Weak<AppWindow>,
+    plan: video_merge::Plan,
+    options: video_merge::Options,
+    key: String,
+    param_key: String,
+) {
+    let logger = worker.clone();
+    let mut log =
+        move |message: String, level: u8| vm_push_log(&logger, message, i32::from(level));
+    let moved = options.move_sources;
+    let result = video_merge::execute(&plan, &options, &mut log);
+    let plan_after = if moved { None } else { Some(plan) };
+    let worker_ui = worker.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(ui) = worker_ui.upgrade() else { return; };
+        if let Some(plan) = &plan_after {
+            *merge_key().lock().unwrap() = key;
+            *merge_param_key().lock().unwrap() = param_key;
+            *merge_plan().lock().unwrap() = Some(plan.clone());
+            vm_refresh(&ui, plan);
+        } else {
+            // 源文件已搬走，旧计划作废
+            merge_plan().lock().unwrap().take();
+            ui.set_vm_rows(ModelRc::new(VecModel::from(Vec::<MergeRow>::new())));
+            ui.set_vm_has_plan(false);
+            ui.set_vm_summary("源视频已移动，请重新扫描分组。".into());
+        }
+        ui.set_vm_running(false);
+        match result {
+            Ok(summary) => {
+                let status = format!(
+                    "完成：{} 组，生成 {} 个文件（单文件 {}），失败 {} 个",
+                    summary.groups, summary.merged, summary.singles, summary.failed
+                );
+                ui.set_vm_status(status.clone().into());
+                if summary.failed > 0 {
+                    show_warning(&format!("{status}\n有失败项，详情见日志。"));
+                } else {
+                    show_info("完成", &format!("{status}\n详情见日志。"));
+                }
+            }
+            Err(message) => {
+                ui.set_vm_status(format!("合并失败：{message}").into());
+                show_error(&message);
+            }
+        }
+    });
+}
+
+/// 开始合并：参数没变就直接执行当前勾选，变了先重扫。
+fn vm_start(weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_vm_running() {
+        return;
+    }
+    let options = match vm_options(&ui) {
+        Ok(options) => options,
+        Err(message) => {
+            show_error(&message);
+            return;
+        }
+    };
+    let key = vm_fingerprint(&options);
+    let plan = merge_plan().lock().unwrap().clone();
+    match plan {
+        Some(plan) if *merge_key().lock().unwrap() == key && !plan.groups.is_empty() => {
+            if plan.runnable_groups() == 0 {
+                show_warning("没有选中任何要合并的分组。\n请先勾选要合并的组。");
+                return;
+            }
+            let param_key = vm_param_key(&options);
+            ui.set_vm_running(true);
+            ui.set_vm_status("正在合并…".into());
+            vm_execute_plan(weak.clone(), plan, options, key, param_key);
+        }
+        _ => vm_scan(weak, true),
+    }
+}
+
+fn vm_toggle(weak: &slint::Weak<AppWindow>, index: usize) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_vm_running() {
+        return;
+    }
+    let Some(row) = merge_refs().lock().unwrap().get(index).copied() else {
+        return;
+    };
+    let mut guard = merge_plan().lock().unwrap();
+    let Some(plan) = guard.as_mut() else { return; };
+    let changed = match row {
+        MergeRowRef::Group(group) => plan.toggle_group(group),
+        MergeRowRef::Item(group, item) => plan.toggle_item(group, item),
+    };
+    if !changed {
+        let message = match row {
+            MergeRowRef::Group(group) => plan.groups[group]
+                .items
+                .iter()
+                .all(|item| item.too_long)
+                .then(|| "该组片段均超过 5 分钟，当前已开启「跳过 5 分钟以上的视频」".to_string()),
+            MergeRowRef::Item(group, item) => plan.groups[group].items[item]
+                .too_long
+                .then(|| {
+                    "该片段超过 5 分钟，取消勾选「跳过 5 分钟以上的视频」后才能参与合并"
+                        .to_string()
+                }),
+        };
+        if let Some(message) = message {
+            ui.set_vm_status(message.into());
+        }
+        return;
+    }
+    vm_refresh(&ui, plan);
+}
+
+fn vm_set_all(weak: &slint::Weak<AppWindow>, flag: bool) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_vm_running() {
+        return;
+    }
+    let mut guard = merge_plan().lock().unwrap();
+    let Some(plan) = guard.as_mut() else { return; };
+    plan.set_all(flag);
+    vm_refresh(&ui, plan);
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     // 差分测试入口：--cli 时不初始化窗口，直接跑工具函数。
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -1769,6 +2191,98 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_tool_start({
         let weak = weak.clone();
         move || start_tool(&weak)
+    });
+
+    // ===== ⑨ 视频合并 =====
+
+    ui.on_vm_browse_source({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_vm_running() {
+                return;
+            }
+            if let Some(path) = rfd::FileDialog::new().set_title("选择视频目录").pick_folder() {
+                ui.set_vm_source(path.to_string_lossy().to_string().into());
+                ui.set_vm_status("已选择源目录，点「扫描分组」读取参数。".into());
+            }
+        }
+    });
+
+    ui.on_vm_browse_output({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_vm_running() {
+                return;
+            }
+            if let Some(path) = rfd::FileDialog::new().set_title("选择输出目录").pick_folder() {
+                ui.set_vm_output(path.to_string_lossy().to_string().into());
+                ui.set_vm_status("已选择输出目录。".into());
+            }
+        }
+    });
+
+    ui.on_vm_paste_source({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_vm_running() {
+                return;
+            }
+            match clipboard_source() {
+                Some(path) => {
+                    ui.set_vm_source(path.to_string_lossy().to_string().into());
+                    ui.set_vm_status("已粘贴源路径，点「扫描分组」读取参数。".into());
+                }
+                None => show_warning("剪贴板里没有可用的路径。"),
+            }
+        }
+    });
+
+    ui.on_vm_scan({
+        let weak = weak.clone();
+        move || vm_scan(&weak, false)
+    });
+
+    ui.on_vm_start({
+        let weak = weak.clone();
+        move || vm_start(&weak)
+    });
+
+    ui.on_vm_toggle({
+        let weak = weak.clone();
+        move |index| vm_toggle(&weak, index.max(0) as usize)
+    });
+
+    ui.on_vm_set_all({
+        let weak = weak.clone();
+        move |flag| vm_set_all(&weak, flag)
+    });
+
+    ui.on_vm_single_changed({
+        let weak = weak.clone();
+        move |flag| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_vm_running() {
+                return;
+            }
+            let mut guard = merge_plan().lock().unwrap();
+            let Some(plan) = guard.as_mut() else { return; };
+            plan.apply_single_default(flag);
+            vm_refresh(&ui, plan);
+        }
+    });
+
+    ui.on_vm_skip_long_changed({
+        let weak = weak.clone();
+        move |_flag| {
+            // 与 Python 一致：切换选项后立即按新条件重新分组（保留其它勾选）
+            let has_plan = merge_plan().lock().unwrap().is_some();
+            if has_plan {
+                vm_scan(&weak, false);
+            }
+        }
     });
 
     ui.on_tool_page_changed({

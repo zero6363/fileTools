@@ -21,13 +21,18 @@ export component Checkbox inherits Rectangle {
         border-color: root.checked ? Theme.accent : Theme.field-border;
         background: root.checked ? Theme.accent : Theme.white;
 
-        Text {
+        Path {
             visible: root.checked;
-            text: "✓";
-            font-size: 10px;
-            color: Theme.white;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+            x: 3px;
+            y: 4px;
+            width: 8px;
+            height: 6px;
+            viewbox-width: 8;
+            viewbox-height: 6;
+            commands: "M 0 3 L 2.6 5.6 L 8 0";
+            stroke: Theme.white;
+            stroke-width: 1.5px;
+            fill: transparent;
         }
     }
 

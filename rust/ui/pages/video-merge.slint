@@ -1,0 +1,376 @@
+import { Theme } from "../theme.slint";
+import { MergeRow, LogLine } from "../models.slint";
+import { PageHeader } from "../components/page-header.slint";
+import { PathRow } from "../components/path-row.slint";
+import { Checkbox } from "../components/checkbox.slint";
+import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { LogPanel } from "../components/log-panel.slint";
+import { ListView } from "std-widgets.slint";
+
+export component VideoMergePage inherits Rectangle {
+    in-out property <string> source-text: "";
+    in-out property <string> output-text: "";
+    in-out property <bool> recursive: true;
+    in-out property <bool> move-sources: true;
+    in-out property <bool> single-default: false;
+    in-out property <bool> skip-long: true;
+    in-out property <[MergeRow]> rows: [];
+    in-out property <[LogLine]> logs: [];
+    in-out property <string> status-note: "";
+    in-out property <string> summary: "尚未扫描";
+    in-out property <bool> running: false;
+    in-out property <bool> has-plan: false;
+
+    callback browse-source();
+    callback browse-output();
+    callback paste-source();
+    callback scan();
+    callback start();
+    callback toggle(int);
+    callback set-all(bool);
+    callback single-changed(bool);
+    callback skip-long-changed(bool);
+
+    background: Theme.white;
+
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-top: Theme.page-pad-top;
+        padding-bottom: 14px;
+        padding-left: Theme.page-pad-x;
+        padding-right: Theme.page-pad-x;
+        spacing: 0px;
+
+        PageHeader {
+            title: "⑨ 视频合并";
+            description: "参数完全一致的片段才同组拼接；点「选」列逐组 / 逐片段勾选。";
+        }
+
+        Text {
+            height: 34px;
+            text: "同编码 / 分辨率 / 帧率 / 音轨结构的片段自动成组，`-c copy` 不转码；\n单文件组默认不输出，可勾「单文件组也单独输出」。";
+            font-size: Theme.font-aux;
+            color: Theme.muted;
+            vertical-alignment: top;
+            wrap: word-wrap;
+        }
+
+        Rectangle {
+            height: 8px;
+            background: transparent;
+        }
+
+        VerticalLayout {
+            spacing: 8px;
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: "源目录：";
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                PathRow {
+                    horizontal-stretch: 1;
+                    text <=> root.source-text;
+                    placeholder: "选择或粘贴视频所在目录";
+                    browse-label: "浏览...";
+                    browse => {
+                        root.browse-source();
+                    }
+                    paste => {
+                        root.paste-source();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: "输出目录：";
+                    font-size: 12.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                PathRow {
+                    horizontal-stretch: 1;
+                    text <=> root.output-text;
+                    placeholder: "留空 = 输出到源目录";
+                    browse-label: "浏览...";
+                    browse => {
+                        root.browse-output();
+                    }
+                    paste => {
+                        root.paste-source();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 24px;
+                spacing: 20px;
+                padding-left: Theme.label-column + 12px;
+
+                Checkbox {
+                    label: "包含子文件夹";
+                    checked <=> root.recursive;
+                }
+
+                Checkbox {
+                    label: "合并后把源视频移到「已合并」";
+                    checked <=> root.move-sources;
+                }
+            }
+
+            HorizontalLayout {
+                height: 24px;
+                spacing: 20px;
+                padding-left: Theme.label-column + 12px;
+
+                Checkbox {
+                    label: "单文件组也单独输出";
+                    checked <=> root.single-default;
+                    enabled: !root.running;
+                    toggled(value) => {
+                        root.single-changed(value);
+                    }
+                }
+
+                Checkbox {
+                    label: "跳过 5 分钟以上的视频（仍在列表里显示）";
+                    checked <=> root.skip-long;
+                    enabled: !root.running;
+                    toggled(value) => {
+                        root.skip-long-changed(value);
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 8px;
+                padding-top: 2px;
+                padding-left: Theme.label-column + 12px;
+
+                AppButton {
+                    label: root.has-plan ? "重新扫描" : "扫描分组";
+                    kind: ButtonKind.secondary;
+                    enabled: !root.running;
+                    clicked => {
+                        root.scan();
+                    }
+                }
+
+                AppButton {
+                    label: "开始合并";
+                    kind: ButtonKind.primary;
+                    enabled: !root.running;
+                    clicked => {
+                        root.start();
+                    }
+                }
+
+                Rectangle {
+                    width: 8px;
+                    background: transparent;
+                }
+
+                AppButton {
+                    label: "全选";
+                    kind: ButtonKind.ghost;
+                    compact: true;
+                    enabled: !root.running && root.has-plan;
+                    clicked => {
+                        root.set-all(true);
+                    }
+                }
+
+                AppButton {
+                    label: "全不选";
+                    kind: ButtonKind.ghost;
+                    compact: true;
+                    enabled: !root.running && root.has-plan;
+                    clicked => {
+                        root.set-all(false);
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.summary;
+                    font-size: Theme.font-aux;
+                    color: Theme.faint;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 8px;
+
+        Rectangle {
+            height: 8px;
+            background: transparent;
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 150px;
+            border-radius: Theme.radius-panel;
+            border-width: 1px;
+            border-color: Theme.line-soft;
+            background: Theme.white;
+            clip: true;
+
+            VerticalLayout {
+                spacing: 0px;
+
+                // 表头
+                Rectangle {
+                    height: 26px;
+                    background: Theme.surface-subtle;
+
+                    Text {
+                        x: 8px;
+                        width: 34px;
+                        height: parent.height;
+                        text: "选";
+                        font-size: Theme.font-aux;
+                        font-weight: 600;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        x: 44px;
+                        width: parent.width * 0.46 - 44px;
+                        height: parent.height;
+                        text: "文件 / 分组";
+                        font-size: Theme.font-aux;
+                        font-weight: 600;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        x: parent.width * 0.46;
+                        width: parent.width * 0.54 - 10px;
+                        height: parent.height;
+                        text: "参数 / 状态";
+                        font-size: Theme.font-aux;
+                        font-weight: 600;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.line-soft;
+                }
+
+                if root.rows.length == 0 : Text {
+                    vertical-stretch: 1;
+                    text: "尚未扫描。选择源目录后点「扫描分组」。";
+                    font-size: Theme.font-aux;
+                    color: Theme.faint;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                ListView {
+                    vertical-stretch: 1;
+                    for row[index] in root.rows : Rectangle {
+                        height: 24px;
+                        background: row.kind == 0
+                            ? Theme.surface-subtle
+                            : (Math.mod(index, 2) == 0 ? Theme.white : transparent);
+
+                        // 复选框（组行 x=8，片段行缩进 22px）
+                        Rectangle {
+                            x: row.kind == 0 ? 8px : 30px;
+                            y: 5px;
+                            width: 13px;
+                            height: 13px;
+                            border-radius: 3px;
+                            border-width: 1px;
+                            border-color: root.running
+                                ? Theme.line
+                                : (row.checked ? Theme.accent : Theme.field-border);
+                            background: row.checked ? Theme.accent : Theme.white;
+                            opacity: row.muted ? 0.4 : 1.0;
+
+                            Text {
+                                visible: row.checked;
+                                text: "✓";
+                                font-size: 9px;
+                                color: Theme.white;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            x: row.kind == 0 ? 30px : 52px;
+                            width: parent.width * 0.46 - (row.kind == 0 ? 30px : 52px);
+                            height: parent.height;
+                            text: row.title;
+                            font-size: row.kind == 0 ? Theme.font-aux : Theme.font-micro;
+                            font-weight: row.kind == 0 ? 600 : 400;
+                            color: row.muted ? Theme.faint : Theme.text-2;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            x: parent.width * 0.46;
+                            width: parent.width * 0.54 - 10px;
+                            height: parent.height;
+                            text: row.meta;
+                            font-size: Theme.font-micro;
+                            color: row.muted ? Theme.faint : Theme.muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        TouchArea {
+                            enabled: !root.running && !row.muted;
+                            clicked => {
+                                root.toggle(index);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        LogPanel {
+            height: 130px;
+            lines: root.logs;
+            empty-text: "尚无日志。选择路径后点「扫描分组」。";
+        }
+        }
+
+        Text {
+            height: 20px;
+            text: root.status-note;
+            font-size: Theme.font-aux;
+            color: Theme.faint;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}

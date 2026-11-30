@@ -20,7 +20,7 @@
 3. **配置向下兼容**：单一 `toolbox_config.json`、固定分区名、只更新本分区内的单个键，不整段覆盖。
 4. **输出命名不变**：`.crf{q}.mp4`、`001.ext`、`<首片段>_合并.<容器>`、`success/` `error/` `已合并/` `novideo/` `nosrt/`、`appdata/Image`、`~ae_xxxx.part`。
 
-**迁移现状一句话**：Slint 骨架 + 22 项导航已完成，**22 页全部可用**（71 个单测 + 28 项 Python↔Rust 差分全过，基线 v2.12）；原先「做了别的事」的占位实现已全部替换为与 Python 语义一致的实现，不再有「点了开始却执行别的功能」的页面。
+**迁移现状一句话**：Slint 骨架 + 22 项导航已完成，**22 页全部可用**（79 个单测 + 28 项 Python↔Rust 差分全过，基线 v2.12）；原先「做了别的事」的占位实现已全部替换为与 Python 语义一致的实现，不再有「点了开始却执行别的功能」的页面。
 
 **怎么用这份文档**：§2 看全貌，§3 逐页对齐行为，§4 是全站横切规则，§5 是用户历年提过的具体要求，§6 是保真契约，§7 是当前 Rust 差距。
 
@@ -484,7 +484,7 @@
   - ⑧⑨⑩⑪：`encode.rs`、`video_merge.rs`、`orientation.rs`、`audio_extract.rs`、`ffmpeg.rs`
   - ⑬⑮⑯：`image_compress.rs`、`docs.rs`
   - ⑭⑲⑳㉑㉒：`subtitle_clean.rs`、`archives.rs`、`rsbackup.rs`、`hashscan.rs`、`robocopy.rs`
-- 71 个单测通过；`rust-toolchain.toml` 固定 MSVC（本机 VS 生成工具 2022 在 `D:\ProgramData\VSBuildTools`），`rust/打包.bat`（ASCII 入口 `build-release.bat`）一键产出 `dist\FileToolbox-Rust\FileToolbox-Rust.exe` + `bin\mozjpeg` + zip；CRT 静态链接，只依赖系统 DLL。
+- 79 个单测通过；`rust-toolchain.toml` 固定 MSVC（本机 VS 生成工具 2022 在 `D:\ProgramData\VSBuildTools`），`rust/打包.bat`（ASCII 入口 `build-release.bat`）一键产出 `dist\FileToolbox-Rust\FileToolbox-Rust.exe` + `bin\mozjpeg` + zip；CRT 静态链接，只依赖系统 DLL。
 - **差分测试**：`rust/tests/diff/run_diff.py` 用同一份样本分别跑 Python 真实函数与 Rust `--cli`，比对整棵目录树；28 项覆盖 ①–⑦、⑩–⑲、㉒，⑳ 走「Python 备份 → Rust 恢复 / Rust 备份 → Python 恢复」双向互操作，㉑ 走「Rust 建档 → Python 读库校验」。
 - 剪贴板与路径识别（`looks_like_windows_path` / `clipboard_source`）；弹窗、日志、确认预览模型。
 
@@ -500,7 +500,7 @@
 | ⑥ | 序号重命名 | 自然排序、全部/前缀、补零、两阶段、预览确认 | 可用 |
 | ⑦ | 文件名删除 | 删除/添加/替换、1 起、从末尾、含后缀、两阶段 | 可用 |
 | ⑧ | 视频压制 | `encode.rs`：转封装/640p/高清/自定义、NVENC→QSV→软件、归档 | 可用（无字幕硬烧/DV） |
-| ⑨ | 视频合并 | `video_merge.rs`：参数分组、concat `-c copy`、单文件重封装 | 可用（无逐组剔除 UI） |
+| ⑨ | 视频合并 | `video_merge.rs`：参数分组、concat `-c copy`、单文件重封装；`plan/execute` 两段式 + Slint 勾选表 | 可用（含逐组 / 逐片段勾选） |
 | ⑩ | 横竖屏 | `orientation.rs`：MP4/MKV/AVI/FLV/ASF/TS/PS 容器头解析 | 可用 |
 | ⑪ | 音轨提取 | `audio_extract.rs`：编码→容器、`.part` 临时文件、跳过已存在 | 可用 |
 | ⑫ | WebP转JPG | 当前层、质量、删原文件、唯一命名 | 可用 |
@@ -519,14 +519,14 @@
 
 1. ⑥⑦ 的输入是「源目录」，不支持 Python 那样拖入多个文件/文件夹的列表。
 2. ⑧ 不做字幕硬烧、不写杜比视界/HDR10 元数据；有 CPU 滤镜时不启用 NVDEC 直通。
-3. ⑨ 自动合并全部兼容组，没有逐组剔除/单选片段的表格 UI；混合容器直接 concat，失败会明确报错。
+3. ⑨ 的勾选表按「组 + 片段」平铺，不显示 Python 的独立列（帧率 / 编码 / 音轨明细合并进参数列）；混合容器直接 concat，失败会明确报错。
 4. ⑮ 为全量生成，不追加已有 md；⑳ 没有「合并库 / 用上级库」；㉑ 没有「合并库 / 用上级库 / CSV 导出 / 回写校验结果」。
 5. ⑪ 的 ffmpeg 路径固定按「程序目录 → bin\ffmpeg → PATH」查找，没有手动指定入口。
 
 ### 7.3 后续工作
 
 1. **差分验收**：每页按 `parity.md` 走「差分测试 → 手工冒烟 → 性能」，用同一份样本目录跑 Python 与 Rust，比对目录树/文件名/DB 内容。
-2. **补齐已知限制**：⑥⑦ 拖入列表、⑧ 字幕硬烧、⑨ 逐组选择、⑳㉑ 的合并库/CSV。
+2. **补齐已知限制**：⑥⑦ 拖入列表、⑧ 字幕硬烧、⑳㉑ 的合并库/CSV。
 3. **发布链路**：MSVC 构建机产出正式包；GNU 产物用于本地验证与内测。
 
 ### 7.4 待确认决策

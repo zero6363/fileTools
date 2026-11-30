@@ -43,7 +43,7 @@ ft-app.exe --cli 7  --src D:\样本 --select 0 --text 2 --number 2
 ## 测试
 
 ```powershell
-cargo test --release -p ft-app          # 71 项单测
+cargo test --release -p ft-app          # 79 项单测
 python rust\tests\diff\run_diff.py      # 28 项 Python ↔ Rust 差分
 ```
 
@@ -74,6 +74,6 @@ python rust\tests\diff\run_diff.py      # 28 项 Python ↔ Rust 差分
 
 1. ⑥⑦ 的输入是「源目录」，没有 Python 那样拖入多个文件/文件夹的列表。
 2. ⑧ 不做字幕硬烧、不写 DV/HDR10 元数据。
-3. ⑨ 自动合并全部兼容组，没有逐组勾选表；「跳过 5 分钟以上视频」（默认开）与「单文件组也单独输出」（默认关）已按 Python 行为接上。
+3. ⑨ 已补逐组 / 逐片段勾选表（扫描分组 → 点「选」列 → 开始合并）；「跳过 5 分钟以上视频」（默认开）与「单文件组也单独输出」（默认关）按 Python 行为联动。
 4. ⑮ 全量生成，不追加已有 md；⑳ 只有备份/恢复；㉑ 没有合并库与 CSV 导出。
 5. ⑪ 的 ffmpeg 按「程序目录 → bin\ffmpeg → PATH」查找，没有手动指定入口。

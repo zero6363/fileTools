@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { NavEntry, LogLine, RenameRow } from "models.slint";
+import { NavEntry, LogLine, RenameRow, MergeRow } from "models.slint";
 import { Sidebar } from "components/sidebar.slint";
 import { GroupingPage } from "pages/grouping.slint";
 import { PathRenamePage } from "pages/path-rename.slint";
@@ -8,6 +8,7 @@ import { EmptyDirsPage } from "pages/empty-dirs.slint";
 import { GenericToolPage } from "pages/generic-tool.slint";
 import { SeqRenamePage } from "pages/seq-rename.slint";
 import { NameEditPage } from "pages/name-edit.slint";
+import { VideoMergePage } from "pages/video-merge.slint";
 import { AppDialog } from "components/app-dialog.slint";
 
 export component AppWindow inherits Window {
@@ -105,6 +106,30 @@ export component AppWindow inherits Window {
     callback tool-browse-output();
     callback tool-paste-source();
     callback tool-start();
+
+    // ⑨ 视频合并（独立的列表 + 逐组勾选）
+    in-out property <string> vm-source: "";
+    in-out property <string> vm-output: "";
+    in-out property <bool> vm-recursive: true;
+    in-out property <bool> vm-move: true;
+    in-out property <bool> vm-single: false;
+    in-out property <bool> vm-skip-long: true;
+    in-out property <[MergeRow]> vm-rows: [];
+    in-out property <[LogLine]> vm-logs: [];
+    in-out property <string> vm-status: "先扫描分组，再逐组勾选要合并的片段。";
+    in-out property <string> vm-summary: "尚未扫描";
+    in-out property <bool> vm-running: false;
+    in-out property <bool> vm-has-plan: false;
+
+    callback vm-browse-source();
+    callback vm-browse-output();
+    callback vm-paste-source();
+    callback vm-scan();
+    callback vm-start();
+    callback vm-toggle(int);
+    callback vm-set-all(bool);
+    callback vm-single-changed(bool);
+    callback vm-skip-long-changed(bool);
 
     // ⑥ 序号重命名
     in-out property <bool> seq-recursive: true;
@@ -516,7 +541,53 @@ export component AppWindow inherits Window {
                 dropped-files(data) => { root.edit-dropped-files(data); }
             }
 
-            if root.current-page > 3 && root.current-page != 5 && root.current-page != 6 : GenericToolPage {
+            if root.current-page == 8 : VideoMergePage {
+                width: parent.width;
+                height: parent.height;
+
+                source-text <=> root.vm-source;
+                output-text <=> root.vm-output;
+                recursive <=> root.vm-recursive;
+                move-sources <=> root.vm-move;
+                single-default <=> root.vm-single;
+                skip-long <=> root.vm-skip-long;
+                rows <=> root.vm-rows;
+                logs <=> root.vm-logs;
+                status-note <=> root.vm-status;
+                summary <=> root.vm-summary;
+                running <=> root.vm-running;
+                has-plan <=> root.vm-has-plan;
+
+                browse-source => {
+                    root.vm-browse-source();
+                }
+                browse-output => {
+                    root.vm-browse-output();
+                }
+                paste-source => {
+                    root.vm-paste-source();
+                }
+                scan => {
+                    root.vm-scan();
+                }
+                start => {
+                    root.vm-start();
+                }
+                toggle(index) => {
+                    root.vm-toggle(index);
+                }
+                set-all(flag) => {
+                    root.vm-set-all(flag);
+                }
+                single-changed(flag) => {
+                    root.vm-single-changed(flag);
+                }
+                skip-long-changed(flag) => {
+                    root.vm-skip-long-changed(flag);
+                }
+            }
+
+            if root.current-page > 3 && root.current-page != 5 && root.current-page != 6 && root.current-page != 8 : GenericToolPage {
                 width: parent.width;
                 height: parent.height;
                 page-title: root.titles[root.current-page];

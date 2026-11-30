@@ -20,3 +20,12 @@ export struct RenameRow {
     old: string,
     new: string,
 }
+
+// ⑨ 视频合并的分组 / 片段行（kind: 0=组，1=片段）
+export struct MergeRow {
+    kind: int,
+    checked: bool,
+    muted: bool,
+    title: string,
+    meta: string,
+}
