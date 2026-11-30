@@ -31,6 +31,8 @@ r"""⑨ 视频合并 —— 按文件名顺序无损拼接（不转码）+ 兼�
     其余 → mkv。字幕轨只在组内结构完全一致时保留。
     可选「添加书签（章节）」默认关闭；开启后每个实际参与合并的片段开始处
     写一个章节，标题=对应源文件名，mp4 / mkv 成品支持。
+    默认勾选「跳过 5 分钟以上的视频（不参与合并）」：超过 5 分钟的片段
+    仍在列表里显示、标为已跳过，但不参与拼接；取消勾选即恢复。
 
 直接拼接失败时（个别文件时间戳不干净）会自动把每个片段重新封装成
 临时 mkv（仍是 `-c copy`，不转码），再拼接重试一次。
@@ -60,6 +62,8 @@ from .tab_encode import (VIDEO_EXTS, ffmpeg_version, kill_process,
 
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 MERGED_DIR_NAME = "已合并"
+# 默认跳过超过 5 分钟的视频：长片段不参与合并，但仍留在列表里供查看 / 手动剔除。
+LONG_VIDEO_SEC = 5 * 60
 
 # 表格列（名称, 标题, 默认宽）
 COLS = (
@@ -396,6 +400,10 @@ def log_group_details(groups, log):
             log("  拆分依据=首个参数组")
         if g.get("warnings"):
             log("  组内警告=%s" % "；".join(g["warnings"]))
+        if any(it.get("too_long") for it in g.get("items") or []):
+            for it in g.get("items") or []:
+                if it.get("too_long"):
+                    log("    ↷ 超过 5 分钟已跳过：%s" % (it.get("path") or ""))
         if g.get("key"):
             log("  内部签名键=%r" % (g["key"],))
         log("  成员：")
@@ -731,13 +739,18 @@ def _count_chapters(ffprobe, path):
         return -1
 
 
-def build_groups(ordered_items, single_default=False, prefs=None):
+def build_groups(ordered_items, single_default=False, prefs=None, skip_long=False):
     """按硬参数精确分组；返回按首个片段顺序排列的 group 列表。
 
     同 key 的文件自然落到同一组，组内仍按文件名顺序；文件参数和谁都不
     一样时单独成组。这样即使 X、Y 两种参数交替出现（A-X, B-Y, C-X），
     A/C 仍能拼成一组、B 单独一组，不会因为中间夹了一个不兼容文件就
     把后面所有同参数文件都拆散。
+
+    skip_long=True 时，时长超过 LONG_VIDEO_SEC 的片段标记 `too_long`，
+    在分组 / include 阶段强制剔除，不参与合并；仍留在组里供查看。选项勾选
+    期间不能通过逐项 / 整组勾选把它们加回来，取消勾选后自动恢复。判定只看
+    探测到的时长（秒），读不到时长的按不超长处理。
     """
     prefs = prefs or {}
     buckets = {}
@@ -747,6 +760,15 @@ def build_groups(ordered_items, single_default=False, prefs=None):
         if not info or not info.get("ok"):
             errors.append(it)
             continue
+        # 超长标记只由本次选项决定；上次因超长被强制剔除的片段，取消勾选时
+        # 要恢复参与，否则长视频会一直停在「不参与」状态。
+        it["too_long"] = bool(skip_long and
+                              _to_float(info.get("duration")) > LONG_VIDEO_SEC)
+        if it["too_long"]:
+            it["long_excluded"] = True
+        elif it.get("long_excluded"):
+            it["include"] = True
+            it["long_excluded"] = False
         key = info["sig_key"]
         g = buckets.get(key)
         if g is None:
@@ -782,6 +804,15 @@ def build_groups(ordered_items, single_default=False, prefs=None):
         g["preserve_subs"] = preserve_subs
         g["warnings"] = warnings
 
+        # 超长片段：整组都是长视频就把组标成「不参与」，否则在警告里说明剔除了几个
+        long_n = sum(1 for it in g["items"] if it.get("too_long"))
+        if long_n:
+            note = ("%d 个片段超过 5 分钟，未参与合并" % long_n)
+            if note not in g["warnings"]:
+                g["warnings"].append(note)
+            if long_n == len(g["items"]):
+                g["merge"] = False
+
         if gid > 1:
             prev = groups[gid - 2]
             diffs = sig_diff(prev["items"][0]["info"], first)
@@ -797,11 +828,17 @@ def build_groups(ordered_items, single_default=False, prefs=None):
         for it in g["items"]:
             it["group"] = g
         if g["merge"]:
+            # 取消勾选后恢复上次被强制剔除的长视频：只要组内原本有「参与」
+            # 的记录就保留用户选择，否则整组默认全参与。
             if not any(it.get("include") for it in g["items"]):
                 for it in g["items"]:
                     it["include"] = True
         else:
             for it in g["items"]:
+                it["include"] = False
+        # skip_long 开启时，超长片段无论之前记录了什么状态都强制剔除
+        for it in g["items"]:
+            if it.get("too_long"):
                 it["include"] = False
 
     # 读取失败的文件单独放在最后一个「无法读取」组，不参与合并
@@ -1316,6 +1353,13 @@ def build_video_merge_tab(parent, app=None):
     check(run_line, "添加书签（章节）", var_bookmarks, pad=(0, 18))
     hint_label(run_line, "标题=对应源文件名").pack(side=tk.LEFT, padx=(0, 18))
 
+    skip_line = ui.Frame(card)
+    skip_line.grid(row=4, column=0, columnspan=4, sticky="w", padx=PAD, pady=(0, 8))
+    var_skip_long = tk.BooleanVar(value=True)
+    check(skip_line, "跳过 5 分钟以上的视频（不参与合并）", var_skip_long,
+          pad=(0, 10))
+    hint_label(skip_line, "仍在列表里显示，取消勾选即可恢复").pack(side=tk.LEFT)
+
     # ---------------- 工具条 ----------------
     list_bar = ui.Frame(parent)
     list_bar.grid(row=2, column=0, sticky="ew", padx=8, pady=(2, 3))
@@ -1569,6 +1613,9 @@ def build_video_merge_tab(parent, app=None):
         if g["error"]:
             return "无法读取参数，不参与合并"
         n = len(g["items"])
+        n_long = sum(1 for it in g["items"] if it.get("too_long"))
+        if n_long == n:
+            return "片段均超过 5 分钟，已跳过（不参与合并）"
         if not g["merge"]:
             base = "已剔除，不参与合并"
             if g["reason"]:
@@ -1621,6 +1668,8 @@ def build_video_merge_tab(parent, app=None):
         g = it.get("group")
         if it["probe_state"] != "ok":
             return "无法读取：%s" % (it["info"].get("error", "") if it.get("info") else "")
+        if it.get("too_long"):
+            return "超过 5 分钟，已跳过（不参与合并）"
         if not it.get("include"):
             return "已剔除（不参与）"
         if g and g["error"]:
@@ -1706,7 +1755,8 @@ def build_video_merge_tab(parent, app=None):
     def regroup():
         resort()
         state["groups"] = build_groups(state["order"], var_single.get(),
-                                       state["group_pref"])
+                                       state["group_pref"],
+                                       skip_long=var_skip_long.get())
         state["item_group"] = {}
         for g in state["groups"]:
             for it in g["items"]:
@@ -1910,10 +1960,14 @@ def build_video_merge_tab(parent, app=None):
     def toggle_group(g):
         if g["error"]:
             return
+        eligible = [it for it in g["items"] if not it.get("too_long")]
+        if not eligible:
+            log("该组片段均超过 5 分钟，当前已开启「跳过 5 分钟以上的视频」")
+            return
         g["merge"] = not g["merge"]
         if g["merge"]:
             for it in g["items"]:
-                it["include"] = True
+                it["include"] = not it.get("too_long")
         else:
             for it in g["items"]:
                 it["include"] = False
@@ -1929,6 +1983,10 @@ def build_video_merge_tab(parent, app=None):
             return
         g = it.get("group")
         if not g or g["error"]:
+            return
+        if it.get("too_long"):
+            log("该片段超过 5 分钟，当前已开启「跳过 5 分钟以上的视频」，"
+                "取消勾选后可参与合并")
             return
         if len(g["items"]) == 1:
             want = not bool(g["merge"])
@@ -1965,12 +2023,16 @@ def build_video_merge_tab(parent, app=None):
         for g in state["groups"]:
             if g["error"]:
                 continue
-            if flag and len(g["items"]) < 2:
+            eligible = [it for it in g["items"] if not it.get("too_long")]
+            if flag and len(eligible) < 2:
                 continue
             g["merge"] = flag
             if flag:
-                for it in g["items"]:
+                for it in eligible:
                     it["include"] = True
+            else:
+                for it in g["items"]:
+                    it["include"] = False
             state["group_pref"][g["key"]] = flag
         update_tree_values()
         update_summary()
@@ -1979,14 +2041,26 @@ def build_video_merge_tab(parent, app=None):
         for g in state["groups"]:
             if g["error"] or len(g["items"]) != 1:
                 continue
+            it = g["items"][0]
+            if it.get("too_long"):
+                g["merge"] = False
+                continue
             g["merge"] = var_single.get()
             if g["merge"]:
-                g["items"][0]["include"] = True
+                it["include"] = True
             state["group_pref"][g["key"]] = g["merge"]
         update_tree_values()
         update_summary()
 
     var_single.trace_add("write", lambda *_: on_single_toggle())
+
+    def on_skip_long_toggle():
+        if state["running"]:
+            return
+        if state["groups"]:
+            regroup()
+
+    var_skip_long.trace_add("write", lambda *_: on_skip_long_toggle())
 
     # ============================================================
     # FFmpeg 检测
@@ -2081,7 +2155,13 @@ def build_video_merge_tab(parent, app=None):
                 for it in inc:
                     log("    + #%d %s" % (_to_int(it.get("order")) + 1, it["path"]))
             else:
-                reason = "组未勾选" if not g.get("merge") else "组内没有参与片段"
+                n_long = sum(1 for it in (g.get("items") or []) if it.get("too_long"))
+                if n_long == len(g.get("items") or []):
+                    reason = "片段均超过 5 分钟"
+                elif n_long:
+                    reason = "跳过 %d 个超 5 分钟片段" % n_long
+                else:
+                    reason = "组未勾选" if not g.get("merge") else "组内没有参与片段"
                 log("[跳过] 组%d | %s | %d 个文件" % (
                     g["gid"], reason, len(g.get("items") or [])))
         log("=================================")
@@ -2286,6 +2366,7 @@ def build_video_merge_tab(parent, app=None):
     state["copy_log"] = copy_log_text
     state["toggle_log"] = toggle_log
     state["var_single"] = var_single
+    state["var_skip_long"] = var_skip_long
     state["var_bookmarks"] = var_bookmarks
     state["var_sound"] = var_sound
     state["var_move"] = var_move
