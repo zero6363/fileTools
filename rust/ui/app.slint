@@ -36,6 +36,7 @@ export component AppWindow inherits Window {
     callback dialog-secondary();
 
     in-out property <string> group-source: "";
+    in-out property <bool> group-recursive: false;
     in-out property <int> group-mode: 0;
     in-out property <string> group-suffix-count: ".jpg";
     in-out property <string> group-suffix-ym: "*";
@@ -52,6 +53,7 @@ export component AppWindow inherits Window {
     callback group-start();
     callback group-suffix-changed(string);
     callback group-mode-changed(int);
+    callback group-set-suffix(string);
 
     in-out property <string> rename-source: "";
     in-out property <bool> rename-recursive: true;
@@ -399,6 +401,7 @@ export component AppWindow inherits Window {
                 width: parent.width;
                 height: parent.height;
                 source-text <=> root.group-source;
+                recursive <=> root.group-recursive;
                 mode-index <=> root.group-mode;
                 suffix-count <=> root.group-suffix-count;
                 suffix-ym <=> root.group-suffix-ym;
@@ -423,6 +426,9 @@ export component AppWindow inherits Window {
                 }
                 mode-changed(index) => {
                     root.group-mode-changed(index);
+                }
+                set-suffix(value) => {
+                    root.group-set-suffix(value);
                 }
             }
 

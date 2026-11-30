@@ -68,6 +68,14 @@ fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 完成弹窗文案：把统计数字直接展示给用户。
+pub fn completion_text(summary: &Summary) -> String {
+    format!(
+        "完成 {} 个，重命名 {} 个，跳过 {} 个，失败 {} 个，删除空文件夹 {} 个。\n详情见运行日志。",
+        summary.moved, summary.renamed, summary.skipped, summary.failed, summary.removed_dirs
+    )
+}
+
 pub fn run(
     root: &Path,
     recursive: bool,
@@ -174,6 +182,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ft-flatten-{tag}-{unique}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn completion_text_shows_all_counts() {
+        let summary = Summary { moved: 12, renamed: 3, skipped: 2, failed: 1, removed_dirs: 4 };
+        let text = completion_text(&summary);
+        assert!(text.contains("完成 12 个"));
+        assert!(text.contains("重命名 3 个"));
+        assert!(text.contains("跳过 2 个"));
+        assert!(text.contains("失败 1 个"));
+        assert!(text.contains("删除空文件夹 4 个"));
     }
 
     #[test]

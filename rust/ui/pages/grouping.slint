@@ -4,12 +4,14 @@ import { PageHeader } from "../components/page-header.slint";
 import { PathRow } from "../components/path-row.slint";
 import { NumberField } from "../components/number-field.slint";
 import { TextField } from "../components/text-field.slint";
+import { Checkbox } from "../components/checkbox.slint";
 import { SelectField } from "../components/select-field.slint";
 import { LogPanel } from "../components/log-panel.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
 
 export component GroupingPage inherits Rectangle {
     in-out property <string> source-text: "";
+    in-out property <bool> recursive: false;
     in-out property <int> mode-index: 0;
     in-out property <string> suffix-count: ".jpg";
     in-out property <string> suffix-ym: "*";
@@ -24,6 +26,7 @@ export component GroupingPage inherits Rectangle {
     callback browse();
     callback paste();
     callback start();
+    callback set-suffix(string);
     callback suffix-changed(string);
     callback mode-changed(int);
 
@@ -159,6 +162,28 @@ export component GroupingPage inherits Rectangle {
                 }
             }
 
+            HorizontalLayout {
+                height: 30px;
+                spacing: 6px;
+                padding-left: Theme.label-column + 12px;
+
+                Text {
+                    text: "快选：";
+                    font-size: 12.5px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+
+                for item in [".jpg", ".png", ".gif", ".mp4", ".txt", "*"] : AppButton {
+                    label: item;
+                    kind: item == (root.mode-index == 0 ? root.suffix-count : root.suffix-ym)
+                        ? ButtonKind.primary : ButtonKind.ghost;
+                    clicked => {
+                        root.set-suffix(item);
+                    }
+                }
+            }
+
             if root.mode-index == 0 : HorizontalLayout {
                 height: 32px;
                 spacing: 12px;
@@ -255,6 +280,17 @@ export component GroupingPage inherits Rectangle {
                     color: Theme.faint;
                     vertical-alignment: center;
                     overflow: elide;
+                }
+            }
+
+            HorizontalLayout {
+                height: 26px;
+                spacing: 24px;
+                padding-left: Theme.label-column + 12px;
+
+                Checkbox {
+                    label: "遍历所有子文件夹（默认只处理根目录）";
+                    checked <=> root.recursive;
                 }
             }
 

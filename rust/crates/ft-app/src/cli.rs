@@ -93,7 +93,7 @@ fn emit(level: u8, message: &str) {
 }
 
 /// ① 分组：--select 0=按数量 1=按年月；--number 每组数量；--text 前缀；--text2 后缀；
-/// --check1 按大小排序；--check2 倒序。
+/// --check1 按大小排序；--check2 倒序；--check3 递归子目录（默认关）。
 fn page_grouping(args: &Args) -> Result<String, String> {
     let mode = if args.select == 1 {
         grouping::GroupMode::YearMonth
@@ -103,6 +103,7 @@ fn page_grouping(args: &Args) -> Result<String, String> {
     let options = grouping::Options {
         mode,
         source: args.source.clone(),
+        recursive: args.check3,
         suffix: args.text2.clone(),
         per_group: if args.number <= 0 { 50 } else { args.number as usize },
         prefix: if args.text.is_empty() {

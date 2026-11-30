@@ -299,14 +299,18 @@ fn start_flatten(weak: &slint::Weak<AppWindow>) {
             rename_on_conflict,
             &mut log,
         );
+        let mut completion = String::new();
         let (status, succeeded) = match &result {
-            Ok(summary) => (
-                format!(
-                    "完成：成功 {} 个，重名改名 {} 个，跳过同名 {} 个，失败 {} 个，删除空文件夹 {} 个",
-                    summary.moved, summary.renamed, summary.skipped, summary.failed, summary.removed_dirs
-                ),
-                true,
-            ),
+            Ok(summary) => {
+                completion = flatten::completion_text(summary);
+                (
+                    format!(
+                        "完成：成功 {} 个，重名改名 {} 个，跳过同名 {} 个，失败 {} 个，删除空文件夹 {} 个",
+                        summary.moved, summary.renamed, summary.skipped, summary.failed, summary.removed_dirs
+                    ),
+                    true,
+                )
+            }
             Err(message) => {
                 push_flatten_log(&worker, format!("移动失败：{message}"), 2);
                 (format!("移动失败：{message}"), false)
@@ -318,7 +322,7 @@ fn start_flatten(weak: &slint::Weak<AppWindow>) {
                 ui.set_flatten_status(status.into());
                 ui.set_flatten_running(false);
                 if succeeded {
-                    show_info("完成", "移动结束，详情见日志。");
+                    show_info("完成", &completion);
                 }
             }
         });
@@ -1384,6 +1388,7 @@ fn validate_start(ui: &AppWindow) -> Result<(GroupMode, Options), String> {
     let options = Options {
         mode,
         source: source.clone(),
+        recursive: ui.get_group_recursive(),
         suffix,
         per_group: ui.get_group_per().clamp(1, 1_000_000) as usize,
         prefix,
@@ -2030,6 +2035,20 @@ fn main() -> Result<(), slint::PlatformError> {
                 if ui.get_group_mode() == 0 {
                     ui.set_group_prefix(grouping::prefix_from_suffix(&value).into());
                 }
+            }
+        }
+    });
+
+    ui.on_group_set_suffix({
+        let weak = weak.clone();
+        move |value| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let text = value.to_string();
+            if ui.get_group_mode() == 0 {
+                ui.set_group_suffix_count(value);
+                ui.set_group_prefix(grouping::prefix_from_suffix(&text).into());
+            } else {
+                ui.set_group_suffix_ym(value);
             }
         }
     });

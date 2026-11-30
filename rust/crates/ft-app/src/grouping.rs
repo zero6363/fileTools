@@ -23,6 +23,8 @@ pub enum GroupMode {
 pub struct Options {
     pub mode: GroupMode,
     pub source: PathBuf,
+    /// 为 true 时遍历所有层级子目录；false 只处理根目录这一层。
+    pub recursive: bool,
     pub suffix: String,
     pub per_group: usize,
     pub prefix: String,
@@ -150,30 +152,40 @@ fn list_files(
     suffix: &str,
     sort: SortKey,
     descending: bool,
+    recursive: bool,
 ) -> Result<Vec<String>, String> {
     let match_all = suffix.is_empty() || suffix == ALL_FILES;
     let suffix_lower = suffix.to_lowercase();
-    let read_dir = fs::read_dir(source)
-        .map_err(|err| format!("读取源目录失败：{err}"))?;
-
     let mut names = Vec::new();
-    for entry in read_dir {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        let is_file = fs::metadata(entry.path())
-            .map(|metadata| metadata.is_file())
-            .unwrap_or(false);
-        if !is_file {
-            continue;
+
+    fn visit_dir(dir: &Path, source: &Path, recursive: bool, match_all: bool, suffix_lower: &str, names: &mut Vec<String>) {
+        let Ok(read_dir) = fs::read_dir(dir) else { return };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = fs::metadata(&path) else { continue };
+            if metadata.is_dir() {
+                if recursive {
+                    visit_dir(&path, source, recursive, match_all, suffix_lower, names);
+                }
+                continue;
+            }
+            if !metadata.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !match_all && !name.to_lowercase().ends_with(&suffix_lower) {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(source)
+                .unwrap_or(Path::new(&name))
+                .to_string_lossy()
+                .replace('\\', "/");
+            names.push(rel);
         }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !match_all && !name.to_lowercase().ends_with(&suffix_lower) {
-            continue;
-        }
-        names.push(name);
     }
+
+    visit_dir(source, source, recursive, match_all, &suffix_lower, &mut names);
 
     names.sort();
     match sort {
@@ -254,7 +266,7 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
     let suffix = normalize_suffix(&options.suffix);
     let prefix = normalize_prefix(&options.prefix)?;
     let per_group = options.per_group.clamp(1, 1_000_000);
-    let files = list_files(&options.source, &suffix, options.sort, options.descending)?;
+    let files = list_files(&options.source, &suffix, options.sort, options.descending, options.recursive)?;
 
     if files.is_empty() {
         log(empty_message(&suffix), 0);
@@ -310,6 +322,13 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
         for name in chunk {
             let source_path = options.source.join(name);
             let target_path = group_dir.join(name);
+            if let Some(parent) = target_path.parent() {
+                if let Err(err) = fs::create_dir_all(parent) {
+                    summary.failed += 1;
+                    log(format!("  创建目标目录失败：{}（{err}）", parent.display()), 2);
+                    continue;
+                }
+            }
             if target_path.exists() {
                 summary.skipped += 1;
                 log(
@@ -345,7 +364,7 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
 
 fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
     let suffix = normalize_suffix(&options.suffix);
-    let files = list_files(&options.source, &suffix, SortKey::Name, false)?;
+    let files = list_files(&options.source, &suffix, SortKey::Name, false, options.recursive)?;
 
     if files.is_empty() {
         log(empty_message(&suffix), 0);
@@ -404,6 +423,13 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
         }
 
         let target_path = folder_path.join(name);
+        if let Some(parent) = target_path.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                summary.failed += 1;
+                log(format!("  创建目标目录失败：{}（{err}）", parent.display()), 2);
+                continue;
+            }
+        }
         if target_path.exists() {
             summary.skipped += 1;
             log(
@@ -499,6 +525,7 @@ mod tests {
         let options = Options {
             mode: GroupMode::Count,
             source: dir.path.clone(),
+            recursive: false,
             suffix: ".jpg".into(),
             per_group: 2,
             prefix: "jpg".into(),
@@ -524,6 +551,7 @@ mod tests {
         let options = Options {
             mode: GroupMode::Count,
             source: dir.path.clone(),
+            recursive: false,
             suffix: ".jpg".into(),
             per_group: 1,
             prefix: "pic".into(),
@@ -551,6 +579,7 @@ mod tests {
         let options = Options {
             mode: GroupMode::Count,
             source: dir.path.clone(),
+            recursive: false,
             suffix: "*".into(),
             per_group: 1,
             prefix: "size".into(),
@@ -579,6 +608,7 @@ mod tests {
         let options = Options {
             mode: GroupMode::YearMonth,
             source: dir.path.clone(),
+            recursive: false,
             suffix: "*".into(),
             per_group: 1,
             prefix: "Group".into(),

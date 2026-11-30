@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { RenameRow } from "../models.slint";
-import { TextEdit, ListView } from "std-widgets.slint";
+import { TextEdit, ScrollView } from "std-widgets.slint";
 import { PageHeader } from "../components/page-header.slint";
 import { PathRow } from "../components/path-row.slint";
 import { Checkbox } from "../components/checkbox.slint";
@@ -169,20 +169,25 @@ export component PathRenamePage inherits Rectangle {
                             background: Theme.line-soft;
                         }
 
-                        ListView {
+                        ScrollView {
                             vertical-stretch: 1;
-                            for row[index] in root.rows : Rectangle {
-                                height: 24px;
-                                background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
+                            content-width: max(self.width, 900px);
+                            content-height: max(self.height, root.rows.length * 24px);
 
-                                Text {
-                                    x: 10px;
-                                    width: parent.width - 18px;
-                                    text: row.old;
-                                    font-size: 12.5px;
-                                    color: Theme.text-2;
-                                    vertical-alignment: center;
-                                    overflow: elide;
+                            old-list := VerticalLayout {
+                                width: 900px;
+
+                                for row[index] in root.rows : Rectangle {
+                                    height: 24px;
+                                    background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
+
+                                    old-text := Text {
+                                        x: 10px;
+                                        text: row.old;
+                                        font-size: 12.5px;
+                                        color: Theme.text-2;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
@@ -216,20 +221,25 @@ export component PathRenamePage inherits Rectangle {
                             background: Theme.line-soft;
                         }
 
-                        ListView {
+                        ScrollView {
                             vertical-stretch: 1;
-                            for row[index] in root.rows : Rectangle {
-                                height: 24px;
-                                background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
+                            content-width: max(self.width, 900px);
+                            content-height: max(self.height, root.rows.length * 24px);
 
-                                Text {
-                                    x: 10px;
-                                    width: parent.width - 18px;
-                                    text: row.new;
-                                    font-size: 12.5px;
-                                    color: Theme.text-2;
-                                    vertical-alignment: center;
-                                    overflow: elide;
+                            new-list := VerticalLayout {
+                                width: 900px;
+
+                                for row[index] in root.rows : Rectangle {
+                                    height: 24px;
+                                    background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
+
+                                    new-text := Text {
+                                        x: 10px;
+                                        text: row.new;
+                                        font-size: 12.5px;
+                                        color: Theme.text-2;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
