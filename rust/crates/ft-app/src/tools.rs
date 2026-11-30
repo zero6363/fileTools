@@ -673,6 +673,7 @@ fn page_encode(p: &Params, log: Logger) -> Result<String, String> {
         quality: p.number,
         archive_source: p.check2,
         recursive: p.check3,
+        burn_subtitles: p.check4,
     };
     let mut emit = |message: String, level: u8| log(message, i32::from(level));
     let summary = encode::run(options, &mut emit)?;

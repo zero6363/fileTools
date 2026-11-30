@@ -87,12 +87,20 @@ pub fn locate() -> Option<(PathBuf, Option<PathBuf>)> {
 
 /// 运行子进程并收集合并后的输出（stdout + stderr）。返回 (返回码, 文本)。
 pub fn run(exe: &Path, args: &[String]) -> Result<(i32, String), String> {
+    run_in(exe, args, None)
+}
+
+/// 同 `run`，可指定工作目录（字幕滤镜用相对文件名，避免 Windows 盘符转义）。
+pub fn run_in(exe: &Path, args: &[String], cwd: Option<&Path>) -> Result<(i32, String), String> {
     let mut command = Command::new(exe);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
