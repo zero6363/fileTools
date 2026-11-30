@@ -184,15 +184,17 @@ class MessageDialog(ui.Toplevel):
             if focus_btn is None and default and default == value:
                 focus_btn = btn
         if focus_btn is None:
-            focus_btn = self._buttons.get(
-                _BUTTONS.get(buttons, _BUTTONS["ok"])[0][1])
+            # 单按钮弹窗只有主按钮；多按钮默认「取消/否」，避免回车误确认。
+            group = _BUTTONS.get(buttons, _BUTTONS["ok"])
+            default_value = group[0][1] if len(group) == 1 else group[-1][1]
+            focus_btn = self._buttons.get(default_value)
         self._focus_btn = focus_btn
 
         keep = str(buttons or "ok").lower()
         self.protocol("WM_DELETE_WINDOW", lambda: self._close(_ON_CLOSE.get(keep, "ok")))
         self.bind("<Escape>", lambda _e: self._close(_ON_ESC.get(keep, "ok")))
-        # 回车 / 空格都触发主按钮（焦点在别的按钮上就触发那个）：统一走 ui 的绑定器，
-        # 和选项对话框、同步确认框的行为保持一致。
+        # 回车 / 空格触发默认按钮（焦点在别的按钮上就触发那个）：
+        # 单按钮=那个按钮，确认/取消=默认取消。统一走 ui 的绑定器。
         ui.bind_dialog_keys(self, focus_btn, tuple(self._buttons.values()))
 
         self._center_after_idle()

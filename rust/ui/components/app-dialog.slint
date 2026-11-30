@@ -13,15 +13,46 @@ export component AppDialog inherits Rectangle {
     callback primary();
     callback secondary();
 
+    // 弹窗打开时把焦点交给键盘作用域；用 changed 而非绑定，避免反复抢焦点。
+    changed opened => {
+        if (root.opened) {
+            key-scope.focus();
+        }
+    }
+
+    function default-action() {
+        if (root.show-cancel) {
+            root.secondary();
+        } else {
+            root.primary();
+        }
+    }
+
     visible: root.opened;
     background: #00000055;
     z: 100;
 
-    TouchArea {
+    key-scope := FocusScope {
         width: parent.width;
         height: parent.height;
-        clicked => {}
-    }
+        enabled: root.opened;
+
+        // 回车 / 空格：有「取消」时默认取消，单按钮时触发那个按钮。
+        // 用 capture 阶段，避免焦点落在按钮上时事件被按钮自己吃掉。
+        capture-key-pressed(event) => {
+            if (root.opened && (event.text == Key.Return || event.text == Key.Space)) {
+                root.default-action();
+                accept
+            } else {
+                reject
+            }
+        }
+
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => {}
+        }
 
     card := Rectangle {
         width: 440px;
@@ -119,5 +150,6 @@ export component AppDialog inherits Rectangle {
                 }
             }
         }
+    }
     }
 }

@@ -779,8 +779,8 @@ class CompressOptionsDialog(ui.Toplevel):
         btn_cancel.pack(side="right", padx=6)
         btn_ok = ui.Button(btnrow, text="确定", command=self._ok, width=10)
         btn_ok.pack(side="right")
-        # 回车 / 空格都能触发「确定」；焦点在输入框里时空格照常输入。
-        ui.bind_dialog_keys(self, btn_ok, (btn_cancel, btn_ok))
+        # 回车 / 空格默认「取消」（焦点在别的按钮上就触发那个）；输入框里空格照常输入。
+        ui.bind_dialog_keys(self, btn_cancel, (btn_cancel, btn_ok))
 
         self._pick_dir_state()
         self.protocol("WM_DELETE_WINDOW", self.destroy)

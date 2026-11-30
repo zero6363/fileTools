@@ -5486,9 +5486,8 @@ def build_hash_tab(parent, app=None):
         btn_all.pack(side=tk.LEFT, padx=(0, 6))
         btn_no = ui.Button(box, text="否", command=lambda: close(None))
         btn_no.pack(side=tk.LEFT)
-        # 回车 / 空格都触发主操作（本页优先，其次全部）
-        primary = btn_page if page_n else (btn_all if all_n else btn_no)
-        ui.bind_dialog_keys(dlg, primary, (btn_page, btn_all, btn_no))
+        # 回车 / 空格默认「否」（有三个按钮，默认不能是写入操作）
+        ui.bind_dialog_keys(dlg, btn_no, (btn_page, btn_all, btn_no))
         dlg.protocol("WM_DELETE_WINDOW", lambda: close(None))
         dlg.bind("<Escape>", lambda _e: close(None))
         parent.wait_window(dlg)
@@ -7115,8 +7114,8 @@ def build_hash_tab(parent, app=None):
             btn_cancel.pack(side=tk.RIGHT, padx=3)
             btn_ok = ui.Button(btns, text="开始同步", command=ok)
             btn_ok.pack(side=tk.RIGHT, padx=3)
-            # 回车 / 空格都能确认同步
-            ui.bind_dialog_keys(dlg, btn_ok, (btn_cancel, btn_ok))
+            # 回车 / 空格默认「取消」（避免误同步）
+            ui.bind_dialog_keys(dlg, btn_cancel, (btn_cancel, btn_ok))
             dlg.wait_window()
             return var_trash.get() if result["ok"] else None
 
