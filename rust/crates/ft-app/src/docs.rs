@@ -129,6 +129,345 @@ fn collect_images(
     Ok(images)
 }
 
+// ------------------------- 已有 md 的增量更新 -------------------------
+
+const MD_FILE_NOTE_PREFIX: &str = "> 文件：";
+
+fn md_block(name: &str, url: &str, add_file_name: bool) -> Vec<String> {
+    let mut lines = vec![format!("![{name}]({url})")];
+    if add_file_name {
+        lines.push(format!("{MD_FILE_NOTE_PREFIX}{name}"));
+    }
+    lines.push(String::new());
+    lines
+}
+
+fn display_folder(root_name: &str, relative: &str) -> String {
+    if relative == "." {
+        root_name.to_string()
+    } else {
+        relative.to_string()
+    }
+}
+
+fn rel_underline(root_name: &str, relative: &str) -> String {
+    if relative == "." {
+        root_name.to_string()
+    } else {
+        format!("{root_name}_{}", relative.replace('/', "_"))
+    }
+}
+
+fn md_section_title(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("##")?;
+    if !rest.starts_with(|value: char| value.is_whitespace()) {
+        return None;
+    }
+    let title = rest.trim();
+    if title.is_empty() {
+        return None;
+    }
+    Some(title.to_string())
+}
+
+fn md_image_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim_end();
+    if !trimmed.starts_with("![") || !trimmed.ends_with(')') {
+        return None;
+    }
+    let index = trimmed.find("](")?;
+    if index < 2 {
+        return None;
+    }
+    let alt = &trimmed[2..index];
+    let url = &trimmed[index + 2..trimmed.len() - 1];
+    Some((alt.trim().to_string(), url.trim().to_string()))
+}
+
+fn split_ext(name: &str) -> (String, String) {
+    match name.rfind('.') {
+        Some(pos) if pos > 0 => (name[..pos].to_string(), name[pos..].to_string()),
+        _ => (name.to_string(), String::new()),
+    }
+}
+
+/// 从图片地址反推「目录前缀」；用户手工改过地址时返回 None，交给文件名兜底。
+fn ref_folder_underline(url: &str, filename: &str) -> Option<String> {
+    const PREFIX: &str = "appdata/Image/";
+    let rest = url.strip_prefix(PREFIX)?;
+    let (stem, ext) = split_ext(filename);
+    let marker = format!("_{stem}_");
+    let pos = rest.rfind(&marker)?;
+    let tail = &rest[pos + marker.len()..];
+    if tail.chars().count() != 6 + ext.chars().count() || !tail.ends_with(&ext) {
+        return None;
+    }
+    Some(rest[..pos].to_string())
+}
+
+#[derive(Debug, Clone)]
+struct MdRecord {
+    start: usize,
+    end: usize,
+    filename: String,
+    url: String,
+    section: Option<String>,
+}
+
+fn parse_md(lines: &[String]) -> (Vec<MdRecord>, Vec<(String, usize, usize)>) {
+    let mut headings: Vec<(usize, String)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(title) = md_section_title(line) {
+            headings.push((index, title));
+        }
+    }
+    let mut sections: Vec<(String, usize, usize)> = Vec::new();
+    for (order, (index, title)) in headings.iter().enumerate() {
+        let end = headings
+            .get(order + 1)
+            .map(|(value, _)| *value)
+            .unwrap_or(lines.len());
+        match sections.iter_mut().find(|(name, _, _)| name == title) {
+            Some(slot) => {
+                slot.1 = slot.1.min(*index);
+                slot.2 = slot.2.max(end);
+            }
+            None => sections.push((title.clone(), *index, end)),
+        }
+    }
+
+    let mut records = Vec::new();
+    let mut current: Option<String> = None;
+    let mut heading_index = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        while heading_index < headings.len() && headings[heading_index].0 <= index {
+            current = Some(headings[heading_index].1.clone());
+            heading_index += 1;
+        }
+        let Some((filename, url)) = md_image_line(line) else {
+            continue;
+        };
+        let mut end = index + 1;
+        if end < lines.len() && lines[end].trim_start().starts_with(MD_FILE_NOTE_PREFIX) {
+            end += 1;
+        }
+        if end < lines.len() && !lines[end].trim().is_empty() {
+            end += 1;
+        }
+        records.push(MdRecord {
+            start: index,
+            end,
+            filename,
+            url,
+            section: current.clone(),
+        });
+    }
+    (records, sections)
+}
+
+/// 按文件名插到「排在它后面的第一张已被引用的图」上方；没有就插到小节末尾。
+fn insert_before_next(ordered: &[&MdRecord], name: &str, section_end: usize) -> usize {
+    let pos = ordered
+        .partition_point(|record| fsops::natural_cmp(&record.filename, name).is_le());
+    if pos < ordered.len() {
+        ordered[pos].start
+    } else {
+        section_end
+    }
+}
+
+fn copy_image(
+    resource: &Path,
+    underline: &str,
+    name: &str,
+    source: &Path,
+) -> Result<String, String> {
+    let (stem, ext) = split_ext(name);
+    loop {
+        let target_name = format!("{underline}_{stem}_{}{ext}", random_tag());
+        let target = resource.join(&target_name);
+        if target.exists() {
+            continue;
+        }
+        fs::copy(source, &target).map_err(|error| format!("{error}"))?;
+        return Ok(format!("appdata/Image/{target_name}"));
+    }
+}
+
+fn update_md(
+    options: &MdOptions,
+    images: &[(String, String, PathBuf)],
+    root_name: &str,
+    resource: &Path,
+    md_path: &Path,
+    log: &mut impl FnMut(String, u8),
+) -> Result<MdSummary, String> {
+    let raw = fs::read(md_path).map_err(|error| format!("读取 md 失败：{error}"))?;
+    let has_bom = raw.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let text = match std::str::from_utf8(&raw) {
+        Ok(value) => value.trim_start_matches('\u{feff}').to_string(),
+        Err(_) => {
+            let (value, _, _) = encoding_rs::GBK.decode(&raw);
+            value.trim_start_matches('\u{feff}').to_string()
+        }
+    };
+    let newline = if raw.windows(2).any(|pair| pair == b"\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = text.lines().map(|line| line.to_string()).collect();
+
+    let (records, sections) = parse_md(&lines);
+    let mut referenced: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut loose: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for record in &records {
+        match ref_folder_underline(&record.url, &record.filename) {
+            Some(folder) => {
+                referenced.insert((folder, record.filename.clone()));
+            }
+            None => {
+                loose.insert(record.filename.clone());
+            }
+        }
+    }
+
+    let mut new_items: Vec<&(String, String, PathBuf)> = Vec::new();
+    for entry in images {
+        let underline = rel_underline(root_name, &entry.0);
+        if referenced.contains(&(underline, entry.1.clone())) || loose.contains(&entry.1) {
+            continue;
+        }
+        new_items.push(entry);
+    }
+    if new_items.is_empty() {
+        log(
+            format!(
+                "更新模式：没有新增图片（已引用 {} 张），Markdown 未改动。",
+                records.len()
+            ),
+            0,
+        );
+        return Ok(MdSummary {
+            images: images.len(),
+            copied: 0,
+            md_path: md_path.to_string_lossy().to_string(),
+        });
+    }
+
+    let mut by_section: Vec<(Option<String>, Vec<&MdRecord>)> = Vec::new();
+    for record in &records {
+        match by_section
+            .iter_mut()
+            .find(|(title, _)| *title == record.section)
+        {
+            Some((_, list)) => list.push(record),
+            None => by_section.push((record.section.clone(), vec![record])),
+        }
+    }
+
+    let section_mode = !sections.is_empty();
+    let mut inserts: std::collections::BTreeMap<usize, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut new_sections: Vec<(String, Vec<String>)> = Vec::new();
+    let mut copied = 0usize;
+    for entry in &new_items {
+        let (relative, name, path) = (&entry.0, &entry.1, &entry.2);
+        let underline = rel_underline(root_name, relative);
+        let url = match copy_image(resource, &underline, name, path) {
+            Ok(value) => value,
+            Err(error) => {
+                log(format!("复制失败：{name}（{error}）"), 2);
+                continue;
+            }
+        };
+        copied += 1;
+        let block = md_block(name, &url, options.add_file_name);
+        let folder_title = display_folder(root_name, relative);
+        if !section_mode {
+            let mut ordered: Vec<&MdRecord> = records.iter().collect();
+            ordered.sort_by(|a, b| fsops::natural_cmp(&a.filename, &b.filename));
+            let index = insert_before_next(&ordered, name, lines.len());
+            inserts.entry(index).or_default().extend(block);
+        } else if let Some((_, _, end)) = sections.iter().find(|(title, _, _)| title == &folder_title)
+        {
+            let mut ordered: Vec<&MdRecord> = by_section
+                .iter()
+                .find(|(title, _)| title.as_deref() == Some(folder_title.as_str()))
+                .map(|(_, list)| list.clone())
+                .unwrap_or_default();
+            ordered.sort_by(|a, b| fsops::natural_cmp(&a.filename, &b.filename));
+            let index = insert_before_next(&ordered, name, *end);
+            inserts.entry(index).or_default().extend(block);
+        } else {
+            match new_sections
+                .iter_mut()
+                .find(|(title, _)| title == &folder_title)
+            {
+                Some((_, list)) => list.extend(block),
+                None => new_sections.push((folder_title, block)),
+            }
+        }
+    }
+
+    // 从后往前插，行号不会互相影响
+    for (index, block) in inserts.iter().rev() {
+        let at = (*index).min(lines.len());
+        lines.splice(at..at, block.iter().cloned());
+    }
+
+    if !new_sections.is_empty() {
+        if lines
+            .last()
+            .map(|line| !line.trim().is_empty())
+            .unwrap_or(false)
+        {
+            lines.push(String::new());
+        }
+        new_sections.sort_by(|a, b| fsops::natural_cmp(&a.0, &b.0));
+        if options.add_folder_name {
+            for (title, block) in new_sections {
+                lines.push(format!("## {title}"));
+                lines.push(String::new());
+                lines.extend(block);
+            }
+        } else {
+            for (_, block) in new_sections {
+                lines.extend(block);
+            }
+        }
+    }
+
+    let mut data: Vec<u8> = Vec::new();
+    if has_bom {
+        data.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    data.extend_from_slice(lines.join(newline).as_bytes());
+    fs::write(md_path, data).map_err(|error| format!("写入 md 失败：{error}"))?;
+
+    log(
+        format!(
+            "更新模式：新增 {} 张图片，已按文件名顺序插入；原有 {} 张保持不变。",
+            new_items.len(),
+            records.len()
+        ),
+        1,
+    );
+    for entry in new_items.iter().take(20) {
+        log(format!("  + {}", entry.1), 0);
+    }
+    if new_items.len() > 20 {
+        log(format!("  ...（其余 {} 张见 md）", new_items.len() - 20), 0);
+    }
+
+    Ok(MdSummary {
+        images: images.len(),
+        copied,
+        md_path: md_path.to_string_lossy().to_string(),
+    })
+}
+
 pub fn generate_md(options: MdOptions, log: &mut impl FnMut(String, u8)) -> Result<MdSummary, String> {
     if !options.source.is_dir() {
         return Err(format!("源目录不存在：{}", options.source.display()));
@@ -152,6 +491,16 @@ pub fn generate_md(options: MdOptions, log: &mut impl FnMut(String, u8)) -> Resu
             md_path: String::new(),
             ..MdSummary::default()
         });
+    }
+
+    let md_path = output.join(format!("{root_name}.md"));
+    // 已有非空 md：只追加新增图片，保留用户手写内容（与 Python 一致）
+    let exists = fs::metadata(&md_path)
+        .map(|meta| meta.len() > 0)
+        .unwrap_or(false);
+    if exists {
+        log("检测到已有 Markdown，进入更新模式（只追加新增图片）...".into(), 0);
+        return update_md(&options, &images, &root_name, &resource, &md_path, log);
     }
 
     // 分节顺序必须与 Python 一致：按「首次出现的顺序」（根目录在前，子目录随后），
@@ -227,7 +576,6 @@ pub fn generate_md(options: MdOptions, log: &mut impl FnMut(String, u8)) -> Resu
             }
         }
     }
-    let md_path = output.join(format!("{root_name}.md"));
     // Python 的 md_lines 末尾只有一个空元素，join 后文件以单个换行结束；
     // 这里先把多余的尾部空行收掉再加一个换行，避免多出一整行。
     let text = format!("{}\n", text.trim_end_matches('\n'));
@@ -501,6 +849,73 @@ mod tests {
         assert!(md.contains("> 文件：a.png"));
         assert!(md.contains("appdata/Image/"));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parses_image_line_and_folder_prefix() {
+        assert_eq!(
+            md_image_line("![a.jpg](appdata/Image/样本_a_ABC123.jpg)  "),
+            Some((
+                "a.jpg".to_string(),
+                "appdata/Image/样本_a_ABC123.jpg".to_string()
+            ))
+        );
+        assert_eq!(md_image_line("普通文字"), None);
+        assert_eq!(
+            ref_folder_underline("appdata/Image/样本_sub_a_ABC123.jpg", "a.jpg"),
+            Some("样本_sub".to_string())
+        );
+        assert_eq!(
+            ref_folder_underline("appdata/Image/样本_a_ABC12.jpg", "a.jpg"),
+            None
+        );
+        assert_eq!(ref_folder_underline("其他/位置.jpg", "a.jpg"), None);
+    }
+
+    #[test]
+    fn parses_sections_and_records() {
+        let lines: Vec<String> = [
+            "## 样本",
+            "",
+            "![p0.jpg](appdata/Image/样本_p0_ABC123.jpg)",
+            "> 文件：p0.jpg",
+            "",
+            "备注",
+            "## sub",
+            "![q.jpg](appdata/Image/样本_sub_q_ZZZ999.jpg)",
+        ]
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+        let (records, sections) = parse_md(&lines);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].start, 2);
+        assert_eq!(records[0].end, 4);
+        assert_eq!(records[0].section.as_deref(), Some("样本"));
+        assert_eq!(records[1].section.as_deref(), Some("sub"));
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0], ("样本".to_string(), 0, 6));
+        assert_eq!(sections[1], ("sub".to_string(), 6, 8));
+    }
+
+    #[test]
+    fn insert_position_follows_natural_order() {
+        let record = |name: &str, start: usize| MdRecord {
+            start,
+            end: start + 1,
+            filename: name.to_string(),
+            url: String::new(),
+            section: None,
+        };
+        let first = record("p1.jpg", 3);
+        let second = record("p10.jpg", 7);
+        let ordered: Vec<&MdRecord> = vec![&first, &second];
+        // p2 排在 p1 之后、p10 之前 → 插到 p10 那行的上方
+        assert_eq!(insert_before_next(&ordered, "p2.jpg", 99), 7);
+        // p11 排在最后 → 插到小节末尾
+        assert_eq!(insert_before_next(&ordered, "p11.jpg", 99), 99);
+        // p0 排在最前 → 插到 p1 上方
+        assert_eq!(insert_before_next(&ordered, "p0.jpg", 99), 3);
     }
 
     #[test]

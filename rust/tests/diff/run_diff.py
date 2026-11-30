@@ -361,6 +361,23 @@ def case_image_md():
     }, (), None
 
 
+def case_image_md_update():
+    """已有 md（含手写备注 + 一张已引用图）时走增量更新模式。"""
+    return {
+        "p1.jpg": make_image("JPEG", (200, 10, 10)),
+        "p2.png": make_image("PNG", (10, 200, 10)),
+        "sub/p3.jpg": make_image("JPEG", (10, 10, 200)),
+        "记录/样本.md": (
+            "## 样本\n"
+            "\n"
+            "![p0.jpg](appdata/Image/样本_p0_ABC123.jpg)\n"
+            "\n"
+            "手写备注：这一行必须保留。\n"
+        ).encode("utf-8"),
+        "记录/appdata/Image/样本_p0_ABC123.jpg": make_image("JPEG", (5, 5, 5)),
+    }, (), None
+
+
 def case_txt2img():
     return {
         "s1.txt": "第一行文字，需要换行测试。" * 6,
@@ -673,6 +690,13 @@ CASES = [
         "name": "⑮ 图片生成 MD（递归 + 标题 + 原图名）",
         "page": 15,
         "tree": case_image_md,
+        "rust_args": {"text": "记录", "check1": True, "check2": True, "check3": True},
+        "py": lambda root: tab_docs.generate_image_md(root, "记录", True, True, True, quiet),
+    },
+    {
+        "name": "⑮ 图片生成 MD（已有 md → 只追加新增）",
+        "page": 15,
+        "tree": case_image_md_update,
         "rust_args": {"text": "记录", "check1": True, "check2": True, "check3": True},
         "py": lambda root: tab_docs.generate_image_md(root, "记录", True, True, True, quiet),
     },

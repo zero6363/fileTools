@@ -21,7 +21,7 @@
 | ⑫ | WebP转JPG | ✅ | ✅ | ⬜ | 🟨 代码完成 | 当前层、质量、删除原文件、唯一命名 |
 | ⑬ | 图片压缩 | ✅ | ✅ | ⬜ | 🟨 代码完成 | mozjpeg cjpeg/jpegtran、DQT 估质、7 类结果 |
 | ⑭ | 视频字幕清理 | ✅ | ✅ | ⬜ | 🟨 代码完成 | 主名配对 + 语言后缀 + novideo/nosrt + 反向模式 |
-| ⑮ | 图片生成MD | ✅ | ✅ | ⬜ | 🟨 代码完成 | 复制到 appdata/Image、按文件夹分节；全量生成 |
+| ⑮ | 图片生成MD | ✅ | ✅ | ⬜ | ✅ 已对齐 | 复制到 appdata/Image、按文件夹分节；**已有非空 md 时走增量更新**：只复制未引用图片、按文件名自然序插入、保留手写内容 / BOM / 换行风格 |
 | ⑯ | TXT转图片 | ✅ | ✅ | ⬜ | 🟨 代码完成 | 950px 长图、标点折行、空行保留 |
 | ⑰ | TXT合并 | ✅ | ✅ | ⬜ | 🟨 代码完成 | 来源头、50 等号、`_合并结果` 命名 |
 | ⑱ | TXT重命名 | ✅ | ✅ | ⬜ | 🟨 代码完成 | 首行、剔除非法字符、200 字、不递归 |
@@ -42,7 +42,8 @@
 | 2026-11-28 | ⑧⑨⑩⑪⑬⑮⑯⑳㉑ | 🟨 代码完成 | 九页补齐：encode / video_merge / orientation / audio_extract / image_compress / docs / rsbackup / hashscan；GNU 目标 65 个单测全过；逐页启动冒烟通过 |
 | 2026-11-28 | 打包环境 | ✅ 可用 | 固定 GNU 工具链（`rust-toolchain.toml`）；`rust/打包.bat`（ASCII 入口 `build-release.bat`）产出 `dist\FileToolbox-Rust\FileToolbox-Rust.exe` + `bin\mozjpeg` + zip，并自动冒烟启动 |
 | 2026-11-30 | 全量同步 v2.12 | ✅ 通过 | `main` 的 v2.12（⑨ 跳过 5 分钟以上视频）已合入；Rust 侧补 `skip_long` + 第四个复选框 |
-| 2026-11-30 | 差分测试落地 | ✅ 28/28 | `rust/tests/diff/run_diff.py`：①–⑦⑩–⑲㉒ 整树比对 + ⑳ 双向互操作；另 71 项单测通过（MSVC） |
+| 2026-11-30 | 差分测试落地 | ✅ 29/29 | `rust/tests/diff/run_diff.py`：①–⑦⑩–⑲㉒ 整树比对 + ⑳ 双向互操作；另 82 项单测通过（MSVC） |
 | 2026-11-30 | ⑨ 逐组勾选表 | ✅ 79 单测 | `video_merge` 拆成 `plan` / `execute`；Slint 新增 `VideoMergePage`（组行 + 片段行、全选/全不选、单文件组联动）；GUI 实机点选验证通过 |
+| 2026-11-30 | ⑮ 增量更新 | ✅ 29/29 差分 | 已有非空 md 时只追加未引用图片，按自然序插入并保留手写内容；新增差分用例覆盖 |
 | 2026-11-30 | 打包切 MSVC | ✅ 可用 | `rust-toolchain.toml` 默认 MSVC，CRT 静态链接；`打包.bat` 仍支持 `--gnu` |
 | 2026-11-30 | ㉑ 哈希库互操作 | ✅ 通过 | Rust 完整建档 → Python `HashDB` 读 stats/sha；改/增/删后快速预检汇总正确，只读模式不写库 |
