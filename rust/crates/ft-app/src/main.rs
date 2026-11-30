@@ -1931,6 +1931,28 @@ fn vm_set_all(weak: &slint::Weak<AppWindow>, flag: bool) {
     vm_refresh(&ui, plan);
 }
 
+/// 4K 显示器 + 系统未缩放时，Slint 不会自动放大界面，这里补一个缩放因子。
+/// 用户显式设置 SLINT_SCALE_FACTOR 时完全尊重用户的选择。
+#[cfg(windows)]
+fn auto_scale_for_4k() {
+    if std::env::var_os("SLINT_SCALE_FACTOR").is_some() {
+        return;
+    }
+    unsafe extern "system" {
+        fn SetProcessDPIAware() -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn GetDpiForSystem() -> u32;
+    }
+    unsafe {
+        let _ = SetProcessDPIAware();
+        let width = GetSystemMetrics(0);
+        let dpi = GetDpiForSystem();
+        if width >= 2560 && dpi < 120 {
+            std::env::set_var("SLINT_SCALE_FACTOR", "1.5");
+        }
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     // 差分测试入口：--cli 时不初始化窗口，直接跑工具函数。
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -1945,6 +1967,9 @@ fn main() -> Result<(), slint::PlatformError> {
             std::env::set_var("SLINT_BACKEND", "winit-software");
         }
     }
+    // 4K 屏 + 系统未缩放时自动放大，避免界面在高分屏上显得过小。
+    #[cfg(windows)]
+    auto_scale_for_4k();
     let ui = AppWindow::new()?;
     *ui_slot().lock().unwrap() = Some(ui.as_weak());
     ui.set_ffmpeg_ready(ffmpeg_ready());

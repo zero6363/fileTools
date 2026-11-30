@@ -52,7 +52,7 @@ export component AppDialog inherits Rectangle {
 
                     Text {
                         text: root.kind == 3 ? "!" : root.kind == 2 ? "!" : root.kind == 1 ? "✓" : "i";
-                        font-size: 13px;
+                        font-size: 14px;
                         font-weight: 700;
                         color: root.kind == 3 ? Theme.danger : root.kind == 2 ? Theme.warning : root.kind == 1 ? Theme.success : Theme.accent;
                         horizontal-alignment: center;
@@ -63,7 +63,7 @@ export component AppDialog inherits Rectangle {
                 Text {
                     horizontal-stretch: 1;
                     text: root.title;
-                    font-size: 17px;
+                    font-size: 18px;
                     font-weight: 600;
                     color: Theme.ink;
                     vertical-alignment: center;
@@ -78,7 +78,7 @@ export component AppDialog inherits Rectangle {
 
                     Text {
                         text: "✕";
-                        font-size: 14px;
+                        font-size: 15px;
                         color: Theme.faint;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -90,7 +90,7 @@ export component AppDialog inherits Rectangle {
                 height: min(200px, self.preferred-height);
                 width: parent.width;
                 text: root.message;
-                font-size: 12.5px;
+                font-size: 13.5px;
                 color: Theme.text-2;
                 wrap: word-wrap;
                 vertical-alignment: top;
