@@ -207,6 +207,8 @@ fn preview_rename(weak: &slint::Weak<AppWindow>, plan_state: &Arc<Mutex<Option<r
                             new: rename::relative_display(&plan.root, &item.new).into(),
                         })
                         .collect();
+                    ui.set_rename_old_width(rename_rows_width(&rows, false));
+                    ui.set_rename_new_width(rename_rows_width(&rows, true));
                     ui.set_rename_rows(ModelRc::new(VecModel::from(rows)));
                     ui.set_rename_long_paths(if plan.long_paths.is_empty() {
                         "无超长路径文件".into()
@@ -275,6 +277,8 @@ fn execute_rename_plan(weak: &slint::Weak<AppWindow>, plan: rename::Plan) {
                 ui.set_rename_running(false);
                 ui.set_rename_status(format!("执行完成：成功 {success} 个，失败 {failed} 个").into());
                 ui.set_rename_rows(ModelRc::new(VecModel::from(Vec::<RenameRow>::new())));
+                ui.set_rename_old_width(0.0);
+                ui.set_rename_new_width(0.0);
                 ui.set_rename_long_paths("无超长路径文件".into());
                 show_info("执行完成", &message);
             }
@@ -757,7 +761,7 @@ fn execute_tool_plan(weak: &slint::Weak<AppWindow>, plan: rename_tools::Plan) {
     });
 }
 
-// ===== ⑥ 序号重命名 / ⑦ 文件名删除：文件列表模式 =====
+// ===== ⑥ 序号重命名 / ⑦ 文件名处理：文件列表模式 =====
 
 static SEQ_ITEMS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static EDIT_ITEMS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
@@ -839,23 +843,82 @@ fn push_item_log(
     });
 }
 
+/// 粗略估算一行文本的像素宽度：ASCII 约 7.5px，中文约 14.5px。
+/// 用于把列表横向宽度撑到内容长度，避免长路径被裁切。
+fn rename_text_width(text: &str) -> f32 {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 7.6 } else { 14.5 })
+        .sum()
+}
+
+fn rename_rows_width(rows: &[RenameRow], use_new: bool) -> f32 {
+    let widest = rows
+        .iter()
+        .map(|row| {
+            rename_text_width(if use_new {
+                row.new.as_str()
+            } else {
+                row.old.as_str()
+            })
+        })
+        .fold(0.0f32, f32::max);
+    (widest + 28.0).clamp(400.0, 6000.0)
+}
+
+fn edit_job(
+    ui: &AppWindow,
+) -> Option<(SeqMode, usize, i64, TrimMode, TrimOptions)> {
+    if ui.get_edit_mode() == 0 {
+        let seq_mode = if ui.get_edit_seq_mode() == 1 {
+            SeqMode::Prefix
+        } else {
+            SeqMode::All
+        };
+        let width = ui.get_edit_seq_width().clamp(1, 10) as usize;
+        let start = ui.get_edit_seq_start().max(1) as i64;
+        return Some((seq_mode, width, start, TrimMode::Delete, TrimOptions::default()));
+    }
+    let trim_mode = match ui.get_edit_mode() {
+        2 => TrimMode::Add,
+        3 => TrimMode::Replace,
+        _ => TrimMode::Delete,
+    };
+    let text = if trim_mode == TrimMode::Add {
+        ui.get_edit_add_text().to_string()
+    } else {
+        ui.get_edit_find_text().to_string()
+    };
+    if matches!(trim_mode, TrimMode::Add | TrimMode::Replace) && text.trim().is_empty() {
+        set_item_status(
+            ui,
+            ItemMode::Edit,
+            if trim_mode == TrimMode::Add {
+                "请填写要添加的文字。"
+            } else {
+                "请填写要查找的文字。"
+            },
+        );
+        return None;
+    }
+    let options = TrimOptions {
+        start: ui.get_edit_start().max(1) as i64,
+        count: ui.get_edit_count().max(0) as usize,
+        from_end: ui.get_edit_from_end(),
+        include_ext: ui.get_edit_include_ext(),
+        add_at_end: ui.get_edit_add_at_end(),
+        text,
+        replacement: ui.get_edit_repl_text().to_string(),
+    };
+    Some((SeqMode::All, 0usize, 0i64, trim_mode, options))
+}
+
 fn item_rows(plan: &rename_tools::Plan, limit: usize) -> Vec<RenameRow> {
     plan.changes
         .iter()
         .take(limit)
         .map(|change| RenameRow {
-            old: change
-                .old
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| change.old.to_string_lossy().to_string())
-                .into(),
-            new: change
-                .new
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| change.new.to_string_lossy().to_string())
-                .into(),
+            old: change.old.to_string_lossy().to_string().into(),
+            new: change.new.to_string_lossy().to_string().into(),
         })
         .collect()
 }
@@ -868,10 +931,34 @@ fn set_item_status(ui: &AppWindow, mode: ItemMode, text: impl Into<slint::Shared
 }
 
 /// 添加路径到列表（去重 + 自然排序），并作废旧预览。
+fn filter_item_paths(paths: Vec<PathBuf>, dirs_only: bool) -> (Vec<PathBuf>, usize) {
+    if !dirs_only {
+        return (paths, 0);
+    }
+    let mut kept = Vec::with_capacity(paths.len());
+    let mut ignored = 0usize;
+    for path in paths {
+        if path.is_dir() {
+            kept.push(path);
+        } else {
+            ignored += 1;
+        }
+    }
+    (kept, ignored)
+}
+
 fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>, mode: ItemMode) {
     if paths.is_empty() {
         return;
     }
+    let dirs_only = weak
+        .upgrade()
+        .map(|ui| match mode {
+            ItemMode::Seq => ui.get_seq_dirs_only(),
+            ItemMode::Edit => ui.get_edit_dirs_only(),
+        })
+        .unwrap_or(false);
+    let (paths, ignored_files) = filter_item_paths(paths, dirs_only);
     let mut added = 0usize;
     let total = {
         let mut items = item_store(mode).lock().unwrap();
@@ -896,12 +983,22 @@ fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>, mode: Item
             ui.set_edit_rows(empty_rows());
         }
     }
+    let ignored_note = if ignored_files > 0 {
+        format!("；已忽略 {ignored_files} 个文件（仅处理文件夹）")
+    } else {
+        String::new()
+    };
     set_item_status(
         &ui,
         mode,
-        format!("已添加 {added} 项，共 {total} 项；点击“预览”生成改名清单。"),
+        format!("已添加 {added} 项，共 {total} 项{ignored_note}；点击“预览”生成改名清单。"),
     );
-    push_item_log(weak, mode, format!("添加 {added} 项（列表共 {total} 项）"), 0);
+    push_item_log(
+        weak,
+        mode,
+        format!("添加 {added} 项（列表共 {total} 项）{ignored_note}"),
+        0,
+    );
 }
 
 fn clear_item_paths(weak: &slint::Weak<AppWindow>, mode: ItemMode) {
@@ -912,11 +1009,13 @@ fn clear_item_paths(weak: &slint::Weak<AppWindow>, mode: ItemMode) {
         ItemMode::Seq => {
             ui.set_seq_count(0);
             ui.set_seq_rows(empty_rows());
+            ui.set_seq_list_width(0.0);
             ui.set_seq_logs(empty_logs());
         }
         ItemMode::Edit => {
             ui.set_edit_total(0);
             ui.set_edit_rows(empty_rows());
+            ui.set_edit_list_width(0.0);
             ui.set_edit_logs(empty_logs());
         }
     }
@@ -930,9 +1029,24 @@ fn item_dirs_mode(weak: &slint::Weak<AppWindow>, mode: ItemMode, dirs_only: bool
         ItemMode::Edit => ui.set_edit_dirs_only(dirs_only),
     }
     *item_plan_slot(mode).lock().unwrap() = None;
+    let total = {
+        let mut items = item_store(mode).lock().unwrap();
+        if dirs_only {
+            items.retain(|path| path.is_dir());
+        }
+        items.len()
+    };
     match mode {
-        ItemMode::Seq => ui.set_seq_rows(empty_rows()),
-        ItemMode::Edit => ui.set_edit_rows(empty_rows()),
+        ItemMode::Seq => {
+            ui.set_seq_count(total as i32);
+            ui.set_seq_rows(empty_rows());
+            ui.set_seq_list_width(0.0);
+        }
+        ItemMode::Edit => {
+            ui.set_edit_total(total as i32);
+            ui.set_edit_rows(empty_rows());
+            ui.set_edit_list_width(0.0);
+        }
     }
     set_item_status(
         &ui,
@@ -979,40 +1093,7 @@ fn preview_items(weak: &slint::Weak<AppWindow>, mode: ItemMode) {
             let start = ui.get_seq_start().max(1) as i64;
             Some((seq_mode, width, start, TrimMode::Delete, TrimOptions::default()))
         }
-        ItemMode::Edit => {
-            let trim_mode = match ui.get_edit_mode() {
-                1 => TrimMode::Add,
-                2 => TrimMode::Replace,
-                _ => TrimMode::Delete,
-            };
-            let text = if trim_mode == TrimMode::Add {
-                ui.get_edit_add_text().to_string()
-            } else {
-                ui.get_edit_find_text().to_string()
-            };
-            if matches!(trim_mode, TrimMode::Add | TrimMode::Replace) && text.trim().is_empty() {
-                set_item_status(
-                    &ui,
-                    mode,
-                    if trim_mode == TrimMode::Add {
-                        "请填写要添加的文字。"
-                    } else {
-                        "请填写要查找的文字。"
-                    },
-                );
-                return;
-            }
-            let options = TrimOptions {
-                start: ui.get_edit_start().max(1) as i64,
-                count: ui.get_edit_count().max(0) as usize,
-                from_end: ui.get_edit_from_end(),
-                include_ext: ui.get_edit_include_ext(),
-                add_at_end: ui.get_edit_add_at_end(),
-                text,
-                replacement: ui.get_edit_repl_text().to_string(),
-            };
-            Some((SeqMode::All, 0usize, 0i64, trim_mode, options))
-        }
+        ItemMode::Edit => edit_job(&ui),
     };
     let Some((seq_mode, width, start, trim_mode, options)) = job else {
         return;
@@ -1036,6 +1117,7 @@ fn preview_items(weak: &slint::Weak<AppWindow>, mode: ItemMode) {
             ItemMode::Edit => rename_tools::plan_trim_items(&items, trim_mode, &options),
         };
         let rows = item_rows(&plan, 5000);
+        let list_width = rename_rows_width(&rows, false).max(rename_rows_width(&rows, true));
         let count = plan.changes.len();
         let skipped = plan.skipped.len();
         let _ = slint::invoke_from_event_loop(move || {
@@ -1043,10 +1125,12 @@ fn preview_items(weak: &slint::Weak<AppWindow>, mode: ItemMode) {
             match mode {
                 ItemMode::Seq => {
                     ui.set_seq_running(false);
+                    ui.set_seq_list_width(list_width);
                     ui.set_seq_rows(ModelRc::new(VecModel::from(rows)));
                 }
                 ItemMode::Edit => {
                     ui.set_edit_running(false);
+                    ui.set_edit_list_width(list_width);
                     ui.set_edit_rows(ModelRc::new(VecModel::from(rows)));
                 }
             }
@@ -1961,6 +2045,127 @@ fn vm_set_all(weak: &slint::Weak<AppWindow>, flag: bool) {
     vm_refresh(&ui, plan);
 }
 
+#[derive(Clone, Copy)]
+struct WindowState {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn window_state_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)))?;
+    Some(base.join("FileToolboxRust").join("window.json"))
+}
+
+fn load_window_state() -> Option<WindowState> {
+    let text = std::fs::read_to_string(window_state_path()?).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(WindowState {
+        x: value.get("x")?.as_i64()? as i32,
+        y: value.get("y")?.as_i64()? as i32,
+        width: value.get("width")?.as_u64()? as u32,
+        height: value.get("height")?.as_u64()? as u32,
+    })
+}
+
+fn save_window_state(state: WindowState) {
+    let Some(path) = window_state_path() else { return; };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let value = serde_json::json!({
+        "x": state.x,
+        "y": state.y,
+        "width": state.width,
+        "height": state.height,
+    });
+    let _ = std::fs::write(path, value.to_string());
+}
+
+fn current_window_state(ui: &AppWindow) -> WindowState {
+    let position = ui.window().position();
+    let size = ui.window().size();
+    WindowState {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn MonitorFromRect(rect: *const WinRect, flags: u32) -> isize;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn SystemParametersInfoW(action: u32, param: u32, value: *mut WinRect, win_ini: u32) -> i32;
+}
+
+/// 恢复上次窗口位置/尺寸；若保存的窗口落在已断开的副屏上，
+/// 退回主屏居中，避免双屏变单屏后窗口跑到屏幕外。
+#[cfg(windows)]
+fn restore_window_state(ui: &AppWindow) {
+    let Some(state) = load_window_state() else { return; };
+    const MONITOR_DEFAULTTONULL: u32 = 0;
+    const SPI_GETWORKAREA: u32 = 0x0030;
+
+    let mut width = state.width.clamp(900, 10000);
+    let mut height = state.height.clamp(620, 10000);
+    let mut work = WinRect::default();
+    let has_work = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work, 0) } != 0;
+    if !has_work {
+        work.right = unsafe { GetSystemMetrics(0) }.max(1280);
+        work.bottom = unsafe { GetSystemMetrics(1) }.max(720);
+    }
+    let work_width = (work.right - work.left).max(900);
+    let work_height = (work.bottom - work.top).max(620);
+    if width > work_width as u32 {
+        width = (work_width as u32).saturating_sub(48).max(900);
+    }
+    if height > work_height as u32 {
+        height = (work_height as u32).saturating_sub(48).max(620);
+    }
+
+    let saved = WinRect {
+        left: state.x,
+        top: state.y,
+        right: state.x.saturating_add(width as i32),
+        bottom: state.y.saturating_add(height as i32),
+    };
+    let monitor = unsafe { MonitorFromRect(&saved, MONITOR_DEFAULTTONULL) };
+    let (mut x, mut y) = (state.x, state.y);
+    if monitor == 0 {
+        x = work.left + (work_width - width as i32) / 2;
+        y = work.top + (work_height - height as i32) / 2;
+    } else {
+        let vx = unsafe { GetSystemMetrics(76) };
+        let vy = unsafe { GetSystemMetrics(77) };
+        let vw = unsafe { GetSystemMetrics(78) };
+        let vh = unsafe { GetSystemMetrics(79) };
+        if vw > 0 && vh > 0 {
+            x = x.clamp(vx, vx + vw - width as i32);
+            y = y.clamp(vy, vy + vh - height as i32);
+        }
+    }
+    ui.window().set_size(slint::PhysicalSize::new(width, height));
+    ui.window().set_position(slint::PhysicalPosition::new(x, y));
+}
+
+#[cfg(not(windows))]
+fn restore_window_state(_ui: &AppWindow) {}
+
 /// 4K 显示器 + 系统未缩放时，Slint 不会自动放大界面，这里补一个缩放因子。
 /// 用户显式设置 SLINT_SCALE_FACTOR 时完全尊重用户的选择。
 #[cfg(windows)]
@@ -2005,6 +2210,16 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_ffmpeg_ready(ffmpeg_ready());
     if let Some(page) = std::env::args().find_map(|arg| arg.strip_prefix("--page=").and_then(|v| v.parse::<i32>().ok())) {
         ui.set_current_page(page.clamp(0, 21));
+    }
+    restore_window_state(&ui);
+    {
+        let close_weak = ui.as_weak();
+        ui.window().on_close_requested(move || {
+            if let Some(ui) = close_weak.upgrade() {
+                save_window_state(current_window_state(&ui));
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
     }
 
     let weak = ui.as_weak();
@@ -2157,6 +2372,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 *rename_plan.lock().unwrap() = None;
                 ui.set_rename_rows(ModelRc::new(VecModel::from(Vec::<RenameRow>::new())));
+                ui.set_rename_old_width(0.0);
+                ui.set_rename_new_width(0.0);
                 ui.set_rename_long_paths("无超长路径文件".into());
                 ui.set_rename_status("已清空预览。先预览，确认无误后再执行。".into());
             }
@@ -2520,7 +2737,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // ===== ⑦ 文件名删除 =====
+    // ===== ⑦ 文件名处理（序号命名 + 删除/添加/替换） =====
 
     ui.on_edit_add_files({
         let weak = weak.clone();
@@ -2561,6 +2778,17 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_edit_execute({
         let weak = weak.clone();
         move || request_item_execute(&weak, ItemMode::Edit)
+    });
+
+    ui.on_edit_mode_changed({
+        let weak = weak.clone();
+        move |_| {
+            let Some(ui) = weak.upgrade() else { return; };
+            *edit_plan_slot().lock().unwrap() = None;
+            ui.set_edit_rows(empty_rows());
+            ui.set_edit_list_width(0.0);
+            set_item_status(&ui, ItemMode::Edit, "已切换处理模式，请重新预览。");
+        }
     });
 
     ui.on_edit_dirs_mode_changed({
@@ -2643,7 +2871,24 @@ fn main() -> Result<(), slint::PlatformError> {
 
 #[cfg(test)]
 mod tests {
-    use super::wrap_dialog_message;
+    use super::{filter_item_paths, wrap_dialog_message};
+    use std::path::PathBuf;
+
+    #[test]
+    fn dirs_only_drop_ignores_files() {
+        let base = std::env::temp_dir().join("ft_filter_items_test");
+        let dir = base.join("folder");
+        let file = base.join("file.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let (kept, ignored) = filter_item_paths(vec![dir.clone(), file], true);
+        assert_eq!(kept, vec![dir]);
+        assert_eq!(ignored, 1);
+        let (kept_all, ignored_all) = filter_item_paths(vec![PathBuf::from(&base)], false);
+        assert_eq!(kept_all.len(), 1);
+        assert_eq!(ignored_all, 0);
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[test]
     fn dialog_message_breaks_long_paths_without_losing_text() {

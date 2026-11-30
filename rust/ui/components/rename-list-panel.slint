@@ -1,0 +1,64 @@
+import { Theme } from "../theme.slint";
+import { RenameRow } from "../models.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// 新旧文件名对照列表：纵向滚动 + 横向按内容宽度滚动。
+/// 02/06/07 共用，保证三处视图行为一致。
+export component RenameListPanel inherits Rectangle {
+    in property <string> title: "";
+    in property <[RenameRow]> rows: [];
+    in property <bool> use-new: false;
+    in property <length> content-width: 900px;
+    in property <length> row-height: 24px;
+
+    border-radius: Theme.radius-panel;
+    border-width: 1px;
+    border-color: Theme.line-soft;
+    background: Theme.surface-subtle;
+    clip: true;
+
+    VerticalLayout {
+        HorizontalLayout {
+            height: 28px;
+            padding-left: 10px;
+
+            Text {
+                text: root.title;
+                font-size: 14.5px;
+                font-weight: 600;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.line-soft;
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: max(self.width, root.content-width);
+            content-height: max(self.height, root.rows.length * root.row-height);
+
+            VerticalLayout {
+                width: root.content-width;
+
+                for row[index] in root.rows : Rectangle {
+                    height: root.row-height;
+                    background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
+
+                    Text {
+                        x: 10px;
+                        width: root.content-width - 20px;
+                        text: root.use-new ? row.new : row.old;
+                        font-size: 14.5px;
+                        color: Theme.text-2;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

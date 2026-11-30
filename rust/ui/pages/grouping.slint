@@ -6,6 +6,7 @@ import { NumberField } from "../components/number-field.slint";
 import { TextField } from "../components/text-field.slint";
 import { Checkbox } from "../components/checkbox.slint";
 import { SelectField } from "../components/select-field.slint";
+import { EditableCombo } from "../components/editable-combo.slint";
 import { LogPanel } from "../components/log-panel.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
 
@@ -111,7 +112,6 @@ export component GroupingPage inherits Rectangle {
                 }
 
                 PathRow {
-                    horizontal-stretch: 1;
                     text <=> root.source-text;
                     placeholder: "选择要分组的文件夹";
                     browse => {
@@ -135,52 +135,38 @@ export component GroupingPage inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                if root.mode-index == 0 : TextField {
-                    width: 220px;
+                if root.mode-index == 0 : EditableCombo {
+                    width: 260px;
                     text <=> root.suffix-count;
                     placeholder: "* 或 jpg";
+                    options: [".jpg", ".png", ".gif", ".mp4", ".txt", "*"];
                     edited(value) => {
                         root.suffix-changed(value);
                     }
+                    selected(value) => {
+                        root.set-suffix(value);
+                    }
                 }
 
-                if root.mode-index == 1 : TextField {
-                    width: 220px;
+                if root.mode-index == 1 : EditableCombo {
+                    width: 260px;
                     text <=> root.suffix-ym;
                     placeholder: "* 或 jpg";
+                    options: [".jpg", ".png", ".gif", ".mp4", ".txt", "*"];
+                    selected(value) => {
+                        root.set-suffix(value);
+                    }
                 }
 
                 Text {
                     horizontal-stretch: 1;
                     text: root.mode-index == 0
-                        ? "任意后缀可直接输入；* = 所有文件（不限后缀）"
+                        ? "可直接输入，点右侧箭头选常用后缀；* = 所有文件"
                         : "默认 * = 所有文件；也可限定 .jpg / .mp4 等";
                     font-size: 14.5px;
                     color: Theme.faint;
                     vertical-alignment: center;
                     overflow: elide;
-                }
-            }
-
-            HorizontalLayout {
-                height: 30px;
-                spacing: 6px;
-                padding-left: Theme.label-column + 12px;
-
-                Text {
-                    text: "快选：";
-                    font-size: 14.5px;
-                    color: Theme.faint;
-                    vertical-alignment: center;
-                }
-
-                for item in [".jpg", ".png", ".gif", ".mp4", ".txt", "*"] : AppButton {
-                    label: item;
-                    kind: item == (root.mode-index == 0 ? root.suffix-count : root.suffix-ym)
-                        ? ButtonKind.primary : ButtonKind.ghost;
-                    clicked => {
-                        root.set-suffix(item);
-                    }
                 }
             }
 

@@ -1,7 +1,7 @@
 import { Theme } from "../theme.slint";
-import { ListView } from "std-widgets.slint";
 import { RenameRow, LogLine } from "../models.slint";
 import { PageHeader } from "../components/page-header.slint";
+import { RenameListPanel } from "../components/rename-list-panel.slint";
 import { Checkbox } from "../components/checkbox.slint";
 import { Segmented } from "../components/segmented.slint";
 import { NumberField } from "../components/number-field.slint";
@@ -16,6 +16,7 @@ export component SeqRenamePage inherits Rectangle {
     in-out property <int> start-number: 1;
     in-out property <int> item-count: 0;
     in-out property <[RenameRow]> rows: [];
+    in-out property <length> list-width: 0px;
     in-out property <[LogLine]> logs: [];
     in-out property <string> status-note: "先添加文件/文件夹并预览，确认无误后再执行；操作前请备份。";
     in-out property <bool> running: false;
@@ -216,98 +217,20 @@ export component SeqRenamePage inherits Rectangle {
                 min-height: 200px;
                 spacing: 8px;
 
-                Rectangle {
-                    width: 58%;
-                    border-radius: Theme.radius-panel;
-                    border-width: 1px;
-                    border-color: Theme.line-soft;
-                    background: Theme.surface-subtle;
-                    clip: true;
-
-                    VerticalLayout {
-                        HorizontalLayout {
-                            height: 28px;
-                            padding-left: 10px;
-
-                            Text {
-                                text: "原文件（完整路径）";
-                                font-size: 14.5px;
-                                font-weight: 600;
-                                color: Theme.muted;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        Rectangle {
-                            height: 1px;
-                            background: Theme.line-soft;
-                        }
-
-                        ListView {
-                            vertical-stretch: 1;
-                            for row[index] in root.rows : Rectangle {
-                                height: 24px;
-                                background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
-
-                                Text {
-                                    x: 10px;
-                                    width: parent.width - 18px;
-                                    text: row.old;
-                                    font-size: 14.5px;
-                                    color: Theme.text-2;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                            }
-                        }
-                    }
+                RenameListPanel {
+                    horizontal-stretch: 1;
+                    title: "原文件（完整路径）";
+                    rows: root.rows;
+                    use-new: false;
+                    content-width: root.list-width;
                 }
 
-                Rectangle {
+                RenameListPanel {
                     horizontal-stretch: 1;
-                    border-radius: Theme.radius-panel;
-                    border-width: 1px;
-                    border-color: Theme.line-soft;
-                    background: Theme.surface-subtle;
-                    clip: true;
-
-                    VerticalLayout {
-                        HorizontalLayout {
-                            height: 28px;
-                            padding-left: 10px;
-
-                            Text {
-                                text: "重命名后（新文件名）";
-                                font-size: 14.5px;
-                                font-weight: 600;
-                                color: Theme.muted;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        Rectangle {
-                            height: 1px;
-                            background: Theme.line-soft;
-                        }
-
-                        ListView {
-                            vertical-stretch: 1;
-                            for row[index] in root.rows : Rectangle {
-                                height: 24px;
-                                background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
-
-                                Text {
-                                    x: 10px;
-                                    width: parent.width - 18px;
-                                    text: row.new;
-                                    font-size: 14.5px;
-                                    color: Theme.text-2;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                            }
-                        }
-                    }
+                    title: "重命名后（完整路径）";
+                    rows: root.rows;
+                    use-new: true;
+                    content-width: root.list-width;
                 }
             }
 

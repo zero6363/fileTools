@@ -81,7 +81,6 @@ export component VideoMergePage inherits Rectangle {
                 }
 
                 PathRow {
-                    horizontal-stretch: 1;
                     text <=> root.source-text;
                     placeholder: "选择或粘贴视频所在目录";
                     browse-label: "浏览...";
@@ -107,7 +106,6 @@ export component VideoMergePage inherits Rectangle {
                 }
 
                 PathRow {
-                    horizontal-stretch: 1;
                     text <=> root.output-text;
                     placeholder: "留空 = 输出到源目录";
                     browse-label: "浏览...";
@@ -178,7 +176,6 @@ export component VideoMergePage inherits Rectangle {
                 }
 
                 PathRow {
-                    horizontal-stretch: 1;
                     text <=> root.move-dir;
                     placeholder: "留空 = 各视频所在目录\\已合并";
                     browse-label: "浏览...";

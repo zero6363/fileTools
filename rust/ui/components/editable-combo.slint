@@ -1,0 +1,65 @@
+import { Theme } from "../theme.slint";
+import { ComboBox } from "std-widgets.slint";
+
+/// 可直接输入的“下拉框”：底层用标准 ComboBox 提供下拉候选，
+/// 左侧覆盖一个无边框输入框，既保留箭头下拉，又允许直接输入自定义值。
+export component EditableCombo inherits Rectangle {
+    in-out property <string> text: "";
+    in property <[string]> options: [];
+    in property <string> placeholder: "";
+    callback edited(string);
+    callback selected(string);
+
+    height: Theme.control-height;
+    background: transparent;
+
+    ComboBox {
+        width: parent.width;
+        height: parent.height;
+        model: root.options;
+        current-index: 0;
+        selected(value) => {
+            root.text = value;
+            root.edited(value);
+            root.selected(value);
+        }
+    }
+
+    // 覆盖 ComboBox 的文字区域，只留右侧箭头给下拉使用。
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width - 38px;
+        height: parent.height;
+        border-radius: Theme.radius-control;
+        border-width: 1px;
+        border-color: input.has-focus ? Theme.accent : Theme.field-border;
+        background: Theme.white;
+
+        Text {
+            visible: root.text == "";
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            text: root.placeholder;
+            font-size: Theme.font-control;
+            color: Theme.faint;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        input := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            text: root.text;
+            font-size: Theme.font-control;
+            color: Theme.ink;
+            vertical-alignment: center;
+            edited => {
+                root.text = input.text;
+                root.edited(input.text);
+            }
+        }
+    }
+}

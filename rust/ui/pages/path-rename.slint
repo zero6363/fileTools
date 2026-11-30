@@ -1,7 +1,8 @@
 import { Theme } from "../theme.slint";
 import { RenameRow } from "../models.slint";
-import { TextEdit, ScrollView } from "std-widgets.slint";
+import { TextEdit } from "std-widgets.slint";
 import { PageHeader } from "../components/page-header.slint";
+import { RenameListPanel } from "../components/rename-list-panel.slint";
 import { PathRow } from "../components/path-row.slint";
 import { Checkbox } from "../components/checkbox.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
@@ -11,6 +12,8 @@ export component PathRenamePage inherits Rectangle {
     in-out property <bool> recursive: true;
     in-out property <bool> use-root-name: true;
     in-out property <[RenameRow]> rows: [];
+    in-out property <length> old-list-width: 0px;
+    in-out property <length> new-list-width: 0px;
     in-out property <string> long-paths: "无超长路径文件";
     in-out property <string> status-note: "先预览，确认无误后再执行；操作前请备份文件。";
     in-out property <bool> running: false;
@@ -67,23 +70,15 @@ export component PathRenamePage inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                Rectangle {
-                    width: parent.width - Theme.label-column - 12px;
-                    height: 32px;
-                    background: transparent;
-
-                    PathRow {
-                        width: parent.width;
-                        height: parent.height;
-                        text <=> root.source-text;
-                        placeholder: "选择或粘贴要处理的文件夹";
-                        browse-label: "选择文件夹";
-                        browse => {
-                            root.browse();
-                        }
-                        paste => {
-                            root.paste();
-                        }
+                PathRow {
+                    text <=> root.source-text;
+                    placeholder: "选择或粘贴要处理的文件夹";
+                    browse-label: "选择文件夹";
+                    browse => {
+                        root.browse();
+                    }
+                    paste => {
+                        root.paste();
                     }
                 }
             }
@@ -142,108 +137,20 @@ export component PathRenamePage inherits Rectangle {
                 min-height: 190px;
                 spacing: 8px;
 
-                Rectangle {
+                RenameListPanel {
                     horizontal-stretch: 1;
-                    border-radius: Theme.radius-panel;
-                    border-width: 1px;
-                    border-color: Theme.line-soft;
-                    background: Theme.surface-subtle;
-                    clip: true;
-
-                    VerticalLayout {
-                        HorizontalLayout {
-                            height: 28px;
-                            padding-left: 10px;
-
-                            Text {
-                                text: "原文件(相对路径)";
-                                font-size: 14.5px;
-                                font-weight: 600;
-                                color: Theme.muted;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        Rectangle {
-                            height: 1px;
-                            background: Theme.line-soft;
-                        }
-
-                        ScrollView {
-                            vertical-stretch: 1;
-                            content-width: max(self.width, 900px);
-                            content-height: max(self.height, root.rows.length * 24px);
-
-                            old-list := VerticalLayout {
-                                width: 900px;
-
-                                for row[index] in root.rows : Rectangle {
-                                    height: 24px;
-                                    background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
-
-                                    old-text := Text {
-                                        x: 10px;
-                                        text: row.old;
-                                        font-size: 14.5px;
-                                        color: Theme.text-2;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    title: "原文件(相对路径)";
+                    rows: root.rows;
+                    use-new: false;
+                    content-width: root.old-list-width;
                 }
 
-                Rectangle {
+                RenameListPanel {
                     horizontal-stretch: 1;
-                    border-radius: Theme.radius-panel;
-                    border-width: 1px;
-                    border-color: Theme.line-soft;
-                    background: Theme.surface-subtle;
-                    clip: true;
-
-                    VerticalLayout {
-                        HorizontalLayout {
-                            height: 28px;
-                            padding-left: 10px;
-
-                            Text {
-                                text: "重命名后(相对路径)";
-                                font-size: 14.5px;
-                                font-weight: 600;
-                                color: Theme.muted;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        Rectangle {
-                            height: 1px;
-                            background: Theme.line-soft;
-                        }
-
-                        ScrollView {
-                            vertical-stretch: 1;
-                            content-width: max(self.width, 900px);
-                            content-height: max(self.height, root.rows.length * 24px);
-
-                            new-list := VerticalLayout {
-                                width: 900px;
-
-                                for row[index] in root.rows : Rectangle {
-                                    height: 24px;
-                                    background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
-
-                                    new-text := Text {
-                                        x: 10px;
-                                        text: row.new;
-                                        font-size: 14.5px;
-                                        color: Theme.text-2;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    title: "重命名后(相对路径)";
+                    rows: root.rows;
+                    use-new: true;
+                    content-width: root.new-list-width;
                 }
             }
 

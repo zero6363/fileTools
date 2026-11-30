@@ -13,9 +13,9 @@ export component PathRow inherits HorizontalLayout {
     spacing: 8px;
 
     TextField {
+        width: Theme.path-field-width;
         text <=> root.text;
         placeholder: root.placeholder;
-        horizontal-stretch: 1;
         edited(value) => {
             root.edited(value);
         }

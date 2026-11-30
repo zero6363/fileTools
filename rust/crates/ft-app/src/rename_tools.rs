@@ -1,4 +1,4 @@
-//! ⑥ 序号重命名 / ⑦ 文件名删除（三模式）的计划生成。
+//! ⑥ 序号重命名 / ⑦ 文件名处理（序号命名 + 删除/添加/替换）的计划生成。
 //!
 //! 与 Python 的 `build_seq_plan` / `build_trim_plan` / `build_add_plan` /
 //! `build_replace_plan` 一一对应；执行统一走 `fsops::apply_two_phase`。

@@ -59,6 +59,8 @@ export component AppWindow inherits Window {
     in-out property <bool> rename-recursive: true;
     in-out property <bool> rename-root-name: true;
     in-out property <[RenameRow]> rename-rows: [];
+    in-out property <length> rename-old-width: 0px;
+    in-out property <length> rename-new-width: 0px;
     in-out property <string> rename-long-paths: "无超长路径文件";
     in-out property <string> rename-status: "先预览，确认无误后再执行；操作前请备份文件。";
     in-out property <bool> rename-running: false;
@@ -146,6 +148,7 @@ export component AppWindow inherits Window {
     in-out property <int> seq-start: 1;
     in-out property <int> seq-count: 0;
     in-out property <[RenameRow]> seq-rows: [];
+    in-out property <length> seq-list-width: 0px;
     in-out property <[LogLine]> seq-logs: [];
     in-out property <string> seq-status: "先添加文件/文件夹并预览，确认无误后再执行；操作前请备份。";
     in-out property <bool> seq-running: false;
@@ -159,10 +162,13 @@ export component AppWindow inherits Window {
     callback seq-files-dropped([string]);
     pure callback seq-dropped-files(data-transfer) -> [string];
 
-    // ⑦ 文件名删除
+    // ⑦ 文件名处理
     in-out property <bool> edit-recursive: true;
     in-out property <bool> edit-dirs-only: false;
-    in-out property <int> edit-mode: 0;
+    in-out property <int> edit-mode: 1;
+    in-out property <int> edit-seq-mode: 0;
+    in-out property <int> edit-seq-width: 3;
+    in-out property <int> edit-seq-start: 1;
     in-out property <int> edit-start: 1;
     in-out property <int> edit-count: 1;
     in-out property <bool> edit-from-end: false;
@@ -173,6 +179,7 @@ export component AppWindow inherits Window {
     in-out property <bool> edit-include-ext: false;
     in-out property <int> edit-total: 0;
     in-out property <[RenameRow]> edit-rows: [];
+    in-out property <length> edit-list-width: 0px;
     in-out property <[LogLine]> edit-logs: [];
     in-out property <string> edit-status: "先添加文件/文件夹并预览，确认无误后再执行；操作前请备份。";
     in-out property <bool> edit-running: false;
@@ -182,6 +189,7 @@ export component AppWindow inherits Window {
     callback edit-clear();
     callback edit-preview();
     callback edit-execute();
+    callback edit-mode-changed(int);
     callback edit-dirs-mode-changed(bool);
     callback edit-files-dropped([string]);
     pure callback edit-dropped-files(data-transfer) -> [string];
@@ -193,7 +201,7 @@ export component AppWindow inherits Window {
         { num: "04", label: "删除空文件夹", page: 3 },
         { num: "05", label: "实况图分组", page: 4 },
         { num: "06", label: "序号重命名", page: 5 },
-        { num: "07", label: "文件名删除", page: 6 },
+        { num: "07", label: "文件名处理", page: 6 },
     ];
 
     property <[NavEntry]> media: [
@@ -230,7 +238,7 @@ export component AppWindow inherits Window {
         "删除空文件夹",
         "实况图分组",
         "序号重命名",
-        "文件名删除",
+        "文件名处理",
         "视频常用压制",
         "视频合并",
         "视频横竖屏识别",
@@ -439,6 +447,8 @@ export component AppWindow inherits Window {
                 recursive <=> root.rename-recursive;
                 use-root-name <=> root.rename-root-name;
                 rows <=> root.rename-rows;
+                old-list-width <=> root.rename-old-width;
+                new-list-width <=> root.rename-new-width;
                 long-paths <=> root.rename-long-paths;
                 status-note <=> root.rename-status;
                 running <=> root.rename-running;
@@ -508,6 +518,7 @@ export component AppWindow inherits Window {
                 start-number <=> root.seq-start;
                 item-count: root.seq-count;
                 rows <=> root.seq-rows;
+                list-width <=> root.seq-list-width;
                 logs <=> root.seq-logs;
                 status-note <=> root.seq-status;
                 running <=> root.seq-running;
@@ -528,6 +539,9 @@ export component AppWindow inherits Window {
                 recursive <=> root.edit-recursive;
                 dirs-only <=> root.edit-dirs-only;
                 mode-index <=> root.edit-mode;
+                seq-mode-index <=> root.edit-seq-mode;
+                seq-width <=> root.edit-seq-width;
+                start-number <=> root.edit-seq-start;
                 start-pos <=> root.edit-start;
                 del-count <=> root.edit-count;
                 from-end <=> root.edit-from-end;
@@ -538,6 +552,7 @@ export component AppWindow inherits Window {
                 include-ext <=> root.edit-include-ext;
                 item-count: root.edit-total;
                 rows <=> root.edit-rows;
+                list-width <=> root.edit-list-width;
                 logs <=> root.edit-logs;
                 status-note <=> root.edit-status;
                 running <=> root.edit-running;
@@ -547,6 +562,7 @@ export component AppWindow inherits Window {
                 clear-list => { root.edit-clear(); }
                 preview => { root.edit-preview(); }
                 execute => { root.edit-execute(); }
+                mode-changed(index) => { root.edit-mode-changed(index); }
                 dirs-mode-changed(dirs) => { root.edit-dirs-mode-changed(dirs); }
                 files-dropped(paths) => { root.edit-files-dropped(paths); }
                 dropped-files(data) => { root.edit-dropped-files(data); }
