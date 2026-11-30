@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use grouping::{GroupMode, Options, SortKey};
 use rename_tools::{SeqMode, TrimMode, TrimOptions};
 use slint::{Model, ModelRc, VecModel};
+#[cfg(target_os = "windows")]
+use slint::winit_030::{WinitWindowAccessor, winit::event::WindowEvent};
 
 slint::include_modules!();
 
@@ -82,8 +84,8 @@ enum PendingAction {
     Rename(rename::Plan),
     /// ⑥⑦ 的改名计划：确认后两阶段执行
     RenameTool(rename_tools::Plan),
-    /// ⑥⑦ 列表模式已生成预览，确认后执行
-    ItemPlan(ItemMode),
+    /// ⑦ 列表模式已生成预览，确认后执行
+    ItemPlan,
     /// ⑨ 磁盘空间不足时确认后合并
     MergeRun(Box<MergeRun>),
 }
@@ -761,47 +763,17 @@ fn execute_tool_plan(weak: &slint::Weak<AppWindow>, plan: rename_tools::Plan) {
     });
 }
 
-// ===== ⑥ 序号重命名 / ⑦ 文件名处理：文件列表模式 =====
+// ===== ⑦ 文件名处理（序号命名 + 删除 / 添加 / 替换）：文件列表模式 =====
 
-static SEQ_ITEMS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static EDIT_ITEMS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
-static SEQ_PLAN: OnceLock<Mutex<Option<rename_tools::Plan>>> = OnceLock::new();
 static EDIT_PLAN: OnceLock<Mutex<Option<rename_tools::Plan>>> = OnceLock::new();
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ItemMode {
-    Seq,
-    Edit,
-}
-
-fn seq_items() -> &'static Mutex<Vec<PathBuf>> {
-    SEQ_ITEMS.get_or_init(|| Mutex::new(Vec::new()))
-}
 
 fn edit_items() -> &'static Mutex<Vec<PathBuf>> {
     EDIT_ITEMS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn seq_plan_slot() -> &'static Mutex<Option<rename_tools::Plan>> {
-    SEQ_PLAN.get_or_init(|| Mutex::new(None))
-}
-
 fn edit_plan_slot() -> &'static Mutex<Option<rename_tools::Plan>> {
     EDIT_PLAN.get_or_init(|| Mutex::new(None))
-}
-
-fn item_store(mode: ItemMode) -> &'static Mutex<Vec<PathBuf>> {
-    match mode {
-        ItemMode::Seq => seq_items(),
-        ItemMode::Edit => edit_items(),
-    }
-}
-
-fn item_plan_slot(mode: ItemMode) -> &'static Mutex<Option<rename_tools::Plan>> {
-    match mode {
-        ItemMode::Seq => seq_plan_slot(),
-        ItemMode::Edit => edit_plan_slot(),
-    }
 }
 
 fn empty_rows() -> ModelRc<RenameRow> {
@@ -814,7 +786,6 @@ fn empty_logs() -> ModelRc<LogLine> {
 
 fn push_item_log(
     weak: &slint::Weak<AppWindow>,
-    mode: ItemMode,
     message: impl Into<slint::SharedString>,
     level: i32,
 ) {
@@ -823,10 +794,7 @@ fn push_item_log(
     let message = message.into();
     let _ = slint::invoke_from_event_loop(move || {
         let Some(ui) = weak.upgrade() else { return; };
-        let mut lines: Vec<LogLine> = match mode {
-            ItemMode::Seq => ui.get_seq_logs().iter().collect(),
-            ItemMode::Edit => ui.get_edit_logs().iter().collect(),
-        };
+        let mut lines: Vec<LogLine> = ui.get_edit_logs().iter().collect();
         lines.push(LogLine {
             time: time.into(),
             message,
@@ -835,11 +803,7 @@ fn push_item_log(
         if lines.len() > 300 {
             lines.drain(0..lines.len() - 300);
         }
-        let model = ModelRc::new(VecModel::from(lines));
-        match mode {
-            ItemMode::Seq => ui.set_seq_logs(model),
-            ItemMode::Edit => ui.set_edit_logs(model),
-        }
+        ui.set_edit_logs(ModelRc::new(VecModel::from(lines)));
     });
 }
 
@@ -891,7 +855,6 @@ fn edit_job(
     if matches!(trim_mode, TrimMode::Add | TrimMode::Replace) && text.trim().is_empty() {
         set_item_status(
             ui,
-            ItemMode::Edit,
             if trim_mode == TrimMode::Add {
                 "请填写要添加的文字。"
             } else {
@@ -923,11 +886,22 @@ fn item_rows(plan: &rename_tools::Plan, limit: usize) -> Vec<RenameRow> {
         .collect()
 }
 
-fn set_item_status(ui: &AppWindow, mode: ItemMode, text: impl Into<slint::SharedString>) {
-    match mode {
-        ItemMode::Seq => ui.set_seq_status(text.into()),
-        ItemMode::Edit => ui.set_edit_status(text.into()),
-    }
+fn set_item_status(ui: &AppWindow, text: impl Into<slint::SharedString>) {
+    ui.set_edit_status(text.into());
+}
+
+/// 把待处理项同步到页面列表（完整路径，宽度按内容撑开以支持横向滚动）。
+fn refresh_item_list(ui: &AppWindow, items: &[PathBuf]) {
+    let rows: Vec<RenameRow> = items
+        .iter()
+        .map(|path| RenameRow {
+            old: path.to_string_lossy().to_string().into(),
+            new: "".into(),
+        })
+        .collect();
+    let width = rename_rows_width(&rows, false);
+    ui.set_edit_items(ModelRc::new(VecModel::from(rows)));
+    ui.set_edit_items_width(width);
 }
 
 /// 添加路径到列表（去重 + 自然排序），并作废旧预览。
@@ -947,21 +921,18 @@ fn filter_item_paths(paths: Vec<PathBuf>, dirs_only: bool) -> (Vec<PathBuf>, usi
     (kept, ignored)
 }
 
-fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>, mode: ItemMode) {
+fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
     let dirs_only = weak
         .upgrade()
-        .map(|ui| match mode {
-            ItemMode::Seq => ui.get_seq_dirs_only(),
-            ItemMode::Edit => ui.get_edit_dirs_only(),
-        })
+        .map(|ui| ui.get_edit_dirs_only())
         .unwrap_or(false);
     let (paths, ignored_files) = filter_item_paths(paths, dirs_only);
     let mut added = 0usize;
-    let total = {
-        let mut items = item_store(mode).lock().unwrap();
+    let (total, staged) = {
+        let mut items = edit_items().lock().unwrap();
         for path in paths {
             if !items.contains(&path) {
                 items.push(path);
@@ -969,20 +940,15 @@ fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>, mode: Item
             }
         }
         items.sort_by(|a, b| fsops::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-        items.len()
+        (items.len(), items.clone())
     };
-    *item_plan_slot(mode).lock().unwrap() = None;
+    *edit_plan_slot().lock().unwrap() = None;
     let Some(ui) = weak.upgrade() else { return; };
-    match mode {
-        ItemMode::Seq => {
-            ui.set_seq_count(total as i32);
-            ui.set_seq_rows(empty_rows());
-        }
-        ItemMode::Edit => {
-            ui.set_edit_total(total as i32);
-            ui.set_edit_rows(empty_rows());
-        }
-    }
+    ui.set_edit_total(total as i32);
+    ui.set_edit_rows(empty_rows());
+    ui.set_edit_old_width(0.0);
+    ui.set_edit_new_width(0.0);
+    refresh_item_list(&ui, &staged);
     let ignored_note = if ignored_files > 0 {
         format!("；已忽略 {ignored_files} 个文件（仅处理文件夹）")
     } else {
@@ -990,67 +956,47 @@ fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>, mode: Item
     };
     set_item_status(
         &ui,
-        mode,
         format!("已添加 {added} 项，共 {total} 项{ignored_note}；点击“预览”生成改名清单。"),
     );
     push_item_log(
         weak,
-        mode,
         format!("添加 {added} 项（列表共 {total} 项）{ignored_note}"),
         0,
     );
 }
 
-fn clear_item_paths(weak: &slint::Weak<AppWindow>, mode: ItemMode) {
-    item_store(mode).lock().unwrap().clear();
-    *item_plan_slot(mode).lock().unwrap() = None;
+fn clear_item_paths(weak: &slint::Weak<AppWindow>) {
+    edit_items().lock().unwrap().clear();
+    *edit_plan_slot().lock().unwrap() = None;
     let Some(ui) = weak.upgrade() else { return; };
-    match mode {
-        ItemMode::Seq => {
-            ui.set_seq_count(0);
-            ui.set_seq_rows(empty_rows());
-            ui.set_seq_list_width(0.0);
-            ui.set_seq_logs(empty_logs());
-        }
-        ItemMode::Edit => {
-            ui.set_edit_total(0);
-            ui.set_edit_rows(empty_rows());
-            ui.set_edit_list_width(0.0);
-            ui.set_edit_logs(empty_logs());
-        }
-    }
-    set_item_status(&ui, mode, "已清空列表，重新添加文件或文件夹。");
+    ui.set_edit_total(0);
+    ui.set_edit_rows(empty_rows());
+    ui.set_edit_items(empty_rows());
+    ui.set_edit_items_width(0.0);
+    ui.set_edit_old_width(0.0);
+    ui.set_edit_new_width(0.0);
+    ui.set_edit_logs(empty_logs());
+    set_item_status(&ui, "已清空列表，重新添加文件或文件夹。");
 }
 
-fn item_dirs_mode(weak: &slint::Weak<AppWindow>, mode: ItemMode, dirs_only: bool) {
+fn item_dirs_mode(weak: &slint::Weak<AppWindow>, dirs_only: bool) {
     let Some(ui) = weak.upgrade() else { return; };
-    match mode {
-        ItemMode::Seq => ui.set_seq_dirs_only(dirs_only),
-        ItemMode::Edit => ui.set_edit_dirs_only(dirs_only),
-    }
-    *item_plan_slot(mode).lock().unwrap() = None;
-    let total = {
-        let mut items = item_store(mode).lock().unwrap();
+    ui.set_edit_dirs_only(dirs_only);
+    *edit_plan_slot().lock().unwrap() = None;
+    let (total, staged) = {
+        let mut items = edit_items().lock().unwrap();
         if dirs_only {
             items.retain(|path| path.is_dir());
         }
-        items.len()
+        (items.len(), items.clone())
     };
-    match mode {
-        ItemMode::Seq => {
-            ui.set_seq_count(total as i32);
-            ui.set_seq_rows(empty_rows());
-            ui.set_seq_list_width(0.0);
-        }
-        ItemMode::Edit => {
-            ui.set_edit_total(total as i32);
-            ui.set_edit_rows(empty_rows());
-            ui.set_edit_list_width(0.0);
-        }
-    }
+    ui.set_edit_total(total as i32);
+    ui.set_edit_rows(empty_rows());
+    ui.set_edit_old_width(0.0);
+    ui.set_edit_new_width(0.0);
+    refresh_item_list(&ui, &staged);
     set_item_status(
         &ui,
-        mode,
         if dirs_only {
             "已切换为“仅处理文件夹”：拖入的文件会被忽略，只处理文件夹本身及其直接子文件夹。"
         } else {
@@ -1059,51 +1005,25 @@ fn item_dirs_mode(weak: &slint::Weak<AppWindow>, mode: ItemMode, dirs_only: bool
     );
 }
 
-fn preview_items(weak: &slint::Weak<AppWindow>, mode: ItemMode) {
+fn preview_items(weak: &slint::Weak<AppWindow>) {
     let Some(ui) = weak.upgrade() else { return; };
-    let running = match mode {
-        ItemMode::Seq => ui.get_seq_running(),
-        ItemMode::Edit => ui.get_edit_running(),
-    };
-    if running {
+    if ui.get_edit_running() {
         return;
     }
-    let raw = item_store(mode).lock().unwrap().clone();
+    let raw = edit_items().lock().unwrap().clone();
     if raw.is_empty() {
-        set_item_status(&ui, mode, "请先添加文件或文件夹。");
+        set_item_status(&ui, "请先添加文件或文件夹。");
         return;
     }
-    let dirs_only = match mode {
-        ItemMode::Seq => ui.get_seq_dirs_only(),
-        ItemMode::Edit => ui.get_edit_dirs_only(),
-    };
-    let recursive = match mode {
-        ItemMode::Seq => ui.get_seq_recursive(),
-        ItemMode::Edit => ui.get_edit_recursive(),
-    };
-
-    let job = match mode {
-        ItemMode::Seq => {
-            let seq_mode = if ui.get_seq_mode() == 1 {
-                SeqMode::Prefix
-            } else {
-                SeqMode::All
-            };
-            let width = ui.get_seq_width().clamp(1, 10) as usize;
-            let start = ui.get_seq_start().max(1) as i64;
-            Some((seq_mode, width, start, TrimMode::Delete, TrimOptions::default()))
-        }
-        ItemMode::Edit => edit_job(&ui),
-    };
-    let Some((seq_mode, width, start, trim_mode, options)) = job else {
+    let dirs_only = ui.get_edit_dirs_only();
+    let recursive = ui.get_edit_recursive();
+    let seq_mode_ui = ui.get_edit_mode() == 0;
+    let Some((seq_mode, width, start, trim_mode, options)) = edit_job(&ui) else {
         return;
     };
 
-    match mode {
-        ItemMode::Seq => ui.set_seq_running(true),
-        ItemMode::Edit => ui.set_edit_running(true),
-    }
-    set_item_status(&ui, mode, "正在生成预览，请稍候…");
+    ui.set_edit_running(true);
+    set_item_status(&ui, "正在生成预览，请稍候…");
 
     let worker = weak.clone();
     std::thread::spawn(move || {
@@ -1112,108 +1032,93 @@ fn preview_items(weak: &slint::Weak<AppWindow>, mode: ItemMode) {
         } else {
             rename_tools::collect_files(&raw, recursive)
         };
-        let plan = match mode {
-            ItemMode::Seq => rename_tools::plan_seq_items(&items, seq_mode, width, start),
-            ItemMode::Edit => rename_tools::plan_trim_items(&items, trim_mode, &options),
+        let plan = if seq_mode_ui {
+            rename_tools::plan_seq_items(&items, seq_mode, width, start)
+        } else {
+            rename_tools::plan_trim_items(&items, trim_mode, &options)
         };
         let rows = item_rows(&plan, 5000);
-        let list_width = rename_rows_width(&rows, false).max(rename_rows_width(&rows, true));
+        let old_width = rename_rows_width(&rows, false);
+        let new_width = rename_rows_width(&rows, true);
         let count = plan.changes.len();
         let skipped = plan.skipped.len();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = worker.upgrade() else { return; };
-            match mode {
-                ItemMode::Seq => {
-                    ui.set_seq_running(false);
-                    ui.set_seq_list_width(list_width);
-                    ui.set_seq_rows(ModelRc::new(VecModel::from(rows)));
-                }
-                ItemMode::Edit => {
-                    ui.set_edit_running(false);
-                    ui.set_edit_list_width(list_width);
-                    ui.set_edit_rows(ModelRc::new(VecModel::from(rows)));
-                }
-            }
-            *item_plan_slot(mode).lock().unwrap() = Some(plan);
+            ui.set_edit_running(false);
+            ui.set_edit_old_width(old_width);
+            ui.set_edit_new_width(new_width);
+            ui.set_edit_rows(ModelRc::new(VecModel::from(rows)));
+            *edit_plan_slot().lock().unwrap() = Some(plan);
             set_item_status(
                 &ui,
-                mode,
                 format!("预览完成：待改名 {count} 个，跳过 {skipped} 个；确认后执行。"),
             );
         });
     });
 }
 
-fn request_item_execute(weak: &slint::Weak<AppWindow>, mode: ItemMode) {
+fn request_item_execute(weak: &slint::Weak<AppWindow>) {
     let Some(ui) = weak.upgrade() else { return; };
-    let stats = item_plan_slot(mode)
+    let stats = edit_plan_slot()
         .lock()
         .unwrap()
         .as_ref()
         .map(|plan| (plan.changes.len(), plan.skipped.len()));
     let Some((count, skipped)) = stats else {
-        set_item_status(&ui, mode, "请先预览，确认清单后再执行。");
+        set_item_status(&ui, "请先预览，确认清单后再执行。");
         return;
     };
     if count == 0 {
-        set_item_status(&ui, mode, "没有需要处理的项。");
+        set_item_status(&ui, "没有需要处理的项。");
         return;
     }
     let message = format!(
         "待改名 {count} 个，跳过 {skipped} 个。\n\n操作不可自动恢复，建议先备份。"
     );
-    *pending_slot().lock().unwrap() = Some(PendingAction::ItemPlan(mode));
+    *pending_slot().lock().unwrap() = Some(PendingAction::ItemPlan);
     post_dialog(DialogKind::Confirm, "确认执行重命名", &message, true, "确认执行");
 }
 
-fn run_item_plan(weak: &slint::Weak<AppWindow>, mode: ItemMode) {
-    let plan = item_plan_slot(mode).lock().unwrap().take();
+fn run_item_plan(weak: &slint::Weak<AppWindow>) {
+    let plan = edit_plan_slot().lock().unwrap().take();
     let Some(plan) = plan else {
         if let Some(ui) = weak.upgrade() {
-            set_item_status(&ui, mode, "请先预览，确认清单后再执行。");
+            set_item_status(&ui, "请先预览，确认清单后再执行。");
         }
         return;
     };
     if plan.changes.is_empty() {
         if let Some(ui) = weak.upgrade() {
-            set_item_status(&ui, mode, "没有需要处理的项。");
+            set_item_status(&ui, "没有需要处理的项。");
         }
         return;
     }
     let Some(ui) = weak.upgrade() else { return; };
-    match mode {
-        ItemMode::Seq => ui.set_seq_running(true),
-        ItemMode::Edit => ui.set_edit_running(true),
-    }
-    set_item_status(&ui, mode, "正在执行重命名，请稍候…");
+    ui.set_edit_running(true);
+    set_item_status(&ui, "正在执行重命名，请稍候…");
     drop(ui);
 
     let worker = weak.clone();
     std::thread::spawn(move || {
         let logger = worker.clone();
-        let mut log = move |message: String| push_item_log(&logger, mode, message, 0);
+        let mut log = move |message: String| push_item_log(&logger, message, 0);
         let result = fsops::apply_two_phase(&plan.changes, &mut log);
         let status = format!(
             "完成：成功 {} 个，失败 {} 个，跳过 {} 个",
             result.success, result.failed, result.skipped
         );
-        item_store(mode).lock().unwrap().clear();
+        edit_items().lock().unwrap().clear();
         let worker = worker.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = worker.upgrade() {
-                match mode {
-                    ItemMode::Seq => {
-                        ui.set_seq_running(false);
-                        ui.set_seq_rows(empty_rows());
-                        ui.set_seq_count(0);
-                    }
-                    ItemMode::Edit => {
-                        ui.set_edit_running(false);
-                        ui.set_edit_rows(empty_rows());
-                        ui.set_edit_total(0);
-                    }
-                }
-                set_item_status(&ui, mode, status.clone());
+                ui.set_edit_running(false);
+                ui.set_edit_rows(empty_rows());
+                ui.set_edit_total(0);
+                ui.set_edit_items(empty_rows());
+                ui.set_edit_items_width(0.0);
+                ui.set_edit_old_width(0.0);
+                ui.set_edit_new_width(0.0);
+                set_item_status(&ui, status.clone());
                 show_info("执行完成", &status);
             }
         });
@@ -2212,6 +2117,24 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_current_page(page.clamp(0, 21));
     }
     restore_window_state(&ui);
+    // 资源管理器拖入文件：Slint 1.19 后端不转发 OS DroppedFile，
+    // 用官方 WinitWindowAccessor 在 winit 事件层拦截（见官方 issue #1967）。
+    #[cfg(target_os = "windows")]
+    {
+        let drop_weak = ui.as_weak();
+        ui.window().on_winit_window_event(move |_win, event| {
+            let WindowEvent::DroppedFile(path) = event else {
+                return slint::winit_030::EventResult::Propagate;
+            };
+            let Some(ui) = drop_weak.upgrade() else {
+                return slint::winit_030::EventResult::PreventDefault;
+            };
+            if ui.get_current_page() == 6 {
+                add_item_paths(&drop_weak, vec![path.clone()]);
+            }
+            slint::winit_030::EventResult::PreventDefault
+        });
+    }
     {
         let close_weak = ui.as_weak();
         ui.window().on_close_requested(move || {
@@ -2667,76 +2590,6 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // ===== ⑥ 序号重命名 =====
-
-    ui.on_seq_add_files({
-        let weak = weak.clone();
-        move || {
-            let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_seq_running() {
-                return;
-            }
-            if let Some(files) = rfd::FileDialog::new().set_title("添加文件").pick_files() {
-                add_item_paths(&weak, files, ItemMode::Seq);
-            }
-        }
-    });
-
-    ui.on_seq_add_folder({
-        let weak = weak.clone();
-        move || {
-            let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_seq_running() {
-                return;
-            }
-            if let Some(folders) = rfd::FileDialog::new().set_title("添加文件夹").pick_folders() {
-                add_item_paths(&weak, folders, ItemMode::Seq);
-            }
-        }
-    });
-
-    ui.on_seq_clear({
-        let weak = weak.clone();
-        move || clear_item_paths(&weak, ItemMode::Seq)
-    });
-
-    ui.on_seq_preview({
-        let weak = weak.clone();
-        move || preview_items(&weak, ItemMode::Seq)
-    });
-
-    ui.on_seq_execute({
-        let weak = weak.clone();
-        move || request_item_execute(&weak, ItemMode::Seq)
-    });
-
-    ui.on_seq_dirs_mode_changed({
-        let weak = weak.clone();
-        move |dirs| item_dirs_mode(&weak, ItemMode::Seq, dirs)
-    });
-
-    ui.on_seq_files_dropped({
-        let weak = weak.clone();
-        move |paths| {
-            let list: Vec<PathBuf> = paths.iter().map(|path| PathBuf::from(path.to_string())).collect();
-            add_item_paths(&weak, list, ItemMode::Seq);
-        }
-    });
-
-    ui.on_seq_dropped_files({
-        move |data| {
-            let mut out: Vec<slint::SharedString> = Vec::new();
-            if data.has_file_paths() {
-                if let Ok(paths) = data.file_paths() {
-                    for path in paths {
-                        out.push(path.to_string_lossy().to_string().into());
-                    }
-                }
-            }
-            ModelRc::new(VecModel::from(out))
-        }
-    });
-
     // ===== ⑦ 文件名处理（序号命名 + 删除/添加/替换） =====
 
     ui.on_edit_add_files({
@@ -2747,7 +2600,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             if let Some(files) = rfd::FileDialog::new().set_title("添加文件").pick_files() {
-                add_item_paths(&weak, files, ItemMode::Edit);
+                add_item_paths(&weak, files);
             }
         }
     });
@@ -2760,24 +2613,24 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             if let Some(folders) = rfd::FileDialog::new().set_title("添加文件夹").pick_folders() {
-                add_item_paths(&weak, folders, ItemMode::Edit);
+                add_item_paths(&weak, folders);
             }
         }
     });
 
     ui.on_edit_clear({
         let weak = weak.clone();
-        move || clear_item_paths(&weak, ItemMode::Edit)
+        move || clear_item_paths(&weak)
     });
 
     ui.on_edit_preview({
         let weak = weak.clone();
-        move || preview_items(&weak, ItemMode::Edit)
+        move || preview_items(&weak)
     });
 
     ui.on_edit_execute({
         let weak = weak.clone();
-        move || request_item_execute(&weak, ItemMode::Edit)
+        move || request_item_execute(&weak)
     });
 
     ui.on_edit_mode_changed({
@@ -2786,21 +2639,22 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = weak.upgrade() else { return; };
             *edit_plan_slot().lock().unwrap() = None;
             ui.set_edit_rows(empty_rows());
-            ui.set_edit_list_width(0.0);
-            set_item_status(&ui, ItemMode::Edit, "已切换处理模式，请重新预览。");
+            ui.set_edit_old_width(0.0);
+            ui.set_edit_new_width(0.0);
+            set_item_status(&ui, "已切换处理模式，请重新预览。");
         }
     });
 
     ui.on_edit_dirs_mode_changed({
         let weak = weak.clone();
-        move |dirs| item_dirs_mode(&weak, ItemMode::Edit, dirs)
+        move |dirs| item_dirs_mode(&weak, dirs)
     });
 
     ui.on_edit_files_dropped({
         let weak = weak.clone();
         move |paths| {
             let list: Vec<PathBuf> = paths.iter().map(|path| PathBuf::from(path.to_string())).collect();
-            add_item_paths(&weak, list, ItemMode::Edit);
+            add_item_paths(&weak, list);
         }
     });
 
@@ -2830,7 +2684,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 Some(PendingAction::Tool(request)) => begin_tool(&weak, request),
                 Some(PendingAction::Rename(plan)) => execute_rename_plan(&weak, plan),
                 Some(PendingAction::RenameTool(plan)) => execute_tool_plan(&weak, plan),
-                Some(PendingAction::ItemPlan(mode)) => run_item_plan(&weak, mode),
+                Some(PendingAction::ItemPlan) => run_item_plan(&weak),
                 Some(PendingAction::MergeRun(run)) => {
                     if let Some(ui) = weak.upgrade() {
                         ui.set_vm_running(true);
@@ -2858,7 +2712,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 Some(PendingAction::Rename(plan)) => {
                     *rename_plan.lock().unwrap() = Some(plan);
                 }
-                Some(PendingAction::RenameTool(_)) | Some(PendingAction::Tool(_)) | Some(PendingAction::Empty(_)) | Some(PendingAction::ItemPlan(_)) | Some(PendingAction::MergeRun(_)) | None => {}
+                Some(PendingAction::RenameTool(_)) | Some(PendingAction::Tool(_)) | Some(PendingAction::Empty(_)) | Some(PendingAction::ItemPlan) | Some(PendingAction::MergeRun(_)) | None => {}
             }
         }
     });

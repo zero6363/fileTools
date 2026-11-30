@@ -1,7 +1,8 @@
 import { Theme } from "../theme.slint";
 import { RenameRow, LogLine } from "../models.slint";
+import { ScrollView } from "std-widgets.slint";
 import { PageHeader } from "../components/page-header.slint";
-import { RenameListPanel } from "../components/rename-list-panel.slint";
+import { RenameListPanelWithBar, VerticalScrollBar } from "../components/rename-list-panel.slint";
 import { Checkbox } from "../components/checkbox.slint";
 import { Segmented } from "../components/segmented.slint";
 import { NumberField } from "../components/number-field.slint";
@@ -25,8 +26,11 @@ export component NameEditPage inherits Rectangle {
     in-out property <string> repl-text: "";
     in-out property <bool> include-ext: false;
     in-out property <int> item-count: 0;
+    in-out property <[RenameRow]> items: [];
+    in-out property <length> items-width: 0px;
     in-out property <[RenameRow]> rows: [];
-    in-out property <length> list-width: 0px;
+    in-out property <length> old-list-width: 0px;
+    in-out property <length> new-list-width: 0px;
     in-out property <[LogLine]> logs: [];
     in-out property <string> status-note: "先添加文件/文件夹并预览，确认无误后再执行；操作前请备份。";
     in-out property <bool> running: false;
@@ -61,16 +65,15 @@ export component NameEditPage inherits Rectangle {
         spacing: 0px;
 
         PageHeader {
-            title: "⑦ 文件名处理";
+            title: "⑥ 文件名处理";
             description: "";
         }
 
         Text {
-            height: 52px;
+            height: 38px;
             width: parent.width;
             text: "拖入文件/文件夹，按四种模式改写名称：序号命名、删除字符、添加文字、替换文字。\n"
-                + "默认只改主文件名、后缀位置不变；勾选「包括后缀名」则整个名称参与（可借此改扩展名）。\n"
-                + "执行采用两阶段重命名，目标同名时还原并跳过，绝不覆盖。";
+                + "默认只改主文件名、后缀位置不变；「仅处理文件夹」时忽略文件；两阶段执行，绝不覆盖同名文件。";
             font-size: 14.5px;
             color: Theme.muted;
             vertical-alignment: top;
@@ -81,336 +84,380 @@ export component NameEditPage inherits Rectangle {
             background: transparent;
         }
 
-        VerticalLayout {
-            width: min(900px, parent.width - 56px);
-            spacing: 8px;
+        // 整页内部上下滚动：待处理列表在上、预览结果在下，同页同时显示。
+        Rectangle {
+            vertical-stretch: 1;
 
-            HorizontalLayout {
-                height: 32px;
-                spacing: 8px;
+            page-sv := ScrollView {
+                width: parent.width;
+                height: parent.height;
+                vertical-scrollbar-policy: always-off;
 
-                AppButton {
-                    label: "添加文件";
-                    enabled: !root.running && !root.dirs-only;
-                    clicked => {
-                        root.add-files();
+                VerticalLayout {
+                    width: min(900px, parent.width - 24px);
+                    spacing: 5px;
+                    padding-bottom: 2px;
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 8px;
+
+                        AppButton {
+                            label: "添加文件";
+                            enabled: !root.running && !root.dirs-only;
+                            clicked => {
+                                root.add-files();
+                            }
+                        }
+
+                        AppButton {
+                            label: "添加文件夹";
+                            enabled: !root.running;
+                            clicked => {
+                                root.add-folder();
+                            }
+                        }
+
+                        AppButton {
+                            label: "清空列表";
+                            kind: ButtonKind.ghost;
+                            enabled: !root.running;
+                            clicked => {
+                                root.clear-list();
+                            }
+                        }
                     }
-                }
 
-                AppButton {
-                    label: "添加文件夹";
-                    enabled: !root.running;
-                    clicked => {
-                        root.add-folder();
+                    RenameListPanelWithBar {
+                        height: 190px;
+                        title: "待处理列表（完整路径）";
+                        rows: root.items;
+                        use-new: false;
+                        content-width: root.items-width;
+                        empty-text: "暂无项目：把文件或文件夹拖进窗口，或点上方「添加文件 / 添加文件夹」。";
                     }
-                }
 
-                AppButton {
-                    label: "清空列表";
-                    kind: ButtonKind.ghost;
-                    enabled: !root.running;
-                    clicked => {
-                        root.clear-list();
+                    HorizontalLayout {
+                        height: 24px;
+                        spacing: 24px;
+                        padding-left: 2px;
+
+                        Text {
+                            text: "共 \{root.item-count} 个" + (root.dirs-only ? "文件夹" : "文件");
+                            font-size: 14.5px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+
+                        Checkbox {
+                            label: "添加文件夹时遍历子目录";
+                            checked <=> root.recursive;
+                            enabled: !root.dirs-only;
+                        }
                     }
-                }
 
-                Text {
-                    horizontal-stretch: 1;
-                    text: "共 \{root.item-count} 个" + (root.dirs-only ? "文件夹" : "文件");
-                    font-size: 14.5px;
-                    color: Theme.muted;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
-                }
-            }
+                    HorizontalLayout {
+                        height: 30px;
+                        spacing: 12px;
 
-            HorizontalLayout {
-                height: 24px;
-                spacing: 24px;
-                padding-left: 2px;
+                        Text {
+                            width: Theme.label-column;
+                            text: "模式：";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
 
-                Checkbox {
-                    label: "添加文件夹时遍历子目录";
-                    checked <=> root.recursive;
-                    enabled: !root.dirs-only;
-                }
-            }
+                        Segmented {
+                            width: 452px;
+                            options: ["序号命名", "删除字符", "添加文字", "替换文字"];
+                            current-index <=> root.mode-index;
+                            changed(index) => {
+                                root.mode-changed(index);
+                            }
+                        }
 
-            HorizontalLayout {
-                height: 30px;
-                spacing: 12px;
-
-                Text {
-                    width: Theme.label-column;
-                    text: "模式：";
-                    font-size: 15.5px;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                }
-
-                Segmented {
-                    width: 452px;
-                    options: ["序号命名", "删除字符", "添加文字", "替换文字"];
-                    current-index <=> root.mode-index;
-                    changed(index) => {
-                        root.mode-changed(index);
+                        Checkbox {
+                            label: "仅处理文件夹";
+                            checked <=> root.dirs-only;
+                            toggled(value) => {
+                                root.dirs-mode-changed(value);
+                            }
+                        }
                     }
-                }
 
-                Checkbox {
-                    label: "仅处理文件夹";
-                    checked <=> root.dirs-only;
-                    toggled(value) => {
-                        root.dirs-mode-changed(value);
+                    // 序号命名参数（集成原 06 序号重命名）
+                    if root.mode-index == 0 : HorizontalLayout {
+                        height: 32px;
+                        spacing: 8px;
+                        padding-left: 2px;
+
+                        Text {
+                            width: Theme.label-column;
+                            text: "序号模式：";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+
+                        Segmented {
+                            width: 252px;
+                            options: ["全部改为序号", "添加序号到前面"];
+                            current-index <=> root.seq-mode-index;
+                        }
+
+                        Text {
+                            width: Theme.label-column;
+                            text: "序号位数：";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+
+                        NumberField {
+                            width: 112px;
+                            value <=> root.seq-width;
+                            minimum: 1;
+                            maximum: 10;
+                        }
+
+                        Text {
+                            width: Theme.label-column;
+                            text: "起始序号：";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+
+                        NumberField {
+                            width: 132px;
+                            value <=> root.start-number;
+                            minimum: 1;
+                            maximum: 99999999;
+                        }
                     }
-                }
-            }
 
-            // 序号命名参数（集成原 06 序号重命名）
-            if root.mode-index == 0 : HorizontalLayout {
-                height: 32px;
-                spacing: 8px;
-                padding-left: 2px;
+                    // 删除字符参数
+                    if root.mode-index == 1 : HorizontalLayout {
+                        height: 32px;
+                        spacing: 8px;
+                        padding-left: 2px;
 
-                Text {
-                    width: Theme.label-column;
-                    text: "序号模式：";
-                    font-size: 15.5px;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                }
+                        Text {
+                            width: 112px;
+                            text: "从第几位开始：";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
 
-                Segmented {
-                    width: 252px;
-                    options: ["全部改为序号", "添加序号到前面"];
-                    current-index <=> root.seq-mode-index;
-                }
+                        NumberField {
+                            width: 112px;
+                            value <=> root.start-pos;
+                            minimum: 1;
+                            maximum: 999;
+                        }
 
-                Text {
-                    width: Theme.label-column;
-                    text: "序号位数：";
-                    font-size: 15.5px;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                    horizontal-alignment: right;
-                }
+                        Text {
+                            width: 96px;
+                            text: "删除几个字：";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
 
-                NumberField {
-                    width: 112px;
-                    value <=> root.seq-width;
-                    minimum: 1;
-                    maximum: 10;
-                }
+                        NumberField {
+                            width: 112px;
+                            value <=> root.del-count;
+                            minimum: 0;
+                            maximum: 999;
+                        }
 
-                Text {
-                    width: Theme.label-column;
-                    text: "起始序号：";
-                    font-size: 15.5px;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                    horizontal-alignment: right;
-                }
-
-                NumberField {
-                    width: 132px;
-                    value <=> root.start-number;
-                    minimum: 1;
-                    maximum: 99999999;
-                }
-            }
-
-            // 删除字符参数
-            if root.mode-index == 1 : HorizontalLayout {
-                height: 32px;
-                spacing: 8px;
-                padding-left: 2px;
-
-                Text {
-                    width: 112px;
-                    text: "从第几位开始：";
-                    font-size: 15.5px;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                }
-
-                NumberField {
-                    width: 112px;
-                    value <=> root.start-pos;
-                    minimum: 1;
-                    maximum: 999;
-                }
-
-                Text {
-                    width: 96px;
-                    text: "删除几个字：";
-                    font-size: 15.5px;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                }
-
-                NumberField {
-                    width: 112px;
-                    value <=> root.del-count;
-                    minimum: 0;
-                    maximum: 999;
-                }
-
-                Segmented {
-                    width: 132px;
-                    options: ["从前", "从后"];
-                    current-index: root.from-end ? 1 : 0;
-                    changed(index) => {
-                        root.from-end = index == 1;
+                        Segmented {
+                            width: 132px;
+                            options: ["从前", "从后"];
+                            current-index: root.from-end ? 1 : 0;
+                            changed(index) => {
+                                root.from-end = index == 1;
+                            }
+                        }
                     }
-                }
-            }
 
-            // 添加文字参数
-            if root.mode-index == 2 : HorizontalLayout {
-                height: 32px;
-                spacing: 8px;
-                padding-left: 2px;
+                    // 添加文字参数
+                    if root.mode-index == 2 : HorizontalLayout {
+                        height: 32px;
+                        spacing: 8px;
+                        padding-left: 2px;
 
-                Text {
-                    width: Theme.label-column;
-                    text: "添加文字：";
-                    font-size: 15.5px;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                }
+                        Text {
+                            width: Theme.label-column;
+                            text: "添加文字：";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
 
-                TextField {
-                    width: 260px;
-                    text <=> root.add-text;
-                    placeholder: "要添加的文字";
-                }
+                        TextField {
+                            width: 260px;
+                            text <=> root.add-text;
+                            placeholder: "要添加的文字";
+                        }
 
-                Text {
-                    width: 60px;
-                    text: "位置：";
-                    font-size: 15.5px;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                }
+                        Text {
+                            width: 60px;
+                            text: "位置：";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
 
-                Segmented {
-                    width: 132px;
-                    options: ["前面", "后面"];
-                    current-index: root.add-at-end ? 1 : 0;
-                    changed(index) => {
-                        root.add-at-end = index == 1;
+                        Segmented {
+                            width: 132px;
+                            options: ["前面", "后面"];
+                            current-index: root.add-at-end ? 1 : 0;
+                            changed(index) => {
+                                root.add-at-end = index == 1;
+                            }
+                        }
                     }
-                }
-            }
 
-            // 替换文字参数
-            if root.mode-index == 3 : HorizontalLayout {
-                height: 32px;
-                spacing: 8px;
-                padding-left: 2px;
+                    // 替换文字参数
+                    if root.mode-index == 3 : HorizontalLayout {
+                        height: 32px;
+                        spacing: 8px;
+                        padding-left: 2px;
 
-                Text {
-                    width: Theme.label-column;
-                    text: "查找文字：";
-                    font-size: 15.5px;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                }
+                        Text {
+                            width: Theme.label-column;
+                            text: "查找文字：";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
 
-                TextField {
-                    width: 220px;
-                    text <=> root.find-text;
-                    placeholder: "要查找的文字";
-                }
+                        TextField {
+                            width: 220px;
+                            text <=> root.find-text;
+                            placeholder: "要查找的文字";
+                        }
 
-                Text {
-                    width: 60px;
-                    text: "替换为：";
-                    font-size: 15.5px;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                }
+                        Text {
+                            width: 60px;
+                            text: "替换为：";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
 
-                TextField {
-                    width: 220px;
-                    text <=> root.repl-text;
-                    placeholder: "留空即删除该文字";
-                }
-            }
-
-            HorizontalLayout {
-                height: 24px;
-                spacing: 16px;
-                padding-left: 2px;
-
-                Checkbox {
-                    label: "包括后缀名";
-                    checked <=> root.include-ext;
-                    enabled: root.mode-index != 0;
-                }
-
-                Text {
-                    horizontal-stretch: 1;
-                    text: root.mode-hint;
-                    font-size: 14px;
-                    color: Theme.faint;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-            }
-
-            HorizontalLayout {
-                height: 32px;
-                spacing: 8px;
-                padding-top: 2px;
-                padding-left: Theme.label-column + 8px;
-
-                AppButton {
-                    label: "预览重命名结果";
-                    kind: ButtonKind.primary;
-                    enabled: !root.running;
-                    clicked => {
-                        root.preview();
+                        TextField {
+                            width: 220px;
+                            text <=> root.repl-text;
+                            placeholder: "留空即删除该文字";
+                        }
                     }
-                }
 
-                AppButton {
-                    label: "执行重命名";
-                    enabled: !root.running;
-                    clicked => {
-                        root.execute();
+                    HorizontalLayout {
+                        height: 24px;
+                        spacing: 16px;
+                        padding-left: 2px;
+
+                        Checkbox {
+                            label: "包括后缀名";
+                            checked <=> root.include-ext;
+                            enabled: root.mode-index != 0;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.mode-hint;
+                            font-size: 14px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
                     }
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 8px;
+                        padding-left: Theme.label-column + 8px;
+
+                        AppButton {
+                            label: "预览重命名结果";
+                            kind: ButtonKind.primary;
+                            enabled: !root.running;
+                            clicked => {
+                                root.preview();
+                            }
+                        }
+
+                        AppButton {
+                            label: "执行重命名";
+                            enabled: !root.running;
+                            clicked => {
+                                root.execute();
+                            }
+                        }
+                    }
+
                 }
             }
 
-            HorizontalLayout {
-                vertical-stretch: 1;
-                min-height: 180px;
-                spacing: 8px;
+            VerticalScrollBar {
+                x: parent.width - 18px;
+                y: 0px;
+                width: 12px;
+                height: parent.height;
+                visible: page-sv.content-height > page-sv.visible-height + 1px;
+                value <=> page-sv.content-y;
+                maximum: max(0px, page-sv.content-height - page-sv.visible-height);
+                page-size: page-sv.visible-height;
+            }
+        }
 
-                RenameListPanel {
-                    horizontal-stretch: 1;
-                    title: "原名（完整路径）";
-                    rows: root.rows;
-                    use-new: false;
-                    content-width: root.list-width;
-                }
+        Rectangle {
+            height: 6px;
+            background: transparent;
+        }
 
-                RenameListPanel {
-                    horizontal-stretch: 1;
-                    title: "改名后（完整路径）";
-                    rows: root.rows;
-                    use-new: true;
-                    content-width: root.list-width;
-                }
+        // 预览结果：原名 / 改名后左右并排对比。
+        // 放在 ScrollView 外的普通 VerticalLayout 中（与 02 页一致），
+        // 确保 HorizontalLayout 能正确分配子项高度。
+        HorizontalLayout {
+            height: 150px;
+            spacing: 10px;
+
+            RenameListPanelWithBar {
+                horizontal-stretch: 1;
+                title: "原名（完整路径）";
+                rows: root.rows;
+                use-new: false;
+                content-width: root.old-list-width;
+                empty-text: "点「预览重命名结果」生成对照清单。";
             }
 
-            LogPanel {
-                height: 100px;
-                lines: root.logs;
-                title: "执行日志";
-                empty-text: "暂无日志。";
+            RenameListPanelWithBar {
+                horizontal-stretch: 1;
+                title: "改名后（完整路径）";
+                rows: root.rows;
+                use-new: true;
+                content-width: root.new-list-width;
             }
+        }
+
+        Rectangle {
+            height: 6px;
+            background: transparent;
+        }
+
+        LogPanel {
+            height: 116px;
+            panel-min-height: 116px;
+            lines: root.logs;
+            title: "执行日志";
+            empty-text: "暂无日志。";
         }
 
         Rectangle {

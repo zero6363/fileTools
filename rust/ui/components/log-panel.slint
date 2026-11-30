@@ -6,26 +6,37 @@ export component LogPanel inherits Rectangle {
     in property <[LogLine]> lines: [];
     in property <string> title: "运行日志";
     in property <string> empty-text: "尚无日志。选择源目录后点击“开始分组”。";
+    in property <length> panel-min-height: 118px;
 
-    min-height: 118px;
+    min-height: root.panel-min-height;
     border-radius: Theme.radius-panel;
     border-width: 1px;
     border-color: Theme.line-soft;
     background: Theme.surface-subtle;
     clip: true;
 
+    // 左侧强调竖条（与侧栏选中项一致）。
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 4px;
+        height: parent.height;
+        background: Theme.accent;
+    }
+
     VerticalLayout {
-        padding: 9px;
-        padding-left: 12px;
-        padding-right: 12px;
-        spacing: 4px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        padding-left: 20px;
+        padding-right: 14px;
+        spacing: 9px;
 
         Text {
-            height: 16px;
+            height: 18px;
             text: root.title;
-            font-size: 14px;
+            font-size: 15px;
             font-weight: 600;
-            color: Theme.muted;
+            color: Theme.accent-ink;
         }
 
         ScrollView {
@@ -36,10 +47,10 @@ export component LogPanel inherits Rectangle {
 
             log-column := VerticalLayout {
                 width: parent.width;
-                spacing: 2px;
+                spacing: 6px;
 
                 if root.lines.length == 0 : Text {
-                    height: 16px;
+                    height: 20px;
                     text: root.empty-text;
                     font-family: "Cascadia Mono";
                     font-size: Theme.font-mono;
@@ -47,18 +58,32 @@ export component LogPanel inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                for line[index] in root.lines : Text {
-                    height: 14px;
-                    text: line.time + "   " + line.message;
-                    font-family: "Cascadia Mono";
-                    font-size: Theme.font-mono;
-                    color: line.level == 2
-                        ? Theme.danger
-                        : line.level == 1
-                        ? Theme.success
-                        : Theme.faint;
-                    overflow: elide;
-                    vertical-alignment: center;
+                for line[index] in root.lines : HorizontalLayout {
+                    height: 22px;
+                    spacing: 10px;
+
+                    Text {
+                        width: 74px;
+                        text: line.time;
+                        font-family: "Cascadia Mono";
+                        font-size: Theme.font-mono;
+                        color: Theme.accent-ink;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: line.message;
+                        font-family: "Cascadia Mono";
+                        font-size: Theme.font-mono;
+                        color: line.level == 2
+                            ? Theme.danger
+                            : line.level == 1
+                            ? Theme.success
+                            : Theme.text-2;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }

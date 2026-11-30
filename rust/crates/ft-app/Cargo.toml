@@ -5,7 +5,7 @@ edition = "2024"
 build = "build.rs"
 
 [dependencies]
-slint = { version = "1.19", default-features = true }
+slint = { version = "1.19", default-features = true, features = ["unstable-winit-030"] }
 rfd = "0.15"
 clipboard-win = "5.4"
 chrono = "0.4"

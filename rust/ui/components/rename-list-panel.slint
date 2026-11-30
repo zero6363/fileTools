@@ -3,13 +3,19 @@ import { RenameRow } from "../models.slint";
 import { ScrollView } from "std-widgets.slint";
 
 /// 新旧文件名对照列表：纵向滚动 + 横向按内容宽度滚动。
-/// 02/06/07 共用，保证三处视图行为一致。
+/// 横向滚动条独立放在列表下方，避免被列表内容覆盖。
 export component RenameListPanel inherits Rectangle {
     in property <string> title: "";
     in property <[RenameRow]> rows: [];
     in property <bool> use-new: false;
     in property <length> content-width: 900px;
     in property <length> row-height: 24px;
+    in property <string> empty-text: "";
+
+    out property <bool> has-hbar: content-width > self.width + 1px;
+    out property <length> scrollable-width: max(0px, content-width - self.width);
+    out property <length> viewport-width: self.width;
+    in-out property <length> hscroll <=> sv.content-x;
 
     border-radius: Theme.radius-panel;
     border-width: 1px;
@@ -17,48 +23,209 @@ export component RenameListPanel inherits Rectangle {
     background: Theme.surface-subtle;
     clip: true;
 
-    VerticalLayout {
-        HorizontalLayout {
-            height: 28px;
-            padding-left: 10px;
+    HorizontalLayout {
+        y: 0px;
+        width: root.width;
+        height: 28px;
+        padding-left: 10px;
 
-            Text {
-                text: root.title;
-                font-size: 14.5px;
-                font-weight: 600;
-                color: Theme.muted;
-                vertical-alignment: center;
-                overflow: elide;
-            }
+        Text {
+            text: root.title;
+            font-size: 14.5px;
+            font-weight: 600;
+            color: Theme.muted;
+            vertical-alignment: center;
+            overflow: elide;
         }
+    }
 
-        Rectangle {
-            height: 1px;
-            background: Theme.line-soft;
-        }
+    Rectangle {
+        y: 28px;
+        width: root.width;
+        height: 1px;
+        background: Theme.line-soft;
+    }
 
-        ScrollView {
-            vertical-stretch: 1;
-            content-width: max(self.width, root.content-width);
-            content-height: max(self.height, root.rows.length * root.row-height);
+    sv := ScrollView {
+        x: 0px;
+        y: 29px;
+        width: root.width;
+        height: root.height - 29px;
+        visible: !(root.rows.length == 0 && root.empty-text != "");
+        horizontal-scrollbar-policy: always-off;
+        content-width: max(self.width, root.content-width);
+        content-height: max(self.height, root.rows.length * root.row-height);
 
-            VerticalLayout {
-                width: root.content-width;
+        VerticalLayout {
+            width: root.content-width;
 
-                for row[index] in root.rows : Rectangle {
-                    height: root.row-height;
-                    background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
+            for row[index] in root.rows : Rectangle {
+                height: root.row-height;
+                background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
 
-                    Text {
-                        x: 10px;
-                        width: root.content-width - 20px;
-                        text: root.use-new ? row.new : row.old;
-                        font-size: 14.5px;
-                        color: Theme.text-2;
-                        vertical-alignment: center;
-                    }
+                Text {
+                    x: 10px;
+                    width: root.content-width - 20px;
+                    text: root.use-new ? row.new : row.old;
+                    font-size: 14.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
                 }
             }
         }
+    }
+
+    Text {
+        x: 0px;
+        y: 29px;
+        width: root.width;
+        height: root.height - 29px;
+        visible: root.rows.length == 0 && root.empty-text != "";
+        text: root.empty-text;
+        font-size: 14px;
+        color: Theme.faint;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+/// 自绘横向滚动条：轨道始终可见，滑块可直接拖动。
+export component HorizontalScrollBar inherits Rectangle {
+    in-out property <length> value: 0px;
+    in property <length> maximum: 0px;
+    in property <length> page-size: 100px;
+
+    height: 12px;
+    background: transparent;
+
+    track := Rectangle {
+        x: 12px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - 24px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: #e2e6f0;
+    }
+
+    thumb := Rectangle {
+        x: track.x + (maximum <= 0px ? 0px
+            : (-value / maximum) * (track.width - self.width));
+        y: (parent.height - self.height) / 2;
+        width: max(36px, track.width * (page-size / max(1px, page-size + maximum)));
+        height: 7px;
+        border-radius: 3.5px;
+        background: touch.has-hover || touch.pressed ? #8e98b3 : #b3bbcf;
+    }
+
+    touch := TouchArea {
+        x: track.x;
+        y: 0px;
+        width: track.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+
+        property <length> press-x: 0px;
+        property <length> press-content: 0px;
+
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                press-x = self.mouse-x;
+                press-content = root.value;
+            }
+        }
+
+        moved => {
+            if (self.pressed && maximum > 0px) {
+                root.value = max(-maximum, min(0px,
+                    press-content - (self.mouse-x - press-x)
+                        * (maximum / max(1px, track.width - thumb.width))));
+            }
+        }
+    }
+}
+
+/// 自绘纵向滚动条：轨道始终可见，滑块可直接拖动。
+/// 用于页面级的整体上下滚动（ScrollView 横向滚动条关闭时配套使用）。
+export component VerticalScrollBar inherits Rectangle {
+    in-out property <length> value: 0px;
+    in property <length> maximum: 0px;
+    in property <length> page-size: 100px;
+
+    width: 12px;
+    background: transparent;
+
+    track := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 12px;
+        width: 3px;
+        height: parent.height - 24px;
+        border-radius: 1.5px;
+        background: #e2e6f0;
+    }
+
+    thumb := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: track.y + (maximum <= 0px ? 0px
+            : (-value / maximum) * (track.height - self.height));
+        width: 7px;
+        height: max(36px, track.height * (page-size / max(1px, page-size + maximum)));
+        border-radius: 3.5px;
+        background: touch.has-hover || touch.pressed ? #8e98b3 : #b3bbcf;
+    }
+
+    touch := TouchArea {
+        x: 0px;
+        y: track.y;
+        width: parent.width;
+        height: track.height;
+        mouse-cursor: pointer;
+
+        property <length> press-y: 0px;
+        property <length> press-content: 0px;
+
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                press-y = self.mouse-y;
+                press-content = root.value;
+            }
+        }
+
+        moved => {
+            if (self.pressed && maximum > 0px) {
+                root.value = max(-maximum, min(0px,
+                    press-content - (self.mouse-y - press-y)
+                        * (maximum / max(1px, track.height - thumb.height))));
+            }
+        }
+    }
+}
+
+/// 列表 + 独立横向滚动条的组合，页面里替代单独的 RenameListPanel。
+export component RenameListPanelWithBar inherits VerticalLayout {
+    spacing: 2px;
+    in property <string> title: "";
+    in property <[RenameRow]> rows: [];
+    in property <bool> use-new: false;
+    in property <length> content-width: 900px;
+    in property <length> row-height: 24px;
+    in property <string> empty-text: "";
+
+    panel := RenameListPanel {
+        vertical-stretch: 1;
+        title: root.title;
+        rows: root.rows;
+        use-new: root.use-new;
+        content-width: root.content-width;
+        row-height: root.row-height;
+        empty-text: root.empty-text;
+    }
+
+    HorizontalScrollBar {
+        height: panel.has-hbar ? 12px : 0px;
+        visible: panel.has-hbar;
+        value <=> panel.hscroll;
+        maximum: panel.scrollable-width;
+        page-size: panel.viewport-width;
     }
 }

@@ -2,7 +2,7 @@ import { Theme } from "../theme.slint";
 import { RenameRow } from "../models.slint";
 import { TextEdit } from "std-widgets.slint";
 import { PageHeader } from "../components/page-header.slint";
-import { RenameListPanel } from "../components/rename-list-panel.slint";
+import { RenameListPanelWithBar } from "../components/rename-list-panel.slint";
 import { PathRow } from "../components/path-row.slint";
 import { Checkbox } from "../components/checkbox.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
@@ -137,7 +137,7 @@ export component PathRenamePage inherits Rectangle {
                 min-height: 190px;
                 spacing: 8px;
 
-                RenameListPanel {
+                RenameListPanelWithBar {
                     horizontal-stretch: 1;
                     title: "原文件(相对路径)";
                     rows: root.rows;
@@ -145,7 +145,7 @@ export component PathRenamePage inherits Rectangle {
                     content-width: root.old-list-width;
                 }
 
-                RenameListPanel {
+                RenameListPanelWithBar {
                     horizontal-stretch: 1;
                     title: "重命名后(相对路径)";
                     rows: root.rows;

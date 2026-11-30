@@ -5,6 +5,9 @@ export component TextField inherits Rectangle {
     in property <string> placeholder: "";
     callback edited(string);
 
+    // 文字超出输入框宽度时，内容整体向左滚动的距离。
+    private property <length> scroll-x: 0px;
+
     height: Theme.control-height;
     border-radius: Theme.radius-control;
     border-width: 1px;
@@ -35,16 +38,37 @@ export component TextField inherits Rectangle {
     }
 
     input := TextInput {
-        x: 10px;
-        width: parent.width - 20px;
+        // 文字过长时：未聚焦直接停在末尾（路径最关键的是最后一级目录/文件名），
+        // 聚焦后跟着光标左右滚动，保证光标和选区始终在可视区内。
+        x: 10px - (self.has-focus
+            ? root.scroll-x
+            : Math.max(0px, self.width - (parent.width - 20px)));
+        // 宽度至少等于文字实际宽度，超出部分由外层 clip 裁掉，再靠 x 平移显示
+        width: max(parent.width - 20px - self.text-cursor-width, self.preferred-width);
         height: parent.height;
-        text: root.text;
+        text <=> root.text;
         font-size: Theme.font-control;
         color: Theme.ink;
         vertical-alignment: center;
+
+        cursor-position-changed(position) => {
+            if (position.x < root.scroll-x) {
+                root.scroll-x = position.x;
+            } else if (position.x + 10px - root.scroll-x
+                       > parent.width - 10px - self.text-cursor-width) {
+                root.scroll-x = position.x + 20px + self.text-cursor-width - parent.width;
+            }
+        }
+
+        changed has-focus => {
+            if (self.has-focus) {
+                // 与未聚焦时的“显示末尾”对齐，避免聚焦瞬间文字跳动
+                root.scroll-x = Math.max(0px, self.width - (parent.width - 20px));
+            }
+        }
+
         edited => {
-            root.text = input.text;
-            root.edited(input.text);
+            root.edited(self.text);
         }
     }
 }

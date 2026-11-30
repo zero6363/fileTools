@@ -6,7 +6,6 @@ import { PathRenamePage } from "pages/path-rename.slint";
 import { FlattenPage } from "pages/flatten.slint";
 import { EmptyDirsPage } from "pages/empty-dirs.slint";
 import { GenericToolPage } from "pages/generic-tool.slint";
-import { SeqRenamePage } from "pages/seq-rename.slint";
 import { NameEditPage } from "pages/name-edit.slint";
 import { VideoMergePage } from "pages/video-merge.slint";
 import { AppDialog } from "components/app-dialog.slint";
@@ -140,29 +139,7 @@ export component AppWindow inherits Window {
     callback vm-single-changed(bool);
     callback vm-skip-long-changed(bool);
 
-    // ⑥ 序号重命名
-    in-out property <bool> seq-recursive: true;
-    in-out property <bool> seq-dirs-only: false;
-    in-out property <int> seq-mode: 0;
-    in-out property <int> seq-width: 3;
-    in-out property <int> seq-start: 1;
-    in-out property <int> seq-count: 0;
-    in-out property <[RenameRow]> seq-rows: [];
-    in-out property <length> seq-list-width: 0px;
-    in-out property <[LogLine]> seq-logs: [];
-    in-out property <string> seq-status: "先添加文件/文件夹并预览，确认无误后再执行；操作前请备份。";
-    in-out property <bool> seq-running: false;
-
-    callback seq-add-files();
-    callback seq-add-folder();
-    callback seq-clear();
-    callback seq-preview();
-    callback seq-execute();
-    callback seq-dirs-mode-changed(bool);
-    callback seq-files-dropped([string]);
-    pure callback seq-dropped-files(data-transfer) -> [string];
-
-    // ⑦ 文件名处理
+    // ⑥ 文件名处理（序号命名 + 删除 / 添加 / 替换）
     in-out property <bool> edit-recursive: true;
     in-out property <bool> edit-dirs-only: false;
     in-out property <int> edit-mode: 1;
@@ -178,8 +155,11 @@ export component AppWindow inherits Window {
     in-out property <string> edit-repl-text: "";
     in-out property <bool> edit-include-ext: false;
     in-out property <int> edit-total: 0;
+    in-out property <[RenameRow]> edit-items: [];
+    in-out property <length> edit-items-width: 0px;
     in-out property <[RenameRow]> edit-rows: [];
-    in-out property <length> edit-list-width: 0px;
+    in-out property <length> edit-old-width: 0px;
+    in-out property <length> edit-new-width: 0px;
     in-out property <[LogLine]> edit-logs: [];
     in-out property <string> edit-status: "先添加文件/文件夹并预览，确认无误后再执行；操作前请备份。";
     in-out property <bool> edit-running: false;
@@ -200,8 +180,7 @@ export component AppWindow inherits Window {
         { num: "03", label: "移动到根目录", page: 2 },
         { num: "04", label: "删除空文件夹", page: 3 },
         { num: "05", label: "实况图分组", page: 4 },
-        { num: "06", label: "序号重命名", page: 5 },
-        { num: "07", label: "文件名处理", page: 6 },
+        { num: "06", label: "文件名处理", page: 6 },
     ];
 
     property <[NavEntry]> media: [
@@ -263,7 +242,7 @@ export component AppWindow inherits Window {
         "递归清理空目录，保留用户选择的根目录本身。",
         "识别 JPEG 内嵌视频，分流实况图与静态图，可提取 mp4。",
         "按自然顺序批量加序号，可全部改序号或前加序号。",
-        "删除/添加/替换文件名片段，默认只改主文件名。",
+        "序号命名 / 删除 / 添加 / 替换四种模式，默认只改主文件名。",
         "FFmpeg 批量压制，支持极速转封装 / 640p / 高清 / 自定义。",
         "同参数视频无损拼接，自动按编码参数分组。",
         "只读容器头识别横竖屏，分别移入「横屏」「竖屏」。",
@@ -508,31 +487,6 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if root.current-page == 5 : SeqRenamePage {
-                width: parent.width;
-                height: parent.height;
-                recursive <=> root.seq-recursive;
-                dirs-only <=> root.seq-dirs-only;
-                mode-index <=> root.seq-mode;
-                seq-width <=> root.seq-width;
-                start-number <=> root.seq-start;
-                item-count: root.seq-count;
-                rows <=> root.seq-rows;
-                list-width <=> root.seq-list-width;
-                logs <=> root.seq-logs;
-                status-note <=> root.seq-status;
-                running <=> root.seq-running;
-
-                add-files => { root.seq-add-files(); }
-                add-folder => { root.seq-add-folder(); }
-                clear-list => { root.seq-clear(); }
-                preview => { root.seq-preview(); }
-                execute => { root.seq-execute(); }
-                dirs-mode-changed(dirs) => { root.seq-dirs-mode-changed(dirs); }
-                files-dropped(paths) => { root.seq-files-dropped(paths); }
-                dropped-files(data) => { root.seq-dropped-files(data); }
-            }
-
             if root.current-page == 6 : NameEditPage {
                 width: parent.width;
                 height: parent.height;
@@ -551,8 +505,11 @@ export component AppWindow inherits Window {
                 repl-text <=> root.edit-repl-text;
                 include-ext <=> root.edit-include-ext;
                 item-count: root.edit-total;
+                items <=> root.edit-items;
+                items-width <=> root.edit-items-width;
                 rows <=> root.edit-rows;
-                list-width <=> root.edit-list-width;
+                old-list-width <=> root.edit-old-width;
+                new-list-width <=> root.edit-new-width;
                 logs <=> root.edit-logs;
                 status-note <=> root.edit-status;
                 running <=> root.edit-running;

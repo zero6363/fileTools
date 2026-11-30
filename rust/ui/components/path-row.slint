@@ -6,6 +6,9 @@ export component PathRow inherits HorizontalLayout {
     in-out property <string> text: "";
     in property <string> placeholder: "";
     in property <string> browse-label: "浏览...";
+    // 输入框宽度：默认走主题的路径栏宽度；页面里若还有其它表单输入，
+    // 可显式传成与它们一致，避免同一列输入框长短不一。
+    in property <length> field-width: Theme.path-field-width;
     callback browse();
     callback paste();
     callback edited(string);
@@ -13,7 +16,7 @@ export component PathRow inherits HorizontalLayout {
     spacing: 8px;
 
     TextField {
-        width: Theme.path-field-width;
+        width: root.field-width;
         text <=> root.text;
         placeholder: root.placeholder;
         edited(value) => {
