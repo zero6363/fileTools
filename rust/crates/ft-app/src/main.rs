@@ -21,8 +21,10 @@ mod subtitle_clean;
 mod tools;
 mod video_merge;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use grouping::{GroupMode, Options, SortKey};
 use rename_tools::{SeqMode, TrimMode, TrimOptions};
@@ -31,6 +33,36 @@ use slint::{Model, ModelRc, VecModel};
 use slint::winit_030::{WinitWindowAccessor, winit::event::WindowEvent};
 
 slint::include_modules!();
+
+
+#[derive(Clone)]
+struct HashRootEntry {
+    path: PathBuf,
+    db: PathBuf,
+    enabled: bool,
+    checked: bool,
+}
+
+static HASH_ROWS: Mutex<Vec<hashscan::DiffRow>> = Mutex::new(Vec::new());
+static HASH_ROOTS: Mutex<Vec<HashRootEntry>> = Mutex::new(Vec::new());
+static HASH_SELECTED: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static HASH_ROOTS_LOADED: OnceLock<()> = OnceLock::new();
+const HASH_PAGE_SIZE: usize = 500;
+
+#[derive(Clone)]
+struct MirrorCtx {
+    left_root: PathBuf,
+    left_db: PathBuf,
+    right_root: PathBuf,
+    right_db: PathBuf,
+    mode: i32,
+}
+
+static HASH_MIRROR_CTX: Mutex<Option<MirrorCtx>> = Mutex::new(None);
+static HASH_MIRROR: Mutex<Option<hashscan::MirrorSummary>> = Mutex::new(None);
+static HASH_DUP_GROUPS: Mutex<Vec<hashscan::DupGroup>> = Mutex::new(Vec::new());
+static HASH_DUP_PATHS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn has_ffmpeg_pair(dir: &Path) -> bool {
     dir.join("ffmpeg.exe").is_file() && dir.join("ffprobe.exe").is_file()
@@ -69,6 +101,39 @@ struct ToolRequest {
     check5: bool,
     select: i32,
     text2: String,
+    /// ⑧ 待处理视频列表（空 = 按 source 扫描）
+    files: Vec<PathBuf>,
+}
+
+#[derive(Clone)]
+struct ResoBackupRequest {
+    restore: bool,
+    source: PathBuf,
+    output: Option<PathBuf>,
+    shares: usize,
+    threshold: usize,
+    password: String,
+    encrypt: bool,
+    encrypt_filename: bool,
+}
+
+/// ⑧ 专用压制请求：文件列表 + 全部界面参数。
+#[derive(Clone)]
+struct VideoRequest {
+    files: Vec<PathBuf>,
+    output: Option<PathBuf>,
+    mode_index: i64,
+    codec_index: i64,
+    quality: i64,
+    preset: String,
+    concurrency: usize,
+    burn_subtitles: bool,
+    keep_dv: bool,
+    move_success: bool,
+    move_error: bool,
+    move_grown: bool,
+    show_console: bool,
+    done_sound: bool,
 }
 
 struct MergeRun {
@@ -212,11 +277,19 @@ fn preview_rename(weak: &slint::Weak<AppWindow>, plan_state: &Arc<Mutex<Option<r
                     ui.set_rename_old_width(rename_rows_width(&rows, false));
                     ui.set_rename_new_width(rename_rows_width(&rows, true));
                     ui.set_rename_rows(ModelRc::new(VecModel::from(rows)));
-                    ui.set_rename_long_paths(if plan.long_paths.is_empty() {
-                        "无超长路径文件".into()
-                    } else {
-                        plan.long_paths.iter().take(200).cloned().collect::<Vec<_>>().join("\n").into()
-                    });
+                    let time = chrono::Local::now().format("%H:%M:%S").to_string();
+                    let mut log_lines: Vec<LogLine> = Vec::new();
+                    let message = format!("预览完成：待重命名 {count} 个文件，跳过超长路径 {long_count} 个。");
+                    log_lines.push(make_log_line(time.clone().into(), message.into(), 0));
+                    for path in plan.long_paths.iter().take(500) {
+                        let message = format!("跳过（重命名后超过 255 字符）：{path}");
+                        log_lines.push(make_log_line(time.clone().into(), message.into(), 1));
+                    }
+                    if plan.long_paths.len() > 500 {
+                        let message = format!("……其余 {} 条超长路径未展开。", plan.long_paths.len() - 500);
+                        log_lines.push(make_log_line(time.clone().into(), message.into(), 1));
+                    }
+                    ui.set_rename_logs(ModelRc::new(VecModel::from(log_lines)));
                     let mut status = format!("预览完成，待重命名文件：{count} 个；跳过超长路径 {long_count} 个");
                     if count > limit {
                         status.push_str(&format!("；表格仅显示前 {limit} 条"));
@@ -267,7 +340,23 @@ fn execute_rename_plan(weak: &slint::Weak<AppWindow>, plan: rename::Plan) {
     ui.set_rename_status("正在执行重命名，请稍候…".into());
     let worker = weak.clone();
     std::thread::spawn(move || {
-        let (success, failed, errors) = rename::apply(&plan, |_| {});
+        let started = std::time::Instant::now();
+        let mut log_lines: Vec<(String, String)> = Vec::new();
+        let now = || chrono::Local::now().format("%H:%M:%S").to_string();
+        log_lines.push((
+            now(),
+            format!("开始执行重命名：{} 项", plan.items.len()),
+        ));
+        let (success, failed, errors) = rename::apply(&plan, |message| {
+            log_lines.push((now(), message.to_string()));
+        });
+        log_lines.push((
+            now(),
+            format!(
+                "执行完成：成功 {success} 个，失败 {failed} 个，耗时 {:.2} 秒",
+                started.elapsed().as_secs_f64()
+            ),
+        ));
         let mut message = format!("成功:{success} 个，失败:{failed} 个");
         if !errors.is_empty() {
             message.push_str("\n\n");
@@ -281,7 +370,15 @@ fn execute_rename_plan(weak: &slint::Weak<AppWindow>, plan: rename::Plan) {
                 ui.set_rename_rows(ModelRc::new(VecModel::from(Vec::<RenameRow>::new())));
                 ui.set_rename_old_width(0.0);
                 ui.set_rename_new_width(0.0);
-                ui.set_rename_long_paths("无超长路径文件".into());
+                let lines: Vec<LogLine> = log_lines
+                    .into_iter()
+                    .map(|(time, message)| {
+                        let level = if message.starts_with("失败") { 2 } else { 0 };
+                        make_log_line(time.into(), message.into(), level)
+                    })
+                    .collect();
+                ui.set_rename_logs(ModelRc::new(VecModel::from(lines)));
+                ui.set_rename_log_expanded(true);
                 show_info("执行完成", &message);
             }
         });
@@ -315,8 +412,17 @@ fn start_flatten(weak: &slint::Weak<AppWindow>) {
     let recursive = ui.get_flatten_recursive();
     let rename_on_conflict = ui.get_flatten_rename();
     let delete_empty = ui.get_flatten_delete();
+    let start_note = format!(
+        "开始移动：源={} 递归={} 重名自动改名={} 删除空文件夹={}",
+        source.display(),
+        recursive,
+        rename_on_conflict,
+        delete_empty
+    );
     let worker = weak.clone();
     std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        push_flatten_log(&worker, start_note, 0);
         let logger = worker.clone();
         let mut log = move |message: String| push_flatten_log(&logger, message, 0);
         let result = flatten::run(
@@ -343,6 +449,14 @@ fn start_flatten(weak: &slint::Weak<AppWindow>) {
                 (format!("移动失败：{message}"), false)
             }
         };
+        push_flatten_log(
+            &worker,
+            format!(
+                "移动结束：耗时 {:.2} 秒；结果：{status}",
+                started.elapsed().as_secs_f64()
+            ),
+            if succeeded { 0 } else { 2 },
+        );
         let worker = worker.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = worker.upgrade() {
@@ -387,7 +501,10 @@ fn begin_empty(weak: &slint::Weak<AppWindow>, source: PathBuf) {
     ui.set_empty_status("正在清理，请稍候…".into());
 
     let worker = weak.clone();
+    let start_note = format!("开始清理空文件夹：目标={}", source.display());
     std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        push_empty_log(&worker, start_note, 0);
         let logger = worker.clone();
         let mut log = move |message: String| push_empty_log(&logger, message, 0);
         let result = empty_dirs::remove_empty_loop(&source, &mut log);
@@ -402,6 +519,14 @@ fn begin_empty(weak: &slint::Weak<AppWindow>, source: PathBuf) {
                 (format!("清理失败：{message}"), false, String::new())
             }
         };
+        push_empty_log(
+            &worker,
+            format!(
+                "清理结束：耗时 {:.2} 秒；结果：{status}",
+                started.elapsed().as_secs_f64()
+            ),
+            if succeeded { 0 } else { 2 },
+        );
         let worker = worker.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = worker.upgrade() {
@@ -422,11 +547,634 @@ fn raw_path(raw: &str) -> Option<PathBuf> {
     Some(PathBuf::from(cleaned.replace('/', "\\")))
 }
 
+// ---------------------------------------------------------------------------
+// ⑳ 硬盘哈希扫描：页面状态、结果表筛选、管理扫描目录
+// ---------------------------------------------------------------------------
+
+fn hash_root_config_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("FileToolbox-Rust")
+        .join("hashscan_roots.tsv")
+}
+
+fn load_hash_roots() {
+    if HASH_ROOTS_LOADED.get().is_some() {
+        return;
+    }
+    if let Ok(text) = std::fs::read_to_string(hash_root_config_path()) {
+        let mut roots = HASH_ROOTS.lock().unwrap();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 2 || parts[0].trim().is_empty() {
+                continue;
+            }
+            roots.push(HashRootEntry {
+                path: PathBuf::from(parts[0]),
+                db: PathBuf::from(parts[1]),
+                enabled: parts.get(2).map(|value| *value != "0").unwrap_or(true),
+                checked: parts.get(3).map(|value| *value == "1").unwrap_or(false),
+            });
+        }
+    }
+    let _ = HASH_ROOTS_LOADED.set(());
+}
+
+fn save_hash_roots() {
+    let roots = HASH_ROOTS.lock().unwrap();
+    let text = roots
+        .iter()
+        .map(|root| {
+            format!(
+                "{}\t{}\t{}\t{}",
+                root.path.display(),
+                root.db.display(),
+                u8::from(root.enabled),
+                u8::from(root.checked)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let path = hash_root_config_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, text);
+}
+
+fn hash_db_path(source: &Path, db: &str) -> PathBuf {
+    let cleaned = grouping::clean_value(db);
+    if cleaned.is_empty() {
+        source.join("filehash.db")
+    } else {
+        PathBuf::from(cleaned.replace('/', "\\"))
+    }
+}
+
+fn hash_size_text(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn hash_info_text(db: &Path) -> String {
+    if !db.is_file() {
+        return "尚无数据库（首次扫描会自动创建 filehash.db）".into();
+    }
+    let info = hashscan::db_info(db);
+    let last = hashscan::fmt_time(Some(info.last_scan));
+    format!(
+        "库内 {} 条 · 有效 {} · 已计算 SHA {} · 缺失 {} · 共 {} · 最后扫描 {}",
+        info.records,
+        info.active,
+        info.hashed,
+        info.missing,
+        hash_size_text(info.total_bytes),
+        if last.is_empty() { "—" } else { &last }
+    )
+}
+
+fn hash_row_model(row: &hashscan::DiffRow, selected: &HashSet<String>) -> HashRow {
+    HashRow {
+        checked: selected.contains(&row.rel_path.to_lowercase()),
+        rel: row.rel_path.clone().into(),
+        size: row
+            .size
+            .map(hash_size_text)
+            .unwrap_or_else(|| "—".into())
+            .into(),
+        mtime: hashscan::fmt_time(row.mtime).into(),
+        last: hashscan::fmt_time(row.last_hash_time).into(),
+        sha: row
+            .sha256
+            .as_deref()
+            .map(|value| value.chars().take(12).collect::<String>())
+            .unwrap_or_else(|| "—".into())
+            .into(),
+        status: row.kind.label().into(),
+        kind: row.kind.code(),
+    }
+}
+
+/// 按当前搜索 / 筛选 / 分页刷新底部结果表。
+fn refresh_hash_rows(ui: &AppWindow) {
+    let rows = HASH_ROWS.lock().unwrap().clone();
+    let search = ui.get_hash_search().to_string().to_lowercase();
+    let include_missing = ui.get_hash_include_missing();
+    let filter = ui.get_hash_filter();
+    let selected = HASH_SELECTED.lock().unwrap().clone();
+
+    let filtered: Vec<&hashscan::DiffRow> = rows
+        .iter()
+        .filter(|row| {
+            if !include_missing && row.kind == hashscan::DiffKind::Missing {
+                return false;
+            }
+            let kind_ok = match filter {
+                1 => row.kind == hashscan::DiffKind::New,
+                2 => row.kind == hashscan::DiffKind::Changed,
+                3 => row.kind == hashscan::DiffKind::Missing,
+                4 => row.kind == hashscan::DiffKind::Same,
+                _ => true,
+            };
+            if !kind_ok {
+                return false;
+            }
+            if search.is_empty() {
+                return true;
+            }
+            row.rel_path.to_lowercase().contains(&search)
+                || row
+                    .sha256
+                    .as_deref()
+                    .map(|value| value.to_lowercase().contains(&search))
+                    .unwrap_or(false)
+        })
+        .collect();
+
+    let total = filtered.len();
+    let pages = total.div_ceil(HASH_PAGE_SIZE).max(1);
+    let page = ui.get_hash_page().clamp(1, pages as i32);
+    let start = (page as usize - 1) * HASH_PAGE_SIZE;
+    let end = (start + HASH_PAGE_SIZE).min(total);
+    let model: Vec<HashRow> = filtered
+        .get(start..end)
+        .unwrap_or(&[])
+        .iter()
+        .map(|row| hash_row_model(row, &selected))
+        .collect();
+
+    ui.set_hash_rows(ModelRc::new(VecModel::from(model)));
+    ui.set_hash_total(total as i32);
+    ui.set_hash_page(page);
+    ui.set_hash_pages(pages as i32);
+    ui.set_hash_range_text(
+        if total == 0 {
+            "共 0 条".to_string()
+        } else {
+            format!("共 {total} 条 · 显示 {}-{} 条 · 每页 {HASH_PAGE_SIZE}", start + 1, end)
+        }
+        .into(),
+    );
+}
+
+fn refresh_hash_info(ui: &AppWindow) {
+    let source = raw_path(&ui.get_tool_source().to_string());
+    let db = hash_db_path(
+        source.as_deref().unwrap_or(Path::new("")),
+        &ui.get_tool_output().to_string(),
+    );
+    ui.set_hash_db_info(hash_info_text(&db).into());
+    ui.set_hash_root_config(hash_root_config_path().to_string_lossy().to_string().into());
+}
+
+fn refresh_hash_roots(ui: &AppWindow) {
+    load_hash_roots();
+    let entries = HASH_ROOTS.lock().unwrap().clone();
+    let model: Vec<HashRoot> = entries
+        .iter()
+        .map(|entry| {
+            let info = hashscan::db_info(&entry.db);
+            HashRoot {
+                checked: entry.checked,
+                path: entry.path.to_string_lossy().to_string().into(),
+                db: entry
+                    .db
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| entry.db.to_string_lossy().to_string())
+                    .into(),
+                records: format!("有效 {} / 共 {}", info.active, info.records).into(),
+                last: hashscan::fmt_time(Some(info.last_scan)).into(),
+                mode: if info.last_scan > 0.0 { "完整建档" } else { "—" }.into(),
+                enabled: entry.enabled,
+            }
+        })
+        .collect();
+    ui.set_hash_roots(ModelRc::new(VecModel::from(model)));
+    ui.set_hash_root_config(hash_root_config_path().to_string_lossy().to_string().into());
+}
+
+fn mirror_row_matches(kind: hashscan::MirrorKind, filter: i32) -> bool {
+    match filter {
+        1 => kind == hashscan::MirrorKind::UpdateLeft,
+        2 => kind == hashscan::MirrorKind::UpdateRight,
+        3 => kind == hashscan::MirrorKind::Different,
+        4 => kind == hashscan::MirrorKind::OnlyLeft,
+        5 => kind == hashscan::MirrorKind::OnlyRight,
+        6 => kind == hashscan::MirrorKind::Same,
+        _ => true,
+    }
+}
+
+fn refresh_hash_mirror(ui: &AppWindow) {
+    let summary = HASH_MIRROR.lock().unwrap().clone().unwrap_or_default();
+    let filter = ui.get_hash_mirror_filter();
+    let context = HASH_MIRROR_CTX.lock().unwrap().clone();
+    let mut shown = 0usize;
+    let rows: Vec<HashMirrorRow> = summary
+        .rows
+        .iter()
+        .filter(|row| mirror_row_matches(row.kind, filter))
+        .take(3000)
+        .map(|row| {
+            shown += 1;
+            HashMirrorRow {
+                kind: row.kind.code(),
+                left_rel: row.left_rel.clone().into(),
+                right_rel: row.right_rel.clone().into(),
+                left_size: row.left_size.map(hash_size_text).unwrap_or_default().into(),
+                right_size: row.right_size.map(hash_size_text).unwrap_or_default().into(),
+                left_time: hashscan::fmt_time(row.left_mtime).into(),
+                right_time: hashscan::fmt_time(row.right_mtime).into(),
+                left_sha: row.left_sha.clone().into(),
+                right_sha: row.right_sha.clone().into(),
+                has_left: !row.left_rel.is_empty(),
+                has_right: !row.right_rel.is_empty(),
+            }
+        })
+        .collect();
+    ui.set_hash_mirror_rows(ModelRc::new(VecModel::from(rows)));
+    let plain_diff = summary
+        .different
+        .saturating_sub(summary.update_left + summary.update_right);
+    let total = summary.rows.len();
+    let note = if shown < total && filter == 0 {
+        format!("，仅渲染前 {shown} 条")
+    } else {
+        String::new()
+    };
+    ui.set_hash_mirror_summary(
+        format!(
+            "全部 {total}｜一致 {}｜左侧更新 {}｜右侧更新 {}｜内容不同 {}｜只在左边 {}｜只在右边 {}{note}",
+            summary.same,
+            summary.update_left,
+            summary.update_right,
+            plain_diff,
+            summary.left_only,
+            summary.right_only
+        )
+        .into(),
+    );
+    ui.set_hash_mirror_left_count(format!("{} 条", summary.left_records).into());
+    ui.set_hash_mirror_right_count(format!("{} 条", summary.right_records).into());
+    if let Some(context) = context {
+        ui.set_hash_mirror_left(context.left_root.to_string_lossy().to_string().into());
+        ui.set_hash_mirror_right(context.right_root.to_string_lossy().to_string().into());
+        ui.set_hash_mirror_mode(context.mode);
+    }
+}
+
+fn run_hash_mirror(ui: &AppWindow) -> Result<(), String> {
+    let context = HASH_MIRROR_CTX
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "没有可用的镜像比对目录。".to_string())?;
+    let summary = if context.mode == 1 {
+        hashscan::compare_dbs_by_hash(&context.left_db, &context.right_db)?
+    } else {
+        hashscan::compare_dbs(&context.left_db, &context.right_db, true)?
+    };
+    *HASH_MIRROR.lock().unwrap() = Some(summary);
+    ui.set_hash_mirror_filter(0);
+    refresh_hash_mirror(ui);
+    Ok(())
+}
+
+fn open_hash_mirror(
+    ui: &AppWindow,
+    left_root: PathBuf,
+    left_db: PathBuf,
+    right_root: PathBuf,
+    right_db: PathBuf,
+) {
+    *HASH_MIRROR_CTX.lock().unwrap() = Some(MirrorCtx {
+        left_root,
+        left_db,
+        right_db,
+        right_root,
+        mode: 0,
+    });
+    if let Err(error) = run_hash_mirror(ui) {
+        show_error(&error);
+        return;
+    }
+    ui.set_hash_mirror_open(true);
+}
+
+fn open_hash_duplicates(ui: &AppWindow, root: &Path, groups: Vec<hashscan::DupGroup>) {
+    let mut rows = Vec::new();
+    let mut paths = Vec::new();
+    let mut reclaim = 0u64;
+    for (group_index, group) in groups.iter().enumerate() {
+        if let Some(size) = group.size {
+            reclaim += size.saturating_mul(group.paths.len().saturating_sub(1) as u64);
+        }
+        rows.push(HashDupRow {
+            header: true,
+            title: format!(
+                "重复组 {} · {} 个文件",
+                group_index + 1,
+                group.paths.len()
+            )
+            .into(),
+            path: String::new().into(),
+            detail: group
+                .size
+                .map(hash_size_text)
+                .unwrap_or_else(|| "—".into())
+                .into(),
+        });
+        paths.push(String::new());
+        for path in &group.paths {
+            rows.push(HashDupRow {
+                header: false,
+                title: String::new().into(),
+                path: path.clone().into(),
+                detail: group.sha256.chars().take(12).collect::<String>().into(),
+            });
+            paths.push(path.clone());
+        }
+    }
+    let summary = format!(
+        "共 {} 组重复 · 涉及 {} 个文件 · 估算可回收 {}",
+        groups.len(),
+        paths.iter().filter(|path| !path.is_empty()).count(),
+        hash_size_text(reclaim)
+    );
+    *HASH_DUP_GROUPS.lock().unwrap() = groups;
+    *HASH_DUP_PATHS.lock().unwrap() = paths;
+    ui.set_hash_dup_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_hash_dup_root(root.to_string_lossy().to_string().into());
+    ui.set_hash_dup_summary(summary.into());
+    ui.set_hash_dup_open(true);
+}
+
+fn hash_visible_relative(ui: &AppWindow, index: i32) -> Option<String> {
+    ui.get_hash_rows()
+        .iter()
+        .nth(index.max(0) as usize)
+        .map(|row| row.rel.to_string())
+}
+
+fn hash_source_root(ui: &AppWindow) -> Option<PathBuf> {
+    raw_path(&ui.get_tool_source().to_string())
+}
+
+fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_tool_running() {
+        return;
+    }
+    let Some(source) = hash_source_root(&ui) else {
+        show_error("请填写有效的扫描根目录！");
+        return;
+    };
+    if !source.is_dir() {
+        show_error("扫描根目录不存在或不是目录！");
+        return;
+    }
+    let mut db = hash_db_path(&source, &ui.get_tool_output().to_string());
+    if db.is_dir() {
+        db = db.join("filehash.db");
+    }
+    let mode = if fill_only {
+        hashscan::Mode::Full
+    } else {
+        hashscan::Mode::from_index(i64::from(ui.get_tool_select()))
+    };
+    let options = hashscan::Options {
+        source: source.clone(),
+        db: db.clone(),
+        mode,
+        recursive: ui.get_tool_check1(),
+        sample: (ui.get_tool_number().max(1)) as usize,
+    };
+    let db_for_rows = db.clone();
+    HASH_SELECTED.lock().unwrap().clear();
+    ui.set_tool_output(db.to_string_lossy().to_string().into());    ui.set_tool_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
+    ui.set_tool_running(true);
+    ui.set_tool_progress(0);
+    ui.set_tool_progress_text("0%".into());
+    ui.set_hash_scan_summary("".into());
+    ui.set_tool_status(format!("正在{}：{}", if fill_only { "补齐哈希" } else { "扫描" }, source.display()).into());
+
+    let worker = weak.clone();
+    std::thread::spawn(move || {
+        let logger = worker.clone();
+        let mut log = move |message: String, level: u8| {
+            push_tool_log(&logger, message, i32::from(level));
+        };
+        let started = std::time::Instant::now();
+        let result = if fill_only {
+            hashscan::fill_missing(&db, &source, &mut log)
+        } else {
+            hashscan::run(options, &mut log)
+        };
+        match result {
+            Ok(summary) => {
+                let text = format!(
+                    "完成：文件 {}｜新增 {}｜变更 {}｜缺失 {}｜补哈希 {}｜一致 {}｜失败 {}",
+                    summary.files,
+                    summary.new,
+                    summary.changed,
+                    summary.missing,
+                    summary.filled,
+                    summary.same,
+                    summary.errors
+                );
+                push_tool_log(&worker, format!("{text}；耗时 {:.2} 秒", started.elapsed().as_secs_f64()), 1);
+                {
+                    // 扫描结束后表格展示整库现状；本次新增/变更等状态覆盖到对应行，
+                    // 没有差异的记录仍以“有效”出现，避免全量一致时列表变空。
+                    let mut diffs: HashMap<String, hashscan::DiffRow> = summary
+                        .rows
+                        .into_iter()
+                        .map(|row| (row.rel_path.to_lowercase(), row))
+                        .collect();
+                    let mut rows = hashscan::load_records(&db_for_rows).unwrap_or_default();
+                    for row in rows.iter_mut() {
+                        if let Some(diff) = diffs.remove(&row.rel_path.to_lowercase()) {
+                            *row = diff;
+                        } else if row.kind != hashscan::DiffKind::Missing {
+                            row.kind = hashscan::DiffKind::Same;
+                            row.note = "库内一致".into();
+                        }
+                    }
+                    rows.extend(diffs.into_values());
+                    *HASH_ROWS.lock().unwrap() = rows;
+                }
+                let total_rows = HASH_ROWS.lock().unwrap().len();
+                let ui_worker = worker.clone();
+                let text_for_ui = text.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_worker.upgrade() {
+                        ui.set_hash_page(1);
+                        refresh_hash_rows(&ui);
+                        refresh_hash_info(&ui);
+                        ui.set_hash_scan_summary(text_for_ui.clone().into());
+                        ui.set_tool_status(text_for_ui.into());
+                        ui.set_tool_progress(100);
+                        ui.set_tool_progress_text(format!("{total_rows} 条").into());
+                        ui.set_tool_running(false);
+                    }
+                });
+            }
+            Err(error) => {
+                push_tool_log(&worker, format!("处理失败：{error}"), 2);
+                let ui_worker = worker.clone();
+                let message = error.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_worker.upgrade() {
+                        ui.set_tool_running(false);
+                        ui.set_tool_status(format!("处理失败：{message}").into());
+                        show_error(&message);
+                    }
+                });
+            }
+        }
+    });
+}
+
+fn load_hash_view(ui: &AppWindow) {
+    let Some(source) = hash_source_root(ui) else {
+        show_error("请先填写扫描根目录或数据库所在目录。");
+        return;
+    };
+    let db = hash_db_path(&source, &ui.get_tool_output().to_string());
+    match hashscan::load_records(&db) {
+        Ok(records) => {
+            let count = records.len();
+            *HASH_ROWS.lock().unwrap() = records;
+            refresh_hash_rows(ui);
+            refresh_hash_info(ui);
+            ui.set_hash_scan_summary(format!("已从库读取 {count} 条记录").into());
+            ui.set_tool_status(format!("已读取数据库：{}（{count} 条）", db.display()).into());
+        }
+        Err(error) => {
+            ui.set_tool_status(format!("读取失败：{error}").into());
+            show_error(&error);
+        }
+    }
+}
+
+fn export_hash_csv(ui: &AppWindow) {
+    let Some(source) = hash_source_root(ui) else {
+        show_error("请先填写扫描根目录。");
+        return;
+    };
+    let db = hash_db_path(&source, &ui.get_tool_output().to_string());
+    if !db.is_file() {
+        show_error("当前数据库不存在，请先扫描或点「查看」。");
+        return;
+    }
+    let default_name = format!(
+        "hash_{}.csv",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    );
+    let Some(out) = rfd::FileDialog::new()
+        .set_title("导出哈希结果 CSV")
+        .set_file_name(default_name)
+        .add_filter("CSV", &["csv"])
+        .save_file()
+    else {
+        return;
+    };
+    match hashscan::export_csv(&db, Some(&source), &out) {
+        Ok(count) => {
+            ui.set_tool_status(format!("已导出 {count} 行 → {}", out.display()).into());
+            show_info("导出完成", &format!("已导出 {count} 行到：\n{}", out.display()));
+        }
+        Err(error) => {
+            ui.set_tool_status(format!("导出失败：{error}").into());
+            show_error(&error);
+        }
+    }
+}
+
+fn merge_hash_dbs(weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_tool_running() {
+        return;
+    }
+    let Some(source) = hash_source_root(&ui) else {
+        show_error("请先填写扫描根目录。");
+        return;
+    };
+    ui.set_tool_running(true);
+    ui.set_tool_status("正在合并数据库…".into());
+    let worker = weak.clone();
+    std::thread::spawn(move || {
+        let logger = worker.clone();
+        let mut log = move |message: String, level: u8| {
+            push_tool_log(&logger, message, i32::from(level));
+        };
+        let result = hashscan::plan_merge(&source, true)
+            .and_then(|plan| hashscan::merge_dbs(&plan, &mut log));
+        let ui_worker = worker.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_worker.upgrade() {
+                ui.set_tool_running(false);
+                match result {
+                    Ok(summary) => {
+                        let text = format!(
+                            "合并完成：新增 {}｜更新 {}｜跳过 {}｜删除来源库 {} 个",
+                            summary.inserted, summary.updated, summary.skipped, summary.removed
+                        );
+                        ui.set_tool_status(text.clone().into());
+                        ui.set_hash_scan_summary(text.into());
+                        refresh_hash_info(&ui);
+                    }
+                    Err(error) => {
+                        ui.set_tool_status(format!("合并失败：{error}").into());
+                        show_error(&error);
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn find_parent_hash_db(ui: &AppWindow) {
+    let Some(mut cursor) = hash_source_root(ui) else {
+        show_error("请先填写扫描根目录。");
+        return;
+    };
+    while let Some(parent) = cursor.parent() {
+        let candidate = parent.join("filehash.db");
+        if candidate.is_file() {
+            ui.set_tool_source(parent.to_string_lossy().to_string().into());
+            ui.set_tool_output(candidate.to_string_lossy().to_string().into());
+            refresh_hash_info(ui);
+            ui.set_tool_status(format!("已切换到上级库：{}", candidate.display()).into());
+            return;
+        }
+        cursor = parent.to_path_buf();
+    }
+    show_info("没有上级库", "从当前目录向上没有找到 filehash.db。");
+}
+
 fn apply_tool_defaults(ui: &AppWindow, page: i32) {
-    ui.set_tool_output("".into());
+    let previous = LAST_TOOL_PAGE.swap(page, Ordering::SeqCst);
+    if previous >= 0 && previous != page {
+        save_current_tool_dirs(ui, previous);
+    }
     ui.set_tool_text("".into());
     ui.set_tool_text2("".into());
     ui.set_tool_number(0);
+    ui.set_tool_number2(50);
+    ui.set_tool_text2_follow(false);
     ui.set_tool_select(0);
     ui.set_tool_check1(false);
     ui.set_tool_check2(false);
@@ -435,11 +1183,21 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
     ui.set_tool_check5(false);
     ui.set_tool_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
     ui.set_tool_status("设置路径与参数后点击开始。".into());
+    // 所有页面日志默认折叠；下面按用户清单把指定页默认展开。
+    ui.set_tool_log_expanded(false);
+    ui.set_rename_log_expanded(false);
+    ui.set_group_log_expanded(false);
+    ui.set_flatten_log_expanded(false);
+    ui.set_empty_log_expanded(false);
     match page {
+        0 => ui.set_group_log_expanded(true),
+        2 => ui.set_flatten_log_expanded(true),
+        3 => ui.set_empty_log_expanded(true),
         4 => {
             ui.set_tool_check1(true);
             ui.set_tool_check2(true);
             ui.set_tool_check3(true);
+            ui.set_tool_log_expanded(true);
         }
         5 => {
             ui.set_tool_number(3);
@@ -450,12 +1208,24 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
             ui.set_tool_text("1".into());
         }
         7 => {
-            // 与 Python ⑧ 默认一致：640p + AV1 + 硬烧字幕 + 递归；归档默认关（源文件留原位）。
-            ui.set_tool_select(1);
-            ui.set_tool_check1(true);
-            ui.set_tool_check4(true);
-            ui.set_tool_check3(true);
-            ui.set_tool_number(36); // 640p 实际用编码器默认值，此值仅作显示参考
+            // 与 Python ⑧ 默认一致：640p + AV1 + 硬烧字幕；归档/窗口/提示音默认关。
+            ui.set_vc_mode(0);
+            ui.set_vc_codec(1);
+            ui.set_vc_quality(36);
+            ui.set_vc_concurrency(4);
+            ui.set_vc_burn(true);
+            ui.set_vc_keep_dv(false);
+            ui.set_vc_move_success(false);
+            ui.set_vc_move_fail(false);
+            ui.set_vc_move_grow(false);
+            ui.set_vc_show_console(false);
+            ui.set_vc_done_sound(false);
+            ui.set_vc_overall_progress(0);
+            ui.set_vc_overall_text("0%（0/0）".into());
+            ui.set_vc_selected_count(0);
+            ui.set_vc_all_selected(false);
+            refresh_video_list(ui);
+            refresh_video_param_ui(ui);
         }
         8 => {
             ui.set_tool_check1(true);
@@ -464,23 +1234,28 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
         }
         9 => {
             ui.set_tool_text("mp4 mkv mov avi ts flv wmv webm m4v".into());
+            ui.set_tool_log_expanded(true);
         }
         10 => {
             ui.set_tool_text(
                 "ts flv mp4 mkv mov m4v avi wmv webm mpg mpeg m2ts mts f4v 3gp rmvb rm asf vob"
                     .into(),
             );
-            ui.set_tool_number(4);
+            ui.set_tool_number(2);
             ui.set_tool_check1(true);
             ui.set_tool_check2(true);
+            ui.set_tool_log_expanded(true);
         }
         11 => {
             ui.set_tool_text("mp4 mkv mov avi ts flv wmv webm m4v".into());
             ui.set_tool_text2("srt ass ssa sub".into());
+            ui.set_tool_check4(true);
+            ui.set_tool_log_expanded(true);
         }
         12 => {
             ui.set_tool_number(100);
             ui.set_tool_check1(true);
+            ui.set_tool_log_expanded(true);
         }
         13 => {
             ui.set_tool_number(100);
@@ -489,41 +1264,94 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
         }
         14 => {
             ui.set_tool_text("记录".into());
-            ui.set_tool_check1(true);
-            ui.set_tool_check2(true);
-            ui.set_tool_check3(true);
+            // 三个智能模式默认不勾选，由用户按需开启。
+            ui.set_tool_check1(false);
+            ui.set_tool_check2(false);
+            ui.set_tool_check3(false);
         }
         15 => {
             ui.set_tool_text("C:/Windows/Fonts/simhei.ttf".into());
             ui.set_tool_text2("50".into());
+            ui.set_tool_number2(50);
             ui.set_tool_number(16);
         }
         16 => {
             ui.set_tool_text(".txt".into());
+            ui.set_tool_text2(".txt".into());
+            ui.set_tool_text2_follow(true);
+            ui.set_tool_log_expanded(true);
         }
         18 => {
             ui.set_tool_text("加密".into());
             ui.set_tool_text2("zip rar 7z".into());
+            ui.set_tool_log_expanded(true);
         }
         19 => {
             ui.set_tool_number(8);
             ui.set_tool_text("5".into());
+            ui.set_rs_backup_source("".into());
+            ui.set_rs_backup_output("".into());
+            ui.set_rs_restore_source("".into());
+            ui.set_rs_restore_output("".into());
+            ui.set_rs_shares(8);
+            ui.set_rs_threshold(5);
+            ui.set_rs_password("".into());
+            ui.set_rs_restore_password("".into());
+            ui.set_rs_encrypt(false);
+            ui.set_rs_encrypt_filename(false);
+            ui.set_tool_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
+            ui.set_tool_status("设置备份/恢复参数后点击对应按钮。".into());
+            ui.set_tool_log_expanded(true);
         }
         20 => {
-            ui.set_tool_select(1);
+            ui.set_tool_select(2);
             ui.set_tool_number(100);
             ui.set_tool_check1(true);
+            ui.set_tool_status("选择扫描目录和模式后点击「开始扫描」。".into());
         }
         21 => {
             ui.set_tool_number(16);
             ui.set_tool_check1(true);
+            ui.set_tool_log_expanded(true);
         }
         _ => {}
+    }
+    load_tool_dirs(ui, page);
+    if page == 20 {
+        refresh_hash_info(ui);
+        refresh_hash_roots(ui);
+        if let Some(source) = hash_source_root(ui) {
+            let db = hash_db_path(&source, &ui.get_tool_output().to_string());
+            if db.is_file() {
+                if let Ok(records) = hashscan::load_records(&db) {
+                    *HASH_ROWS.lock().unwrap() = records;
+                }
+            }
+        }
+        refresh_hash_rows(ui);
     }
 }
 
 fn is_migrated(page: usize) -> bool {
     matches!(page, 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21)
+}
+
+fn log_chars(time: &str, message: &str) -> i32 {
+    (time.chars().count() + message.chars().count() + 2).min(i32::MAX as usize) as i32
+}
+
+fn make_log_line(
+    time: slint::SharedString,
+    message: slint::SharedString,
+    level: i32,
+) -> LogLine {
+    let chars = log_chars(time.as_str(), message.as_str());
+    LogLine {
+        time,
+        message,
+        level,
+        chars,
+    }
 }
 
 fn start_tool(weak: &slint::Weak<AppWindow>) {
@@ -542,25 +1370,52 @@ fn start_tool(weak: &slint::Weak<AppWindow>) {
         return;
     }
     let raw = ui.get_tool_source().to_string();
-    let Some(source) = raw_path(&raw) else {
-        show_error("请填写有效的源目录！");
-        return;
+    let source_opt = raw_path(&raw);
+    // ⑧/⑬：待处理列表里有文件时不再要求源目录。
+    let explicit_files = if page == 7 {
+        video_items_snapshot()
+    } else if page == 13 {
+        image_items_snapshot()
+    } else {
+        Vec::new()
     };
-    // ⑳ 备份/恢复、⑧ 视频压制的输入可以是文件；其余页面要求目录。
-    if page == 19 {
-        if !source.is_file() {
-            show_error("请填写要备份 / 恢复的文件路径（.rsmeta 或 .rs.NNN）。");
+    let source = if matches!(page, 7 | 13) && !explicit_files.is_empty() {
+        source_opt
+            .filter(|path| path.exists())
+            .unwrap_or_else(|| explicit_files[0].clone())
+    } else {
+        let Some(source) = source_opt else {
+            show_error(if page == 7 {
+                "请把视频拖入待处理列表，或填写有效的视频文件 / 目录！"
+            } else if page == 13 {
+                "请把图片拖入待处理列表，或填写有效的图片目录！"
+            } else {
+                "请填写有效的源目录！"
+            });
+            return;
+        };
+        // ⑳ 备份/恢复、⑧ 视频压制的输入可以是文件；其余页面要求目录。
+        if page == 19 {
+            if !source.is_file() {
+                show_error("请填写要备份 / 恢复的文件路径（.rsmeta 或 .rs.NNN）。");
+                return;
+            }
+        } else if page == 7 {
+            if !source.is_file() && !source.is_dir() {
+                show_error("请填写有效的视频文件或目录！");
+                return;
+            }
+        } else if page == 13 {
+            if !source.is_file() && !source.is_dir() {
+                show_error("请填写有效的图片文件或目录！");
+                return;
+            }
+        } else if !source.is_dir() {
+            show_error("请填写有效的源目录！");
             return;
         }
-    } else if page == 7 {
-        if !source.is_file() && !source.is_dir() {
-            show_error("请填写有效的视频文件或目录！");
-            return;
-        }
-    } else if !source.is_dir() {
-        show_error("请填写有效的源目录！");
-        return;
-    }
+        source
+    };
 
     if page == 5 || page == 6 {
         start_rename_plan(weak, page, source);
@@ -570,10 +1425,6 @@ fn start_tool(weak: &slint::Weak<AppWindow>) {
     let output = raw_path(&ui.get_tool_output().to_string());
     if page == 21 && output.is_none() {
         show_error("请填写目标目录！");
-        return;
-    }
-    if matches!(page, 10 | 15) && output.is_none() {
-        show_error("请填写输出目录！");
         return;
     }
 
@@ -589,7 +1440,12 @@ fn start_tool(weak: &slint::Weak<AppWindow>) {
         check4: ui.get_tool_check4(),
         check5: ui.get_tool_check5(),
         select: ui.get_tool_select(),
-        text2: ui.get_tool_text2().to_string(),
+        text2: if page == 15 {
+            ui.get_tool_number2().to_string()
+        } else {
+            ui.get_tool_text2().to_string()
+        },
+        files: explicit_files,
     };
 
     if page == 21 {
@@ -778,6 +1634,19 @@ static EDIT_ITEMS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 /// 原始拖入/选择的路径（文件夹不展开）。切换「遍历子文件夹 / 仅处理文件夹」时据此重新展开。
 static EDIT_SOURCE: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static EDIT_PLAN: OnceLock<Mutex<Option<rename_tools::Plan>>> = OnceLock::new();
+/// 资源管理器多选拖入时 winit 会逐个文件触发事件，这里先攒 200ms 再一次性添加。
+static EDIT_DROP_PENDING: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+static EDIT_DROP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 读取过程中又拖入的项目，等上一轮扫描结束后自动接着添加。
+static EDIT_DEFERRED_ADD: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+
+fn edit_deferred_add() -> &'static Mutex<Vec<PathBuf>> {
+    EDIT_DEFERRED_ADD.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn edit_drop_pending() -> &'static Mutex<Vec<PathBuf>> {
+    EDIT_DROP_PENDING.get_or_init(|| Mutex::new(Vec::new()))
+}
 
 fn edit_items() -> &'static Mutex<Vec<PathBuf>> {
     EDIT_ITEMS.get_or_init(|| Mutex::new(Vec::new()))
@@ -787,11 +1656,955 @@ fn edit_source() -> &'static Mutex<Vec<PathBuf>> {
     EDIT_SOURCE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// 按当前模式把原始路径展开成最终待处理项：
-/// - 仅处理文件夹：只留文件夹本身及其直接子文件夹（忽略文件）；
-/// - 否则按 recursive 收集文件夹内的文件（recursive=true 含子目录）。
-fn expand_edit_source(source: &[PathBuf], dirs_only: bool, recursive: bool) -> Vec<PathBuf> {
-    rename_tools::expand_items(source, dirs_only, recursive)
+/// ⑧ 待处理视频列表（只存视频文件）。
+static VIDEO_ITEMS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+/// ⑧ 列表里每行的媒体信息 / 状态 / 进度。
+static VIDEO_STATE: OnceLock<Mutex<HashMap<PathBuf, VideoRowState>>> = OnceLock::new();
+/// ⑧ 勾选的待处理文件。
+static VIDEO_SELECTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+/// 资源管理器多选拖入时逐文件事件先攒批。
+static VIDEO_DROP_PENDING: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+static VIDEO_DROP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// ⑬ 图片压缩：待处理图片（拖入列表）。
+static TOOL_IMAGES: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+/// ⑬ 图片压缩：每个文件的处理状态。
+static IMAGE_STATE: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+
+#[derive(Clone)]
+struct ImageOptionsState {
+    save_mode: i32,
+    output_dir: String,
+    enable_compress: bool,
+    keep_exif: bool,
+    encoder: i32,
+    collect_failed: bool,
+    fail_dir: String,
+    out_format: i32,
+    quality: i32,
+    multithread: bool,
+    remember: bool,
+    force: bool,
+    enable_log: bool,
+}
+
+impl Default for ImageOptionsState {
+    fn default() -> Self {
+        Self {
+            save_mode: 0,
+            output_dir: String::new(),
+            enable_compress: true,
+            keep_exif: true,
+            encoder: 0,
+            collect_failed: false,
+            fail_dir: "dist".into(),
+            out_format: 1,
+            quality: 100,
+            multithread: true,
+            remember: true,
+            force: false,
+            enable_log: false,
+        }
+    }
+}
+
+static IMAGE_OPTIONS: OnceLock<Mutex<ImageOptionsState>> = OnceLock::new();
+static IMAGE_START_AFTER_OPTIONS: AtomicBool = AtomicBool::new(false);
+
+fn image_options_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("image-options.json")))
+        .unwrap_or_else(|| PathBuf::from("image-options.json"))
+}
+
+fn load_image_options() -> Option<ImageOptionsState> {
+    let text = std::fs::read_to_string(image_options_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let defaults = ImageOptionsState::default();
+    Some(ImageOptionsState {
+        save_mode: value
+            .get("save_mode")
+            .and_then(serde_json::Value::as_i64)
+            .map(|v| v as i32)
+            .unwrap_or(defaults.save_mode),
+        output_dir: value
+            .get("output_dir")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&defaults.output_dir)
+            .to_string(),
+        enable_compress: value
+            .get("enable_compress")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(defaults.enable_compress),
+        keep_exif: value
+            .get("keep_exif")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(defaults.keep_exif),
+        encoder: value
+            .get("encoder")
+            .and_then(serde_json::Value::as_i64)
+            .map(|v| v as i32)
+            .unwrap_or(defaults.encoder),
+        collect_failed: value
+            .get("collect_failed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(defaults.collect_failed),
+        fail_dir: value
+            .get("fail_dir")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&defaults.fail_dir)
+            .to_string(),
+        out_format: value
+            .get("out_format")
+            .and_then(serde_json::Value::as_i64)
+            .map(|v| v as i32)
+            .unwrap_or(defaults.out_format),
+        quality: value
+            .get("quality")
+            .and_then(serde_json::Value::as_i64)
+            .map(|v| v as i32)
+            .unwrap_or(defaults.quality),
+        multithread: value
+            .get("multithread")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(defaults.multithread),
+        remember: value
+            .get("remember")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(defaults.remember),
+        force: value
+            .get("force")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(defaults.force),
+        enable_log: value
+            .get("enable_log")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(defaults.enable_log),
+    })
+}
+
+fn save_image_options(options: &ImageOptionsState) {
+    let value = serde_json::json!({
+        "save_mode": options.save_mode,
+        "output_dir": options.output_dir,
+        "enable_compress": options.enable_compress,
+        "keep_exif": options.keep_exif,
+        "encoder": options.encoder,
+        "collect_failed": options.collect_failed,
+        "fail_dir": options.fail_dir,
+        "out_format": options.out_format,
+        "quality": options.quality,
+        "multithread": options.multithread,
+        "remember": options.remember,
+        "force": options.force,
+        "enable_log": options.enable_log,
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&value) {
+        let _ = std::fs::write(image_options_path(), text);
+    }
+}
+
+fn image_options() -> &'static Mutex<ImageOptionsState> {
+    IMAGE_OPTIONS.get_or_init(|| Mutex::new(load_image_options().unwrap_or_default()))
+}
+
+fn image_states() -> &'static Mutex<HashMap<PathBuf, String>> {
+    IMAGE_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Clone, Default)]
+struct ImageResultInfo {
+    quality: Option<u8>,
+    before: Option<u64>,
+    after: Option<u64>,
+    category: i32,
+}
+
+static IMAGE_RESULTS: OnceLock<Mutex<HashMap<PathBuf, ImageResultInfo>>> = OnceLock::new();
+
+fn image_results() -> &'static Mutex<HashMap<PathBuf, ImageResultInfo>> {
+    IMAGE_RESULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+/// ⑨ 视频合并：资源管理器拖入逐文件事件先攒批。
+static MERGE_DROP_PENDING: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+static MERGE_DROP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// ⑬ 图片压缩：资源管理器拖入逐文件事件先攒批。
+static IMAGE_DROP_PENDING: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+static IMAGE_DROP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// ⑧ 编码器探测结果（启动时后台跑一次，NVENC/QSV 需要真跑 0.2 秒验证）。
+static ENCODER_SET: OnceLock<Mutex<Option<encode::EncoderSet>>> = OnceLock::new();
+
+/// 目录输入框在窗口中的绝对矩形（逻辑像素），用于原生拖放命中测试。
+#[derive(Clone, Copy)]
+struct PathDropField {
+    page: i32,
+    field: i32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+static PATH_DROP_FIELDS: OnceLock<Mutex<Vec<PathDropField>>> = OnceLock::new();
+
+/// 每个工具页各自记住源目录 / 输出目录，切页不再互相串。
+static TOOL_DIRS: OnceLock<Mutex<HashMap<i32, (String, String)>>> = OnceLock::new();
+static LAST_TOOL_PAGE: AtomicI32 = AtomicI32::new(-1);
+
+fn tool_dirs() -> &'static Mutex<HashMap<i32, (String, String)>> {
+    TOOL_DIRS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn save_current_tool_dirs(ui: &AppWindow, page: i32) {
+    if page < 0 {
+        return;
+    }
+    let entry = (
+        ui.get_tool_source().to_string(),
+        ui.get_tool_output().to_string(),
+    );
+    tool_dirs().lock().unwrap().insert(page, entry);
+}
+
+fn load_tool_dirs(ui: &AppWindow, page: i32) {
+    let entry = tool_dirs()
+        .lock()
+        .unwrap()
+        .get(&page)
+        .cloned()
+        .unwrap_or_default();
+    ui.set_tool_source(entry.0.into());
+    ui.set_tool_output(entry.1.into());
+}
+
+fn path_drop_fields() -> &'static Mutex<Vec<PathDropField>> {
+    PATH_DROP_FIELDS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn path_drop_field_at(page: i32, x: f32, y: f32) -> Option<i32> {
+    let fields = path_drop_fields().lock().unwrap();
+    fields.iter().rev().find(|field| {
+        field.page == page
+            && x >= field.x
+            && x <= field.x + field.width
+            && y >= field.y
+            && y <= field.y + field.height
+    }).map(|field| field.field)
+}
+
+/// 处理一次文件 / 目录拖落：先按落点找路径输入框，找不到再走各页面的批量导入。
+fn handle_dropped_path(ui: &AppWindow, path: PathBuf, x: Option<(f32, f32)>) {
+    let page = ui.get_current_page();
+    // 先看是否落在路径输入框上：目录页只填目录，⑳/㉑ 的源框也接受文件。
+    if path.is_dir() || ((page == 19 || page == 20) && path.is_file()) {
+        if let Some((px, py)) = x {
+            if let Some(field) = path_drop_field_at(page, px, py) {
+                if apply_path_field_drop(ui, field, &path) {
+                    return;
+                }
+            }
+        }
+    }
+    match page {
+        6 => queue_dropped_item(&ui.as_weak(), path),
+        7 => queue_dropped_video(&ui.as_weak(), path),
+        8 => queue_dropped_merge(&ui.as_weak(), path),
+        13 => queue_dropped_image(&ui.as_weak(), path),
+        19 | 20 => {
+            if path.is_dir() {
+                if page == 19 {
+                    apply_path_field_drop(ui, 1, &path);
+                } else {
+                    apply_path_field_drop(ui, 2, &path);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Default)]
+struct VideoRowState {
+    meta: Option<encode::VideoMeta>,
+    probed: bool,
+    status: String,
+    progress: i32,
+}
+
+fn video_items() -> &'static Mutex<Vec<PathBuf>> {
+    VIDEO_ITEMS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn video_states() -> &'static Mutex<HashMap<PathBuf, VideoRowState>> {
+    VIDEO_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn video_selected() -> &'static Mutex<HashSet<PathBuf>> {
+    VIDEO_SELECTED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn video_drop_pending() -> &'static Mutex<Vec<PathBuf>> {
+    VIDEO_DROP_PENDING.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn merge_drop_pending() -> &'static Mutex<Vec<PathBuf>> {
+    MERGE_DROP_PENDING.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn image_drop_pending() -> &'static Mutex<Vec<PathBuf>> {
+    IMAGE_DROP_PENDING.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn video_items_snapshot() -> Vec<PathBuf> {
+    video_items().lock().unwrap().clone()
+}
+
+fn tool_images() -> &'static Mutex<Vec<PathBuf>> {
+    TOOL_IMAGES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn image_items_snapshot() -> Vec<PathBuf> {
+    tool_images().lock().unwrap().clone()
+}
+
+fn short_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1_048_576 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    }
+}
+
+/// 图片列表：文件名 / 路径 / 大小 / 量化质量 / 压缩后大小 / 节省 / 状态。
+fn build_image_rows(files: &[PathBuf]) -> Vec<ImageItem> {
+    let results = image_results().lock().unwrap().clone();
+    files
+        .iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            let format = path
+                .extension()
+                .map(|value| value.to_string_lossy().to_uppercase())
+                .unwrap_or_else(|| "—".into());
+            let info = results.get(path).cloned().unwrap_or_default();
+            let before = info
+                .before
+                .unwrap_or_else(|| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0));
+            let size = if before > 0 { short_size(before) } else { String::new() };
+            let resolution = image::ImageReader::open(path)
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok())
+                .map(|(width, height)| format!("{width}×{height}"))
+                .unwrap_or_else(|| "读取失败".into());
+            let source_quality = info
+                .quality
+                .or_else(|| image_compress::estimate_jpeg_quality(path));
+            let quality = source_quality
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "—".into());
+            let after_size = info
+                .after
+                .map(short_size)
+                .unwrap_or_else(|| "—".into());
+            let saved = match info.category {
+                1 => info.after.map(|after| {
+                    if before > 0 && after <= before {
+                        format!("-{:.1}%", (1.0 - after as f64 / before as f64) * 100.0)
+                    } else {
+                        "—".to_string()
+                    }
+                }).unwrap_or_else(|| "—".to_string()),
+                2 => info.after.map(|after| {
+                    if after > before && before > 0 {
+                        format!("+{:.1}%", (after as f64 / before as f64 - 1.0) * 100.0)
+                    } else {
+                        "—".to_string()
+                    }
+                }).unwrap_or_else(|| "—".to_string()),
+                3 => "—".to_string(),
+                4 => "跳过·动图".to_string(),
+                5 => "跳过·只读".to_string(),
+                6 => "失败".to_string(),
+                _ => "—".to_string(),
+            };
+            let category = info.category;
+            ImageItem {
+                path: path.to_string_lossy().to_string().into(),
+                name: name.into(),
+                dir: path
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().to_string())
+                    .unwrap_or_default()
+                    .into(),
+                resolution: resolution.into(),
+                format: format.into(),
+                size: size.into(),
+                status: image_states()
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| "待压缩".into())
+                    .into(),
+                quality: quality.into(),
+                after_size: after_size.into(),
+                saved: saved.into(),
+                category,
+            }
+        })
+        .collect()
+}
+
+fn refresh_image_list(ui: &AppWindow) {
+    let files = image_items_snapshot();
+    let rows = build_image_rows(&files);
+    let results = image_results().lock().unwrap();
+    let mut counts = [0usize; 7];
+    for path in &files {
+        let category = results.get(path).map(|info| info.category).unwrap_or(0);
+        counts[category.clamp(0, 6) as usize] += 1;
+    }
+    drop(results);
+    let done = files.len().saturating_sub(counts[0]);
+    let total = files.len();
+    ui.set_tool_image_items(ModelRc::new(VecModel::from(rows)));
+    ui.set_tool_image_summary(format!("共 {total} 张图片").into());
+    ui.set_image_stat_total(total as i32);
+    ui.set_image_stat_done(done as i32);
+    ui.set_image_stat_pending(counts[0] as i32);
+    ui.set_image_stat_success(counts[1] as i32);
+    ui.set_image_stat_bigger(counts[2] as i32);
+    ui.set_image_stat_passed(counts[3] as i32);
+    ui.set_image_stat_animated(counts[4] as i32);
+    ui.set_image_stat_readonly(counts[5] as i32);
+    ui.set_image_stat_failed(counts[6] as i32);
+    ui.set_image_summary(
+        format!(
+            "全部 {} 张 · 已处理 {} · 未处理 {}",
+            total,
+            done,
+            total.saturating_sub(done)
+        )
+        .into(),
+    );
+}
+
+/// ⑬ 拖入 / 添加图片：文件直接收，文件夹按「递归子目录」勾选展开。
+fn add_image_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_tool_running() || ui.get_tool_image_loading() {
+        return;
+    }
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut ignored = 0usize;
+    for path in paths {
+        if path.is_file() {
+            if image_compress::is_image_file(&path) {
+                files.push(path);
+            } else {
+                ignored += 1;
+            }
+        } else if path.is_dir() {
+            dirs.push(path);
+        } else {
+            ignored += 1;
+        }
+    }
+    let recursive = true; // 文件夹一律遍历子文件夹（用户要求）。
+    if dirs.is_empty() {
+        if files.is_empty() {
+            ui.set_tool_status(format!("没有可添加的图片（忽略 {ignored} 个非图片/无效项）。").into());
+            return;
+        }
+        {
+            let mut all = tool_images().lock().unwrap();
+            for path in files {
+                if !all.iter().any(|item| item == &path) {
+                    image_states().lock().unwrap().insert(path.clone(), "待压缩".into());
+                    all.push(path);
+                }
+            }
+            all.sort_by(|a, b| fsops::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+        }
+        refresh_image_list(&ui);
+        ui.set_tool_status(format!("已添加图片；共 {} 张，点「一键压缩」。", image_items_snapshot().len()).into());
+        return;
+    }
+
+    ui.set_tool_image_loading(true);
+    ui.set_tool_image_loading_text("正在读取文件夹中的图片…".into());
+    let worker = weak.clone();
+    std::thread::spawn(move || {
+        let mut found = files;
+        let mut skipped = ignored;
+        for dir in dirs {
+            match image_compress::collect_images(&dir, recursive) {
+                Ok(mut list) => found.append(&mut list),
+                Err(_) => skipped += 1,
+            }
+        }
+        let worker_ui = worker.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = worker_ui.upgrade() {
+                {
+                    let mut all = tool_images().lock().unwrap();
+                    for path in found {
+                        if !all.iter().any(|item| item == &path) {
+                            image_states().lock().unwrap().insert(path.clone(), "待压缩".into());
+                            all.push(path);
+                        }
+                    }
+                    all.sort_by(|a, b| fsops::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+                }
+                ui.set_tool_image_loading(false);
+                ui.set_tool_image_loading_text("".into());
+                refresh_image_list(&ui);
+                let count = image_items_snapshot().len();
+                ui.set_tool_status(
+                    format!("已添加图片；共 {count} 张，点「一键压缩」（忽略 {skipped} 个非图片/无效项）。").into(),
+                );
+            }
+        });
+    });
+}
+
+/// 去重后按路径自然排序，把列表写回界面（合并媒体信息 / 状态 / 勾选）。
+fn refresh_video_list(ui: &AppWindow) {
+    let mut items = video_items().lock().unwrap();
+    items.sort_by(|a, b| fsops::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    items.dedup_by(|a, b| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()));
+    let selected = video_selected().lock().unwrap().clone();
+    let states = video_states().lock().unwrap().clone();
+    let rows: Vec<VideoItem> = items
+        .iter()
+        .map(|path| {
+            let state = states.get(path).cloned().unwrap_or_default();
+            let meta = state.meta.as_ref();
+            let status = if !state.status.is_empty() {
+                state.status.clone()
+            } else if !state.probed {
+                "读取信息…".to_string()
+            } else if meta.is_some() {
+                "待压制".to_string()
+            } else {
+                "无法读取信息".to_string()
+            };
+            VideoItem {
+                path: path.to_string_lossy().to_string().into(),
+                name: path
+                    .file_name()
+                    .map(|value| value.to_string_lossy().to_string())
+                    .unwrap_or_default()
+                    .into(),
+                dir: path
+                    .parent()
+                    .map(|value| value.to_string_lossy().to_string())
+                    .unwrap_or_default()
+                    .into(),
+                duration: meta
+                    .map(|value| value.duration_text.clone())
+                    .unwrap_or_else(|| if state.probed { "—".into() } else { "…".into() })
+                    .into(),
+                resolution: meta
+                    .map(|value| value.resolution.clone())
+                    .unwrap_or_else(|| if state.probed { "—".into() } else { "…".into() })
+                    .into(),
+                fps: meta
+                    .map(|value| value.fps_text.clone())
+                    .unwrap_or_else(|| if state.probed { "—".into() } else { "…".into() })
+                    .into(),
+                codec: meta
+                    .map(|value| value.codec_text.clone())
+                    .unwrap_or_else(|| if state.probed { "读取失败".into() } else { "…".into() })
+                    .into(),
+                subtitle: meta
+                    .map(|value| value.subtitle_text.clone())
+                    .unwrap_or_else(|| if state.probed { "—".into() } else { "…".into() })
+                    .into(),
+                status: status.into(),
+                speed: "".into(),
+                progress: state.progress.clamp(0, 100),
+                selected: selected.contains(path),
+            }
+        })
+        .collect();
+    let count = rows.len();
+    let selected_count = rows.iter().filter(|row| row.selected).count();
+    ui.set_tool_video_items(ModelRc::new(VecModel::from(rows)));
+    ui.set_vc_selected_count(selected_count as i32);
+    ui.set_vc_all_selected(count > 0 && selected_count == count);
+    ui.set_tool_video_summary(format!("共 {count} 个视频 · 已选 {selected_count}").into());
+}
+
+/// 后台逐个读取视频信息；列表顶部显示「正在读取视频信息… x/N」。
+fn spawn_video_meta_probe(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_tool_video_loading(false);
+            ui.set_tool_video_loading_text("".into());
+        }
+        return;
+    }
+    let total = paths.len();
+    let initial = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = initial.upgrade() {
+            ui.set_tool_video_loading(true);
+            ui.set_tool_video_loading_text(format!("正在读取视频信息… 0/{total}").into());
+        }
+    });
+
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let Some((_, Some(probe))) = ffmpeg::locate() else {
+            let mut states = video_states().lock().unwrap();
+            for path in paths {
+                let state = states.entry(path).or_default();
+                state.probed = true;
+                state.status = "无法读取信息".into();
+            }
+            drop(states);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    refresh_video_list(&ui);
+                    ui.set_tool_video_loading(false);
+                    ui.set_tool_video_loading_text("".into());
+                    ui.set_tool_status("未找到 ffprobe，无法读取视频信息。".into());
+                }
+            });
+            return;
+        };
+        let mut done = 0usize;
+        for path in paths {
+            if !video_states()
+                .lock()
+                .unwrap()
+                .get(&path)
+                .map(|state| state.probed)
+                .unwrap_or(false)
+            {
+                let meta = encode::probe_video_meta(&probe, &path);
+                let mut states = video_states().lock().unwrap();
+                let state = states.entry(path).or_default();
+                state.probed = true;
+                if state.status.is_empty() || state.status == "读取信息…" {
+                    state.status = if meta.is_some() {
+                        "待压制".to_string()
+                    } else {
+                        "无法读取信息".to_string()
+                    };
+                }
+                state.meta = meta;
+            }
+            done += 1;
+            if done == 1 || done % 3 == 0 || done == total {
+                let text = format!("正在读取视频信息… {done}/{total}");
+                let worker = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = worker.upgrade() {
+                        refresh_video_list(&ui);
+                        ui.set_tool_video_loading_text(text.into());
+                    }
+                });
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                refresh_video_list(&ui);
+                ui.set_tool_video_loading(false);
+                ui.set_tool_video_loading_text("".into());
+                if !ui.get_tool_running() {
+                    ui.set_tool_status("视频信息读取完成；点“开始压制”执行。".into());
+                }
+            }
+        });
+    });
+}
+
+/// 合并到列表，跳过已在列表中的路径；返回新增数量。
+fn append_video_items(paths: &[PathBuf]) -> usize {
+    let mut items = video_items().lock().unwrap();
+    let mut added = 0usize;
+    for path in paths {
+        let text = path.to_string_lossy();
+        if items
+            .iter()
+            .any(|existing| existing.to_string_lossy().eq_ignore_ascii_case(&text))
+        {
+            continue;
+        }
+        items.push(path.clone());
+        if let Some(state) = video_states().lock().unwrap().get_mut(path) {
+            state.status.clear();
+            state.progress = 0;
+        }
+        added += 1;
+    }
+    added
+}
+
+fn encoder_set_slot() -> &'static Mutex<Option<encode::EncoderSet>> {
+    ENCODER_SET.get_or_init(|| Mutex::new(None))
+}
+
+/// ⑧ 启动时后台探测编码器，避免第一眼看到空白。
+fn start_encoder_detect(weak: &slint::Weak<AppWindow>) {
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let Some((ffmpeg, _)) = ffmpeg::locate() else {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_vc_encoder_summary("未找到 ffmpeg，无法探测编码器".into());
+                }
+            });
+            return;
+        };
+        let set = encode::detect_for_ui(&ffmpeg);
+        *encoder_set_slot().lock().unwrap() = Some(set);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_vc_encoder_ready(true);
+                // 与 Python 版一致：本机 AV1 没有硬件编码、而 H.265 有硬件时，
+                // 自动把编码格式切到 H.265，避免默认掉进慢速 CPU 编码。
+                if let Some(set) = encoder_set_slot().lock().unwrap().clone() {
+                    let av1_hw = set
+                        .av1
+                        .as_deref()
+                        .map(encode::is_hardware)
+                        .unwrap_or(false);
+                    let hevc_hw = set
+                        .hevc
+                        .as_deref()
+                        .map(encode::is_hardware)
+                        .unwrap_or(false);
+                    if ui.get_vc_codec() == 1 && !av1_hw && hevc_hw {
+                        ui.set_vc_codec(0);
+                        // 只在视频压制页提示，避免其他页面的状态栏挂着无关文案。
+                        if ui.get_current_page() == 7 {
+                            ui.set_tool_status("AV1 无硬件编码，已自动切到 H.265".into());
+                        }
+                    }
+                }
+                refresh_video_param_ui(&ui);
+            }
+        });
+    });
+}
+
+/// 根据「模式 + 编码格式 + 编码器」刷新质量 / preset 的建议值与可选项。
+fn refresh_video_param_ui(ui: &AppWindow) {
+    let Some(set) = encoder_set_slot().lock().unwrap().clone() else {
+        ui.set_vc_encoder_summary("正在检测编码器…".into());
+        ui.set_vc_preset_hint("正在检测编码器…".into());
+        return;
+    };
+    ui.set_vc_encoder_summary(set.summary().into());
+    let codec = i64::from(ui.get_vc_codec());
+    let mode = i64::from(ui.get_vc_mode());
+    let encoder = set.for_codec(codec);
+    let encoder_ref = encoder.as_deref();
+    let preset_hint = match encoder_ref {
+        Some(value) if value.ends_with("_nvenc") => "数字越小越快，质量越差",
+        Some(value) if value.ends_with("_qsv") => "越靠前越快，质量越差",
+        Some("libsvtav1" | "libaom-av1" | "librav1e") => "数字越大越快，质量越差",
+        Some(_) => "越靠前越快，质量越差",
+        None => "按编码器实际参数",
+    };
+    ui.set_vc_preset_hint(preset_hint.into());
+    let codec_key = if codec == 1 { "av1" } else { "hevc" };
+    if mode == 3 {
+        ui.set_vc_encoder_summary("极速转封装：只换容器，不重新编码".into());
+        ui.set_vc_preset_hint("只换容器，preset 不参与编码".into());
+        ui.set_vc_preset_options(ModelRc::new(VecModel::from(vec![
+            slint::SharedString::from("无"),
+        ])));
+        ui.set_vc_preset("无".into());
+        ui.set_vc_preset_index(0);
+        ui.set_vc_quality(0);
+        return;
+    }
+    let quality = match mode {
+        1 => 18,
+        _ => encode::default_quality(encoder_ref.unwrap_or(""), codec_key) as i32,
+    };
+    let preset = if mode == 1 {
+        encode::best_preset(encoder_ref)
+    } else {
+        encode::default_preset(encoder_ref, codec)
+    };
+    let options: Vec<slint::SharedString> = encode::preset_values(encoder_ref)
+        .into_iter()
+        .map(slint::SharedString::from)
+        .collect();
+    let index = options
+        .iter()
+        .position(|value| value.as_str() == preset.as_str())
+        .unwrap_or(0) as i32;
+    ui.set_vc_quality(quality);
+    ui.set_vc_preset_options(ModelRc::new(VecModel::from(options)));
+    ui.set_vc_preset(preset.into());
+    ui.set_vc_preset_index(index);
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MessageBeep(u_type: u32) -> i32;
+}
+
+fn play_done_sound() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = MessageBeep(0x0000_0040);
+    }
+}
+
+fn start_video_batch(weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_tool_running() || ui.get_tool_video_loading() {
+        return;
+    }
+    if !ui.get_vc_encoder_ready() {
+        ui.set_tool_status("正在检测编码器，请稍候…".into());
+        return;
+    }
+    let files: Vec<PathBuf> = {
+        let picked = video_selected().lock().unwrap().clone();
+        video_items_snapshot()
+            .into_iter()
+            .filter(|path| picked.contains(path))
+            .collect()
+    };
+    if files.is_empty() {
+        show_error("请先勾选要压制的视频（添加文件后默认全选）。");
+        return;
+    }
+    let request = VideoRequest {
+        files,
+        output: raw_path(&ui.get_tool_output().to_string()),
+        mode_index: i64::from(ui.get_vc_mode()),
+        codec_index: i64::from(ui.get_vc_codec()),
+        quality: i64::from(ui.get_vc_quality()),
+        preset: ui.get_vc_preset().to_string(),
+        concurrency: i64::from(ui.get_vc_concurrency()).clamp(1, 16) as usize,
+        burn_subtitles: ui.get_vc_burn(),
+        keep_dv: ui.get_vc_keep_dv(),
+        move_success: ui.get_vc_move_success(),
+        move_error: ui.get_vc_move_fail(),
+        move_grown: ui.get_vc_move_grow(),
+        show_console: ui.get_vc_show_console(),
+        done_sound: ui.get_vc_done_sound(),
+    };
+    begin_video_batch(weak, request);
+}
+
+fn begin_video_batch(weak: &slint::Weak<AppWindow>, request: VideoRequest) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_tool_running() {
+        return;
+    }
+    let count = request.files.len();
+    {
+        let mut states = video_states().lock().unwrap();
+        for path in &request.files {
+            let state = states.entry(path.clone()).or_default();
+            state.status = "排队中".into();
+            state.progress = 0;
+        }
+    }
+    refresh_video_list(&ui);
+    ui.set_tool_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
+    ui.set_tool_running(true);
+    ui.set_vc_overall_progress(0);
+    ui.set_vc_overall_text(format!("0%（0/{count}）").into());
+    ui.set_tool_status(format!("正在压制 {count} 个视频…").into());
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let logger = weak.clone();
+        let mut log = move |message: String, level: u8| {
+            push_tool_log(&logger, message, i32::from(level));
+        };
+        let progress_worker = weak.clone();
+        let mut on_progress = move |update: encode::ProgressUpdate| {
+            {
+                let mut states = video_states().lock().unwrap();
+                let state = states.entry(update.path.clone()).or_default();
+                state.status = update.status.clone();
+                state.progress = i32::from(update.percent);
+            }
+            let worker = progress_worker.clone();
+            let overall = i32::from(update.overall);
+            let text = format!("{}%（{}/{}）", update.overall, update.done, update.total);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = worker.upgrade() {
+                    refresh_video_list(&ui);
+                    ui.set_vc_overall_progress(overall);
+                    ui.set_vc_overall_text(text.into());
+                }
+            });
+        };
+        let options = encode::Options {
+            source: request.files[0].clone(),
+            output: request.output.clone().unwrap_or_default(),
+            mode: encode::Mode::from_ui(request.mode_index),
+            codec_index: request.codec_index,
+            quality: request.quality,
+            preset: request.preset.clone(),
+            concurrency: request.concurrency,
+            keep_dv: request.keep_dv,
+            move_success: request.move_success,
+            move_error: request.move_error,
+            move_grown: request.move_grown,
+            recursive: true,
+            burn_subtitles: request.burn_subtitles,
+            show_console: request.show_console,
+        };
+        let result = encode::run_explicit_with_progress(
+            options,
+            &request.files,
+            &mut log,
+            &mut on_progress,
+        );
+        if request.done_sound {
+            play_done_sound();
+        }
+        let worker = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = worker.upgrade() else { return; };
+            ui.set_tool_running(false);
+            match result {
+                Ok(summary) => {
+                    let status = format!(
+                        "完成：成功 {} 个，失败 {} 个，变大 {} 个，跳过 {} 个",
+                        summary.ok, summary.failed, summary.grown, summary.skipped
+                    );
+                    ui.set_tool_status(status.into());
+                    ui.set_vc_overall_progress(100);
+                    ui.set_vc_overall_text(format!("100%（{count}/{count}）").into());
+                    // 勾选归档后源文件已搬走，把列表里失效的项清掉。
+                    {
+                        let mut items = video_items().lock().unwrap();
+                        items.retain(|path| path.exists());
+                    }
+                    {
+                        let mut selected = video_selected().lock().unwrap();
+                        selected.retain(|path| path.exists());
+                    }
+                    refresh_video_list(&ui);
+                }
+                Err(error) => {
+                    ui.set_tool_status(format!("压制失败：{error}").into());
+                    show_error(&error);
+                }
+            }
+        });
+    });
 }
 
 fn edit_plan_slot() -> &'static Mutex<Option<rename_tools::Plan>> {
@@ -806,6 +2619,31 @@ fn empty_logs() -> ModelRc<LogLine> {
     ModelRc::new(VecModel::from(Vec::<LogLine>::new()))
 }
 
+/// 当前页面的日志（供“复制 / 清空”统一使用）。
+fn logs_for_page(ui: &AppWindow, page: i32) -> Vec<LogLine> {
+    match page {
+        0 => ui.get_group_logs().iter().collect(),
+        1 => ui.get_rename_logs().iter().collect(),
+        2 => ui.get_flatten_logs().iter().collect(),
+        3 => ui.get_empty_logs().iter().collect(),
+        6 => ui.get_edit_logs().iter().collect(),
+        8 => ui.get_vm_logs().iter().collect(),
+        _ => ui.get_tool_logs().iter().collect(),
+    }
+}
+
+fn clear_logs_for_page(ui: &AppWindow, page: i32) {
+    match page {
+        0 => ui.set_group_logs(empty_logs()),
+        1 => ui.set_rename_logs(empty_logs()),
+        2 => ui.set_flatten_logs(empty_logs()),
+        3 => ui.set_empty_logs(empty_logs()),
+        6 => ui.set_edit_logs(empty_logs()),
+        8 => ui.set_vm_logs(empty_logs()),
+        _ => ui.set_tool_logs(empty_logs()),
+    }
+}
+
 fn push_item_log(
     weak: &slint::Weak<AppWindow>,
     message: impl Into<slint::SharedString>,
@@ -817,13 +2655,9 @@ fn push_item_log(
     let _ = slint::invoke_from_event_loop(move || {
         let Some(ui) = weak.upgrade() else { return; };
         let mut lines: Vec<LogLine> = ui.get_edit_logs().iter().collect();
-        lines.push(LogLine {
-            time: time.into(),
-            message,
-            level,
-        });
-        if lines.len() > 300 {
-            lines.drain(0..lines.len() - 300);
+        lines.push(make_log_line(time.into(), message, level));
+        if lines.len() > 2000 {
+            lines.drain(0..lines.len() - 2000);
         }
         ui.set_edit_logs(ModelRc::new(VecModel::from(lines)));
     });
@@ -865,8 +2699,8 @@ fn edit_job(
         return Some((seq_mode, width, start, TrimMode::Delete, TrimOptions::default()));
     }
     let trim_mode = match ui.get_edit_mode() {
-        2 => TrimMode::Add,
-        3 => TrimMode::Replace,
+        1 => TrimMode::Add,
+        2 => TrimMode::Replace,
         _ => TrimMode::Delete,
     };
     let text = if trim_mode == TrimMode::Add {
@@ -886,11 +2720,15 @@ fn edit_job(
         return None;
     }
     let options = TrimOptions {
-        start: ui.get_edit_start().max(1) as i64,
+        start: if trim_mode == TrimMode::Add {
+            ui.get_edit_add_pos().max(1) as i64
+        } else {
+            ui.get_edit_start().max(1) as i64
+        },
         count: ui.get_edit_count().max(0) as usize,
         from_end: ui.get_edit_from_end(),
         include_ext: ui.get_edit_include_ext(),
-        add_at_end: ui.get_edit_add_at_end(),
+        add_at_end: false,
         text,
         replacement: ui.get_edit_repl_text().to_string(),
     };
@@ -943,14 +2781,415 @@ fn filter_item_paths(paths: Vec<PathBuf>, dirs_only: bool) -> (Vec<PathBuf>, usi
     (kept, ignored)
 }
 
-fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
-    if paths.is_empty() {
+/// 读取 / 展开列表的原因，用于扫描结束后给出对应提示。
+enum ScanCause {
+    Add { added: usize, ignored: usize },
+    DirsMode,
+    Recursive,
+}
+
+/// 在后台线程展开路径，期间显示「已扫描 N 项」，完成后一次性更新列表。
+fn begin_edit_scan(
+    weak: &slint::Weak<AppWindow>,
+    source: Vec<PathBuf>,
+    dirs_only: bool,
+    recursive: bool,
+    cause: ScanCause,
+) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_edit_loading() {
         return;
     }
-    let (dirs_only, recursive) = weak
-        .upgrade()
-        .map(|ui| (ui.get_edit_dirs_only(), ui.get_edit_recursive()))
-        .unwrap_or((false, false));
+    ui.set_edit_loading(true);
+    ui.set_edit_loading_text("正在读取… 已扫描 0 项".into());
+    set_item_status(&ui, "正在读取文件，请稍候…");
+    *edit_plan_slot().lock().unwrap() = None;
+    ui.set_edit_rows(empty_rows());
+    ui.set_edit_old_width(0.0);
+    ui.set_edit_new_width(0.0);
+
+    push_item_log(
+        weak,
+        format!(
+            "开始扫描：源路径 {} 个；仅文件夹={}；递归子目录={}",
+            source.len(),
+            if dirs_only { "是" } else { "否" },
+            if recursive { "是" } else { "否" }
+        ),
+        0,
+    );
+    for path in source.iter().take(10) {
+        push_item_log(weak, format!("源路径：{}", path.display()), 0);
+    }
+    if source.len() > 10 {
+        push_item_log(weak, format!("……其余 {} 个源路径未展开。", source.len() - 10), 0);
+    }
+
+    let thread_weak = weak.clone();
+    std::thread::spawn(move || {
+        let mut last = std::time::Instant::now();
+        let progress_weak = thread_weak.clone();
+        let expanded = rename_tools::expand_items_with_progress(
+            &source,
+            dirs_only,
+            recursive,
+            &mut |count| {
+                if last.elapsed().as_millis() >= 120 {
+                    last = std::time::Instant::now();
+                    let ui_weak = progress_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_edit_loading_text(
+                                format!("正在读取… 已扫描 {count} 项").into(),
+                            );
+                        }
+                    });
+                }
+            },
+        );
+        let total = expanded.len();
+        let done_weak = thread_weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = done_weak.upgrade() else { return; };
+            *edit_items().lock().unwrap() = expanded.clone();
+            refresh_item_list(&ui, &expanded);
+            ui.set_edit_total(total as i32);
+            ui.set_edit_loading(false);
+            ui.set_edit_loading_text("正在读取…".into());
+            match cause {
+                ScanCause::Add { added, ignored } => {
+                    let ignored_note = if ignored > 0 {
+                        format!("；已忽略 {ignored} 个文件（仅处理文件夹）")
+                    } else {
+                        String::new()
+                    };
+                    let mode_note = if dirs_only {
+                        "（仅文件夹）"
+                    } else if recursive {
+                        "（已展开子目录文件）"
+                    } else {
+                        ""
+                    };
+                    set_item_status(
+                        &ui,
+                        format!("已添加 {added} 项，展开后共 {total} 项{mode_note}{ignored_note}；点击“预览”生成改名清单。"),
+                    );
+                    push_item_log(
+                        &done_weak,
+                        format!("添加 {added} 项，展开后 {total} 项{mode_note}{ignored_note}"),
+                        0,
+                    );
+                }
+                ScanCause::DirsMode => {
+                    set_item_status(
+                        &ui,
+                        if dirs_only {
+                            "已切换为“仅处理文件夹”：拖入的文件会被忽略，只处理文件夹本身及其直接子文件夹。"
+                        } else {
+                            "已切换为“处理全部项目”：文件与文件夹都参与。"
+                        },
+                    );
+                }
+                ScanCause::Recursive => {
+                    set_item_status(
+                        &ui,
+                        if recursive {
+                            format!("已展开子目录文件，共 {total} 项；点“预览”生成改名清单。")
+                        } else {
+                            format!("仅取文件夹直接层，共 {total} 项；点“预览”生成改名清单。")
+                        },
+                    );
+                    push_item_log(
+                        &done_weak,
+                        format!(
+                            "重新扫描完成：仅文件夹={}；递归子目录={}；展开后共 {total} 项",
+                            if dirs_only { "是" } else { "否" },
+                            if recursive { "是" } else { "否" }
+                        ),
+                        0,
+                    );
+                }
+            }
+            push_item_log(&done_weak, format!("扫描完成：当前待处理共 {total} 项。"), 0);
+            // 读取期间又拖进来的项目：接着添加。
+            let deferred = std::mem::take(&mut *edit_deferred_add().lock().unwrap());
+            if !deferred.is_empty() {
+                add_item_paths(&done_weak, deferred);
+            }
+        });
+    });
+}
+
+/// 资源管理器多选拖入：winit 为每个文件单独发事件，先攒一小段时间再一次性添加。
+fn queue_dropped_item(weak: &slint::Weak<AppWindow>, path: PathBuf) {
+    edit_drop_pending().lock().unwrap().push(path);
+    let epoch = EDIT_DROP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if EDIT_DROP_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+            return;
+        }
+        let paths = std::mem::take(&mut *edit_drop_pending().lock().unwrap());
+        if paths.is_empty() {
+            return;
+        }
+        let _ = slint::invoke_from_event_loop(move || add_item_paths(&weak, paths));
+    });
+}
+
+/// ⑧：资源管理器多选拖入同样逐个文件发事件，先攒 200ms 再一次性添加。
+fn queue_dropped_video(weak: &slint::Weak<AppWindow>, path: PathBuf) {
+    video_drop_pending().lock().unwrap().push(path);
+    let epoch = VIDEO_DROP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if VIDEO_DROP_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+            return;
+        }
+        let paths = std::mem::take(&mut *video_drop_pending().lock().unwrap());
+        if paths.is_empty() {
+            return;
+        }
+        let _ = slint::invoke_from_event_loop(move || add_video_paths(&weak, paths));
+    });
+}
+
+/// ⑨：资源管理器多选拖入同样逐个文件发事件，先攒 200ms 再一次性添加。
+fn queue_dropped_merge(weak: &slint::Weak<AppWindow>, path: PathBuf) {
+    merge_drop_pending().lock().unwrap().push(path);
+    let epoch = MERGE_DROP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if MERGE_DROP_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+            return;
+        }
+        let paths = std::mem::take(&mut *merge_drop_pending().lock().unwrap());
+        if paths.is_empty() {
+            return;
+        }
+        let _ = slint::invoke_from_event_loop(move || vm_add_paths(&weak, paths));
+    });
+}
+
+/// ⑬：资源管理器多选拖入同样逐个文件发事件，先攒 200ms 再一次性添加。
+fn queue_dropped_image(weak: &slint::Weak<AppWindow>, path: PathBuf) {
+    image_drop_pending().lock().unwrap().push(path);
+    let epoch = IMAGE_DROP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if IMAGE_DROP_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+            return;
+        }
+        let paths = std::mem::take(&mut *image_drop_pending().lock().unwrap());
+        if paths.is_empty() {
+            return;
+        }
+        let _ = slint::invoke_from_event_loop(move || add_image_paths(&weak, paths));
+    });
+}
+
+/// 拖到目录输入框上的文件夹：填入该框，不加入待处理列表。
+fn apply_path_field_drop(ui: &AppWindow, field: i32, path: &Path) -> bool {
+    let page = ui.get_current_page();
+    let text = path.to_string_lossy().to_string();
+    match page {
+        0 => ui.set_group_source(text.into()),
+        1 => ui.set_rename_source(text.into()),
+        2 => ui.set_flatten_source(text.into()),
+        3 => ui.set_empty_source(text.into()),
+        13 => {
+            if field == 1 {
+                ui.set_image_output_dir(text.into());
+            } else if field == 2 {
+                ui.set_image_fail_dir(text.into());
+            } else {
+                return false;
+            }
+        }
+        7 => ui.set_tool_output(text.into()),
+        8 => {
+            if field == 1 {
+                ui.set_vm_move_dir(text.into());
+            } else {
+                ui.set_vm_output(text.into());
+            }
+        }
+        19 => match field {
+            0 if path.is_file() => ui.set_rs_backup_source(text.into()),
+            1 if path.is_dir() => ui.set_rs_backup_output(text.into()),
+            2 if path.is_file() => ui.set_rs_restore_source(text.into()),
+            3 if path.is_dir() => ui.set_rs_restore_output(text.into()),
+            _ => return false,
+        },
+        20 => match field {
+            0 if path.is_dir() => {
+                ui.set_tool_source(text.into());
+                refresh_hash_info(&ui);
+            }
+            1 if path.is_file() => {
+                ui.set_tool_output(text.into());
+                refresh_hash_info(&ui);
+            }
+            _ => return false,
+        },
+        p if p > 3 && p != 5 && p != 6 && p != 7 && p != 8 => {
+            if field == 1 {
+                ui.set_tool_output(text.into());
+            } else {
+                ui.set_tool_source(text.into());
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// ⑧：把拖入/选择的路径并入待处理视频列表；文件夹在后台展开并显示读取进度。
+fn add_video_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    if ui.get_tool_running() {
+        return;
+    }
+    if ui.get_tool_video_loading() {
+        ui.set_tool_status("正在读取上一批视频，请稍候再添加。".into());
+        return;
+    }
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut ignored = 0usize;
+    for path in paths {
+        if path.is_file() {
+            if encode::is_video_file(&path) {
+                files.push(path);
+            } else {
+                ignored += 1;
+            }
+        } else if path.is_dir() {
+            dirs.push(path);
+        } else {
+            ignored += 1;
+        }
+    }
+
+    let added_files = append_video_items(&files);
+    {
+        // 与 Python 版一致：新加入的视频默认勾选，点“开始压制”即可直接跑。
+        let mut picked = video_selected().lock().unwrap();
+        for path in &files {
+            picked.insert(path.clone());
+        }
+    }
+    refresh_video_list(&ui);
+    spawn_video_meta_probe(weak, files.clone());
+    if dirs.is_empty() {
+        let ignored_note = if ignored > 0 {
+            format!("，忽略 {ignored} 个非视频/无效项")
+        } else {
+            String::new()
+        };
+        ui.set_tool_status(
+            format!("已添加 {added_files} 个视频{ignored_note}；正在读取视频信息…").into(),
+        );
+        return;
+    }
+
+    let recursive = if ui.get_current_page() == 7 {
+        true // ⑧ 与 Python 版一致：拖入文件夹时递归展开子目录
+    } else {
+        ui.get_tool_check3()
+    };
+    ui.set_tool_video_loading(true);
+    ui.set_tool_video_loading_text("正在读取文件夹… 已扫描 0 项".into());
+    ui.set_tool_status("正在读取文件夹中的视频…".into());
+
+    let worker = weak.clone();
+    std::thread::spawn(move || {
+        let mut found: Vec<PathBuf> = Vec::new();
+        let mut scanned = 0usize;
+        let mut last = std::time::Instant::now();
+        for dir in &dirs {
+            let mut current = 0usize;
+            let progress_worker = worker.clone();
+            let result = encode::collect_videos_with_progress(dir, recursive, |count| {
+                current = count;
+                if last.elapsed() >= std::time::Duration::from_millis(120) {
+                    last = std::time::Instant::now();
+                    let text = format!("正在读取文件夹… 已扫描 {} 项", scanned + current);
+                    let ui_worker = progress_worker.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_worker.upgrade() {
+                            ui.set_tool_video_loading_text(text.into());
+                        }
+                    });
+                }
+            });
+            scanned += current;
+            if let Ok(mut videos) = result {
+                found.append(&mut videos);
+            }
+        }
+
+        let found_count = found.len();
+        let added = append_video_items(&found);
+        {
+            let mut picked = video_selected().lock().unwrap();
+            for path in &found {
+                picked.insert(path.clone());
+            }
+        }
+        let probing = !found.is_empty();
+        spawn_video_meta_probe(&worker, found.clone());
+        let ignored_note = if ignored > 0 {
+            format!("，忽略 {ignored} 个非视频/无效项")
+        } else {
+            String::new()
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = worker.upgrade() {
+                refresh_video_list(&ui);
+                if !probing {
+                    ui.set_tool_video_loading(false);
+                    ui.set_tool_video_loading_text("".into());
+                }
+                ui.set_tool_status(
+                    format!(
+                        "文件夹中读取到 {found_count} 个视频，新增 {added} 个{ignored_note}{}",
+                        if probing {
+                            "；正在读取视频信息…"
+                        } else {
+                            "；点“开始压制”执行。"
+                        }
+                    )
+                    .into(),
+                );
+            }
+        });
+    });
+}
+
+fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {    if paths.is_empty() {
+        return;
+    }
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_edit_loading() {
+        let mut queued = edit_deferred_add().lock().unwrap();
+        queued.extend(paths);
+        let count = queued.len();
+        drop(queued);
+        set_item_status(
+            &ui,
+            format!("正在读取上一批文件；已排队 {count} 项，读完自动添加。"),
+        );
+        return;
+    }
+    let (dirs_only, recursive) = (ui.get_edit_dirs_only(), ui.get_edit_recursive());
     let (paths, ignored_files) = filter_item_paths(paths, dirs_only);
     let mut added = 0usize;
     let staged_source = {
@@ -964,41 +3203,31 @@ fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
         source.sort_by(|a, b| fsops::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
         source.clone()
     };
-    // 立即按当前模式展开：遍历子文件夹→列表显示文件夹内文件；仅处理文件夹→只显示文件夹名。
-    let expanded = expand_edit_source(&staged_source, dirs_only, recursive);
-    *edit_items().lock().unwrap() = expanded.clone();
-    let total = expanded.len();
-    *edit_plan_slot().lock().unwrap() = None;
-    let Some(ui) = weak.upgrade() else { return; };
-    ui.set_edit_total(total as i32);
-    ui.set_edit_rows(empty_rows());
-    ui.set_edit_old_width(0.0);
-    ui.set_edit_new_width(0.0);
-    refresh_item_list(&ui, &expanded);
-    let ignored_note = if ignored_files > 0 {
-        format!("；已忽略 {ignored_files} 个文件（仅处理文件夹）")
-    } else {
-        String::new()
-    };
-    let mode_note = if dirs_only {
-        "（仅文件夹）"
-    } else if recursive {
-        "（已展开子目录文件）"
-    } else {
-        ""
-    };
-    set_item_status(
-        &ui,
-        format!("已添加 {added} 项，展开后共 {total} 项{mode_note}{ignored_note}；点击“预览”生成改名清单。"),
-    );
-    push_item_log(
+    if added == 0 && ignored_files == 0 {
+        set_item_status(&ui, "这些项目已经在列表里。");
+        return;
+    }
+    drop(ui);
+    begin_edit_scan(
         weak,
-        format!("添加 {added} 项，展开后 {total} 项{mode_note}{ignored_note}"),
-        0,
+        staged_source,
+        dirs_only,
+        recursive,
+        ScanCause::Add {
+            added,
+            ignored: ignored_files,
+        },
     );
 }
 
 fn clear_item_paths(weak: &slint::Weak<AppWindow>) {
+    if weak
+        .upgrade()
+        .map(|ui| ui.get_edit_loading())
+        .unwrap_or(false)
+    {
+        return;
+    }
     edit_items().lock().unwrap().clear();
     edit_source().lock().unwrap().clear();
     *edit_plan_slot().lock().unwrap() = None;
@@ -1016,48 +3245,18 @@ fn clear_item_paths(weak: &slint::Weak<AppWindow>) {
 fn item_dirs_mode(weak: &slint::Weak<AppWindow>, dirs_only: bool) {
     let Some(ui) = weak.upgrade() else { return; };
     ui.set_edit_dirs_only(dirs_only);
-    *edit_plan_slot().lock().unwrap() = None;
     let recursive = ui.get_edit_recursive();
     let source = edit_source().lock().unwrap().clone();
-    let staged = expand_edit_source(&source, dirs_only, recursive);
-    *edit_items().lock().unwrap() = staged.clone();
-    let total = staged.len();
-    ui.set_edit_total(total as i32);
-    ui.set_edit_rows(empty_rows());
-    ui.set_edit_old_width(0.0);
-    ui.set_edit_new_width(0.0);
-    refresh_item_list(&ui, &staged);
-    set_item_status(
-        &ui,
-        if dirs_only {
-            "已切换为“仅处理文件夹”：拖入的文件会被忽略，只处理文件夹本身及其直接子文件夹。"
-        } else {
-            "已切换为“处理全部项目”：文件与文件夹都参与。"
-        },
-    );
+    drop(ui);
+    begin_edit_scan(weak, source, dirs_only, recursive, ScanCause::DirsMode);
 }
 
 fn item_recursive_mode(weak: &slint::Weak<AppWindow>, recursive: bool) {
     let Some(ui) = weak.upgrade() else { return; };
-    *edit_plan_slot().lock().unwrap() = None;
     let dirs_only = ui.get_edit_dirs_only();
     let source = edit_source().lock().unwrap().clone();
-    let staged = expand_edit_source(&source, dirs_only, recursive);
-    *edit_items().lock().unwrap() = staged.clone();
-    let total = staged.len();
-    ui.set_edit_total(total as i32);
-    ui.set_edit_rows(empty_rows());
-    ui.set_edit_old_width(0.0);
-    ui.set_edit_new_width(0.0);
-    refresh_item_list(&ui, &staged);
-    set_item_status(
-        &ui,
-        if recursive {
-            format!("已展开子目录文件，共 {total} 项；点“预览”生成改名清单。")
-        } else {
-            format!("仅取文件夹直接层，共 {total} 项；点“预览”生成改名清单。")
-        },
-    );
+    drop(ui);
+    begin_edit_scan(weak, source, dirs_only, recursive, ScanCause::Recursive);
 }
 
 fn preview_items(weak: &slint::Weak<AppWindow>) {
@@ -1079,6 +3278,27 @@ fn preview_items(weak: &slint::Weak<AppWindow>) {
     ui.set_edit_running(true);
     set_item_status(&ui, "正在生成预览，请稍候…");
 
+    let preview_note = if seq_mode_ui {
+        format!("序号模式={seq_mode:?}，宽度={width}，起始={start}")
+    } else {
+        format!(
+            "处理模式={trim_mode:?}，起始位置={}，数量={}，从末尾={}，含后缀={}，添加位置={}，文字={:?}，替换为={:?}",
+            options.start,
+            options.count,
+            if options.from_end { "是" } else { "否" },
+            if options.include_ext { "是" } else { "否" },
+            if options.add_at_end { "名称后" } else { "名称前" },
+            options.text,
+            options.replacement
+        )
+    };
+    let preview_total = raw.len();
+    push_item_log(
+        weak,
+        format!("开始生成预览：待处理 {preview_total} 项；{preview_note}"),
+        0,
+    );
+
     let worker = weak.clone();
     std::thread::spawn(move || {
         let items = raw;
@@ -1098,6 +3318,43 @@ fn preview_items(weak: &slint::Weak<AppWindow>) {
             ui.set_edit_old_width(old_width);
             ui.set_edit_new_width(new_width);
             ui.set_edit_rows(ModelRc::new(VecModel::from(rows)));
+            push_item_log(
+                &worker,
+                format!("预览完成：待改名 {count} 个，跳过 {skipped} 个。"),
+                0,
+            );
+            for (path, reason) in plan.skipped.iter().take(20) {
+                push_item_log(
+                    &worker,
+                    format!("跳过：{}；原因：{reason}", path.display()),
+                    1,
+                );
+            }
+            if plan.skipped.len() > 20 {
+                push_item_log(
+                    &worker,
+                    format!("……其余 {} 个跳过项未展开。", plan.skipped.len() - 20),
+                    1,
+                );
+            }
+            for change in plan.changes.iter().take(20) {
+                push_item_log(
+                    &worker,
+                    format!(
+                        "改名预览：{} -> {}",
+                        change.old.display(),
+                        change.new.display()
+                    ),
+                    0,
+                );
+            }
+            if plan.changes.len() > 20 {
+                push_item_log(
+                    &worker,
+                    format!("……其余 {} 条改名预览未展开。", plan.changes.len() - 20),
+                    0,
+                );
+            }
             *edit_plan_slot().lock().unwrap() = Some(plan);
             set_item_status(
                 &ui,
@@ -1151,12 +3408,33 @@ fn run_item_plan(weak: &slint::Weak<AppWindow>) {
     let worker = weak.clone();
     std::thread::spawn(move || {
         let logger = worker.clone();
+        let started = std::time::Instant::now();
+        push_item_log(
+            &logger,
+            format!(
+                "开始执行两阶段改名：{} 项；预览阶段跳过 {} 项",
+                plan.changes.len(),
+                plan.skipped.len()
+            ),
+            0,
+        );
+        for (path, reason) in plan.skipped.iter().take(20) {
+            push_item_log(
+                &logger,
+                format!("执行前跳过：{}；原因：{reason}", path.display()),
+                1,
+            );
+        }
         let mut log = move |message: String| push_item_log(&logger, message, 0);
         let result = fsops::apply_two_phase(&plan.changes, &mut log);
         let status = format!(
-            "完成：成功 {} 个，失败 {} 个，跳过 {} 个",
-            result.success, result.failed, result.skipped
+            "完成：成功 {} 个，失败 {} 个，跳过 {} 个，耗时 {:.2} 秒",
+            result.success,
+            result.failed,
+            result.skipped,
+            started.elapsed().as_secs_f64()
         );
+        push_item_log(&worker, status.clone(), 0);
         edit_items().lock().unwrap().clear();
         edit_source().lock().unwrap().clear();
         let worker = worker.clone();
@@ -1176,8 +3454,277 @@ fn run_item_plan(weak: &slint::Weak<AppWindow>) {
     });
 }
 
-fn begin_tool(weak: &slint::Weak<AppWindow>, request: ToolRequest) {
-    let Some(ui) = weak.upgrade() else { return; };
+fn read_image_options(ui: &AppWindow) -> ImageOptionsState {
+    ImageOptionsState {
+        save_mode: ui.get_image_save_mode(),
+        output_dir: ui.get_image_output_dir().to_string(),
+        enable_compress: ui.get_image_enable_compress(),
+        keep_exif: ui.get_image_keep_exif(),
+        encoder: ui.get_image_encoder(),
+        collect_failed: ui.get_image_collect_failed(),
+        fail_dir: ui.get_image_fail_dir().to_string(),
+        out_format: ui.get_image_out_format(),
+        quality: ui.get_image_quality().round() as i32,
+        multithread: ui.get_image_multithread(),
+        remember: ui.get_image_remember(),
+        force: ui.get_image_force(),
+        enable_log: ui.get_image_enable_log(),
+    }
+}
+
+fn apply_image_options(ui: &AppWindow, options: &ImageOptionsState) {
+    ui.set_image_save_mode(options.save_mode);
+    ui.set_image_output_dir(options.output_dir.clone().into());
+    ui.set_image_enable_compress(options.enable_compress);
+    ui.set_image_keep_exif(options.keep_exif);
+    ui.set_image_encoder(options.encoder);
+    ui.set_image_collect_failed(options.collect_failed);
+    ui.set_image_fail_dir(options.fail_dir.clone().into());
+    ui.set_image_out_format(options.out_format);
+    ui.set_image_quality(options.quality as f32);
+    ui.set_image_multithread(options.multithread);
+    ui.set_image_remember(options.remember);
+    ui.set_image_force(options.force);
+    ui.set_image_enable_log(options.enable_log);
+}
+
+fn start_image_compress(weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = weak.upgrade() else { return };
+    if ui.get_tool_running() {
+        return;
+    }
+    let files = image_items_snapshot();
+    if files.is_empty() {
+        show_error("请先把图片或文件夹添加到列表，再点「一键压缩」。");
+        return;
+    }
+    let state = image_options().lock().unwrap().clone();
+    if state.save_mode == 2 && state.output_dir.trim().is_empty() {
+        show_error("保存到指定路径时必须先在「操作选项」里填写输出目录。");
+        return;
+    }
+    let options = image_compress::Options {
+        source: files[0].clone(),
+        save_mode: i64::from(state.save_mode),
+        outdir: PathBuf::from(state.output_dir.trim()),
+        to_jpeg: state.out_format == 1,
+        quality: state.quality.clamp(1, 100) as u8,
+        force: state.force,
+        recursive: true,
+        enable_compress: state.enable_compress,
+        keep_exif: state.keep_exif,
+        encoder: i64::from(state.encoder),
+        collect_failed: state.collect_failed,
+        faildir: PathBuf::from(state.fail_dir.trim()),
+        enable_log: state.enable_log,
+    };
+
+    ui.set_tool_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
+    ui.set_tool_running(true);
+    ui.set_tool_status("正在压缩图片，请稍候…".into());
+    ui.set_image_progress(0);
+    ui.set_image_progress_text("0%".into());
+    {
+        let mut states = image_states().lock().unwrap();
+        states.clear();
+        for path in &files {
+            states.insert(path.clone(), "待压缩".into());
+        }
+    }
+    image_results().lock().unwrap().clear();
+    refresh_image_list(&ui);
+
+    let worker = weak.clone();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let logger = worker.clone();
+        let mut log = move |message: String, level: u8| push_tool_log(&logger, message, i32::from(level));
+        let progress_worker = worker.clone();
+        let progress = move |done: usize, total: usize| {
+            let percent = if total == 0 {
+                0
+            } else {
+                ((done as f64 / total as f64) * 100.0).round() as i32
+            };
+            let text = format!("{done}/{total}（{percent}%）");
+            let ui_worker = progress_worker.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_worker.upgrade() {
+                    ui.set_image_progress(percent.clamp(0, 100));
+                    ui.set_image_progress_text(text.into());
+                }
+            });
+        };
+        push_tool_log(&worker, format!("开始压缩：共 {} 张图片。", files.len()), 0);
+        let result = image_compress::run_files_report(&options, files, &mut log, &progress);
+        let result_worker = worker.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = result_worker.upgrade() else { return };
+            ui.set_tool_running(false);
+            match result {
+                Ok(batch) => {
+                    {
+                        let mut all = tool_images().lock().unwrap();
+                        for item in &batch.files {
+                            let Some(target) = item.target.as_ref() else { continue };
+                            if target == &item.path {
+                                continue;
+                            }
+                            if let Some(slot) = all.iter_mut().find(|path| **path == item.path) {
+                                *slot = target.clone();
+                            }
+                        }
+                        all.sort_by(|a, b| fsops::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+                    }
+                    {
+                        let mut states = image_states().lock().unwrap();
+                        let mut results = image_results().lock().unwrap();
+                        for item in &batch.files {
+                            let key = item.target.clone().unwrap_or_else(|| item.path.clone());
+                            if key != item.path {
+                                states.remove(&item.path);
+                                results.remove(&item.path);
+                            }
+                            states.insert(key.clone(), item.status.into());
+                            results.insert(
+                                key,
+                                ImageResultInfo {
+                                    quality: item.quality,
+                                    before: Some(item.before),
+                                    after: item.after,
+                                    category: item.category,
+                                },
+                            );
+                        }
+                    }
+                    refresh_image_list(&ui);
+                    ui.set_image_progress(100);
+                    ui.set_image_progress_text("完成".into());
+                    let summary = &batch.summary;
+                    let status = format!(
+                        "完成：压缩 {} 个，跳过 {} 个（动图 {}、只读 {}、变大 {}、通过 {}），失败 {} 个",
+                        summary.ok,
+                        summary.animated + summary.readonly + summary.passed + summary.bigger,
+                        summary.animated,
+                        summary.readonly,
+                        summary.bigger,
+                        summary.passed,
+                        summary.failed
+                    );
+                    ui.set_tool_status(status.clone().into());
+                    push_tool_log(
+                        &result_worker,
+                        format!(
+                            "处理结束：耗时 {:.2} 秒；{status}",
+                            started.elapsed().as_secs_f64()
+                        ),
+                        0,
+                    );
+                    show_info("完成", &format!("{status}\n详情见日志。"));
+                }
+                Err(error) => {
+                    ui.set_tool_status(format!("处理失败：{error}").into());
+                    push_tool_log(&result_worker, format!("处理失败：{error}"), 2);
+                    show_error(&error);
+                }
+            }
+        });
+    });
+}
+
+fn start_resobackup(weak: &slint::Weak<AppWindow>, request: ResoBackupRequest) {
+    let Some(ui) = weak.upgrade() else { return };
+    if ui.get_tool_running() {
+        return;
+    }
+    ui.set_tool_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
+    ui.set_tool_running(true);
+    ui.set_tool_status(if request.restore {
+        "正在恢复，请稍候…"
+    } else {
+        "正在备份，请稍候…"
+    }.into());
+
+    let worker = weak.clone();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let logger = worker.clone();
+        let mut log = move |message: String, level: u8| {
+            push_tool_log(&logger, message, i32::from(level));
+        };
+        push_tool_log(
+            &worker,
+            if request.restore {
+                format!("开始恢复：{}", request.source.display())
+            } else {
+                format!(
+                    "开始备份：{} → {}（{} 片 / 阈值 {}）",
+                    request.source.display(),
+                    request
+                        .output
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "源文件目录".to_string()),
+                    request.shares,
+                    request.threshold
+                )
+            },
+            0,
+        );
+        let result = if request.restore {
+            rsbackup::run_restore(
+                &request.source,
+                &request.password,
+                request.output.as_deref().unwrap_or(Path::new("")),
+                &mut log,
+            )
+            .map(|path| format!("恢复完成：{}", path.display()))
+        } else {
+            rsbackup::run_backup(
+                &rsbackup::BackupOptions {
+                    input: request.source.clone(),
+                    output: request.output.clone().unwrap_or_default(),
+                    shares: request.shares,
+                    threshold: request.threshold,
+                    password: request.password.clone(),
+                    encrypt: request.encrypt,
+                    encrypt_filename: request.encrypt_filename,
+                },
+                &mut log,
+            )
+            .map(|result| {
+                format!(
+                    "备份完成：{} 片，元数据 {}",
+                    result.shards, result.meta_path
+                )
+            })
+        };
+        let elapsed = started.elapsed().as_secs_f64();
+        let worker_done = worker.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = worker_done.upgrade() else { return };
+            ui.set_tool_running(false);
+            match result {
+                Ok(message) => {
+                    ui.set_tool_status(message.clone().into());
+                    push_tool_log(
+                        &worker_done,
+                        format!("处理结束：耗时 {elapsed:.2} 秒；{message}"),
+                        0,
+                    );
+                    show_info("完成", &format!("{message}\n详情见日志。"));
+                }
+                Err(error) => {
+                    ui.set_tool_status(format!("处理失败：{error}").into());
+                    push_tool_log(&worker_done, format!("处理失败：{error}"), 2);
+                    show_error(&error);
+                }
+            }
+        });
+    });
+}
+
+fn begin_tool(weak: &slint::Weak<AppWindow>, request: ToolRequest) {    let Some(ui) = weak.upgrade() else { return; };
     if ui.get_tool_running() {
         return;
     }
@@ -1189,8 +3736,56 @@ fn begin_tool(weak: &slint::Weak<AppWindow>, request: ToolRequest) {
     ui.set_tool_running(true);
     ui.set_tool_status("正在处理，请稍候…".into());
 
+    let request_summary = format!(
+        "页面={} 源={} 输出={} 选择={} 数字={} 复选={}/{}/{}/{}/{} 文本={:?} 文本2={:?} 文件列表={} 项",
+        request.page,
+        request.source.display(),
+        request
+            .output
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "（默认）".to_string()),
+        request.select,
+        request.number,
+        request.check1,
+        request.check2,
+        request.check3,
+        request.check4,
+        request.check5,
+        request.text,
+        request.text2,
+        request.files.len()
+    );
+    push_tool_log(&weak.clone(), format!("开始处理：{request_summary}"), 0);
+
+    ui.set_tool_progress(0);
+    ui.set_tool_progress_text("0%".into());
+    {
+        let progress_worker = weak.clone();
+        let total_page = request.page;
+        tools::set_progress_hook(Some(Box::new(move |done, total| {
+            if total_page != 10 {
+                return;
+            }
+            let percent = if total == 0 {
+                0
+            } else {
+                ((done as f64 / total as f64) * 100.0).round() as i32
+            };
+            let text = format!("{done}/{total}（{percent}%）");
+            let worker = progress_worker.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = worker.upgrade() {
+                    ui.set_tool_progress(percent.clamp(0, 100));
+                    ui.set_tool_progress_text(text.into());
+                }
+            });
+        })));
+    }
+
     let worker = weak.clone();
     std::thread::spawn(move || {
+        let started = std::time::Instant::now();
         let logger = worker.clone();
         let log = move |message: String, level: i32| push_tool_log(&logger, message, level);
         let result = tools::run(
@@ -1207,9 +3802,11 @@ fn begin_tool(weak: &slint::Weak<AppWindow>, request: ToolRequest) {
                 check5: request.check5,
                 select: i64::from(request.select),
                 text2: &request.text2,
+                files: &request.files,
             },
             &log,
         );
+        tools::set_progress_hook(None);
         let succeeded = result.is_ok();
         let status = match &result {
             Ok(message) => message.clone(),
@@ -1218,12 +3815,22 @@ fn begin_tool(weak: &slint::Weak<AppWindow>, request: ToolRequest) {
                 format!("处理失败：{message}")
             }
         };
+        push_tool_log(
+            &worker,
+            format!(
+                "处理结束：耗时 {:.2} 秒；结果：{status}",
+                started.elapsed().as_secs_f64()
+            ),
+            if succeeded { 0 } else { 2 },
+        );
         let worker = worker.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = worker.upgrade() {
                 ui.set_tool_status(status.clone().into());
                 ui.set_tool_running(false);
                 if succeeded {
+                    ui.set_tool_progress(100);
+                    ui.set_tool_progress_text("完成".into());
                     show_info("完成", &format!("{status}\n详情见日志。"));
                 } else {
                     show_error(&status);
@@ -1239,11 +3846,7 @@ fn push_log(weak: &slint::Weak<AppWindow>, message: impl Into<slint::SharedStrin
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = weak.upgrade() {
             let mut lines: Vec<LogLine> = ui.get_group_logs().iter().collect();
-            lines.push(LogLine {
-                time: time.into(),
-                message,
-                level,
-            });
+            lines.push(make_log_line(time.into(), message, level));
             if lines.len() > 2000 {
                 lines.drain(0..lines.len() - 2000);
             }
@@ -1263,11 +3866,7 @@ fn push_flatten_log(
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = weak.upgrade() {
             let mut lines: Vec<LogLine> = ui.get_flatten_logs().iter().collect();
-            lines.push(LogLine {
-                time: time.into(),
-                message,
-                level,
-            });
+            lines.push(make_log_line(time.into(), message, level));
             if lines.len() > 2000 {
                 lines.drain(0..lines.len() - 2000);
             }
@@ -1287,11 +3886,7 @@ fn push_empty_log(
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = weak.upgrade() {
             let mut lines: Vec<LogLine> = ui.get_empty_logs().iter().collect();
-            lines.push(LogLine {
-                time: time.into(),
-                message,
-                level,
-            });
+            lines.push(make_log_line(time.into(), message, level));
             if lines.len() > 2000 {
                 lines.drain(0..lines.len() - 2000);
             }
@@ -1311,11 +3906,7 @@ fn push_tool_log(
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = weak.upgrade() {
             let mut lines: Vec<LogLine> = ui.get_tool_logs().iter().collect();
-            lines.push(LogLine {
-                time: time.into(),
-                message,
-                level,
-            });
+            lines.push(make_log_line(time.into(), message, level));
             if lines.len() > 2000 {
                 lines.drain(0..lines.len() - 2000);
             }
@@ -1410,6 +4001,48 @@ fn source_from_clipboard_text(text: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+fn path_if_file(raw: &str) -> Option<PathBuf> {
+    let cleaned = grouping::clean_value(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(cleaned.replace('/', "\\"));
+    path.is_file().then_some(path)
+}
+
+fn file_from_clipboard_text(text: &str) -> Option<PathBuf> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(path) = path_if_file(text) {
+        return Some(path);
+    }
+
+    let mut candidate_text = text.to_string();
+    if candidate_text.to_lowercase().starts_with("file:") {
+        let rest = candidate_text[5..].trim_start_matches('/');
+        candidate_text = rest.replace("%20", " ");
+        if let Some(path) = path_if_file(&candidate_text) {
+            return Some(path);
+        }
+    }
+
+    let candidate = looks_like_windows_path(text)?;
+    if let Some(path) = path_if_file(candidate) {
+        return Some(path);
+    }
+    let mut parts: Vec<&str> = candidate.split(' ').collect();
+    while parts.len() > 1 {
+        parts.pop();
+        let prefix = parts.join(" ");
+        if let Some(path) = path_if_file(&prefix) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn clipboard_source() -> Option<PathBuf> {
     let files: Vec<String> =
@@ -1425,6 +4058,25 @@ fn clipboard_source() -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn clipboard_source() -> Option<PathBuf> {
+    None
+}
+
+/// ReSoBackup 的源文件/分片是文件而不是目录：粘贴时保留文件本身，不退回父目录。
+#[cfg(windows)]
+fn clipboard_file() -> Option<PathBuf> {
+    let files: Vec<String> =
+        clipboard_win::get_clipboard(clipboard_win::formats::FileList).unwrap_or_default();
+    if let Some(path) = files.first().and_then(|item| path_if_file(item)) {
+        return Some(path);
+    }
+
+    let text: String =
+        clipboard_win::get_clipboard(clipboard_win::formats::Unicode).unwrap_or_default();
+    file_from_clipboard_text(&text)
+}
+
+#[cfg(not(windows))]
+fn clipboard_file() -> Option<PathBuf> {
     None
 }
 
@@ -1498,8 +4150,22 @@ fn start_grouping(weak: &slint::Weak<AppWindow>) {
     ui.set_group_running(true);
     ui.set_group_status("正在分组，请稍候…".into());
 
+    let start_note = format!(
+        "开始分组：源={} 递归={} 模式={:?} 每组={} 后缀={:?} 前缀={:?} 排序={:?} 降序={}",
+        options.source.display(),
+        options.recursive,
+        options.mode,
+        options.per_group,
+        options.suffix,
+        options.prefix,
+        options.sort,
+        options.descending
+    );
+
     let worker = weak.clone();
     std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        push_log(&worker, start_note, 0);
         let mut log = {
             let worker = worker.clone();
             move |message: String, level: u8| push_log(&worker, message, i32::from(level))
@@ -1521,6 +4187,14 @@ fn start_grouping(weak: &slint::Weak<AppWindow>) {
                 "分组失败：内部错误".to_string()
             }
         };
+        push_log(
+            &worker,
+            format!(
+                "分组结束：耗时 {:.2} 秒；结果：{status}",
+                started.elapsed().as_secs_f64()
+            ),
+            if succeeded { 0 } else { 2 },
+        );
 
         let worker = worker.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -1535,17 +4209,24 @@ fn start_grouping(weak: &slint::Weak<AppWindow>) {
     });
 }
 
-// ===== ⑨ 视频合并：扫描分组 / 逐组勾选 / 执行 =====
+// ===== ⑨ 视频合并：拖入列表 / 读取信息 / 扫描分组 / 逐组勾选 / 执行 =====
 
 #[derive(Clone, Copy)]
 enum MergeRowRef {
     Group(usize),
     Item(usize, usize),
+    File(usize),
 }
 
 static MERGE_PLAN: OnceLock<Mutex<Option<video_merge::Plan>>> = OnceLock::new();
 static MERGE_REFS: OnceLock<Mutex<Vec<MergeRowRef>>> = OnceLock::new();
 static MERGE_KEY: OnceLock<Mutex<String>> = OnceLock::new();
+static MERGE_PARAM_KEY: OnceLock<Mutex<String>> = OnceLock::new();
+static VM_FILES: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+static VM_METAS: OnceLock<Mutex<Vec<video_merge::FileMeta>>> = OnceLock::new();
+static VM_UNREADABLE: OnceLock<Mutex<usize>> = OnceLock::new();
+static VM_SELECTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static VM_STOP: OnceLock<AtomicBool> = OnceLock::new();
 
 fn merge_plan() -> &'static Mutex<Option<video_merge::Plan>> {
     MERGE_PLAN.get_or_init(|| Mutex::new(None))
@@ -1555,26 +4236,43 @@ fn merge_refs() -> &'static Mutex<Vec<MergeRowRef>> {
     MERGE_REFS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// 扫描参数指纹：源目录 / 输出目录 / 是否递归变了就必须重扫。
 fn merge_key() -> &'static Mutex<String> {
     MERGE_KEY.get_or_init(|| Mutex::new(String::new()))
 }
 
-static MERGE_PARAM_KEY: OnceLock<Mutex<String>> = OnceLock::new();
-
-/// 只看「路径类」参数：只变选项时保留用户勾选，只变路径才从头来。
 fn merge_param_key() -> &'static Mutex<String> {
     MERGE_PARAM_KEY.get_or_init(|| Mutex::new(String::new()))
 }
 
+fn vm_files() -> &'static Mutex<Vec<PathBuf>> {
+    VM_FILES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn vm_metas() -> &'static Mutex<Vec<video_merge::FileMeta>> {
+    VM_METAS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn vm_unreadable() -> &'static Mutex<usize> {
+    VM_UNREADABLE.get_or_init(|| Mutex::new(0))
+}
+
+fn vm_selected() -> &'static Mutex<HashSet<PathBuf>> {
+    VM_SELECTED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn vm_stop() -> &'static AtomicBool {
+    VM_STOP.get_or_init(|| AtomicBool::new(false))
+}
+
 fn vm_options(ui: &AppWindow) -> Result<video_merge::Options, String> {
-    let raw = ui.get_vm_source().to_string();
-    let Some(source) = raw_path(&raw) else {
-        return Err("请填写有效的源目录！".into());
-    };
-    if !source.is_dir() {
-        return Err("请填写有效的源目录！".into());
+    let files = vm_files().lock().unwrap().clone();
+    if files.is_empty() {
+        return Err("请先添加视频文件。".into());
     }
+    let source = files
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("."));
     Ok(video_merge::Options {
         source,
         output: raw_path(&ui.get_vm_output().to_string()).unwrap_or_default(),
@@ -1589,24 +4287,31 @@ fn vm_options(ui: &AppWindow) -> Result<video_merge::Options, String> {
 }
 
 fn vm_fingerprint(options: &video_merge::Options) -> String {
+    let files = vm_files().lock().unwrap();
+    let list = files
+        .iter()
+        .map(|path| path.to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join("|");
     format!(
-        "{}|{}|{}|{}|{}",
-        options.source.display(),
+        "{}|{}|{}|{}|{}|{}",
+        list,
         options.output.display(),
         options.recursive,
         options.skip_long,
-        options.single_default
+        options.single_default,
+        options.move_sources
     )
 }
 
-/// 只有路径 / 递归变化才需要丢弃旧勾选。
 fn vm_param_key(options: &video_merge::Options) -> String {
-    format!(
-        "{}|{}|{}",
-        options.source.display(),
-        options.output.display(),
-        options.recursive
-    )
+    let files = vm_files().lock().unwrap();
+    let list = files
+        .iter()
+        .map(|path| path.to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join("|");
+    format!("{}|{}|{}", list, options.output.display(), options.recursive)
 }
 
 fn vm_push_log(
@@ -1619,42 +4324,130 @@ fn vm_push_log(
     let message = message.into();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = weak.upgrade() {
-            let mut lines: Vec<LogLine> = ui.get_vm_logs().iter().collect();
-            lines.push(LogLine {
-                time: time.into(),
-                message,
-                level,
-            });
-            if lines.len() > 2000 {
-                lines.drain(0..lines.len() - 2000);
+            let line = make_log_line(time.into(), message, level);
+            let model = ui.get_vm_logs();
+            // 日志最多 4000 行。直接向 VecModel 追加，避免每来一行都重建
+            // 整个日志模型（视频合并会一次写入上千条详细片段信息）。
+            if let Some(lines) = model.as_any().downcast_ref::<VecModel<LogLine>>() {
+                if lines.row_count() >= 4000 {
+                    let remove = lines.row_count() - 3999;
+                    for _ in 0..remove {
+                        let _ = lines.remove_row(0);
+                    }
+                }
+                let _ = lines.push_row(line);
+            } else {
+                let mut lines: Vec<LogLine> = model.iter().collect();
+                lines.push(line);
+                if lines.len() > 4000 {
+                    lines.drain(0..lines.len() - 4000);
+                }
+                ui.set_vm_logs(ModelRc::new(VecModel::from(lines)));
             }
-            ui.set_vm_logs(ModelRc::new(VecModel::from(lines)));
         }
     });
 }
 
-/// 把计划铺成「组行 + 片段行」的平列表格，同时记下每行的映射。
+fn vm_meta_for(path: &Path) -> Option<video_merge::FileMeta> {
+    vm_metas()
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|meta| meta.path == path)
+        .cloned()
+}
+
+fn vm_selected_paths() -> HashSet<PathBuf> {
+    vm_selected().lock().unwrap().clone()
+}
+
+/// 拖入后、尚未扫描分组：一行一个文件，组别显示「—」，勾选用于移除。
+fn vm_refresh_flat(ui: &AppWindow) {
+    let files = vm_files().lock().unwrap().clone();
+    let selected = vm_selected_paths();
+    let mut rows: Vec<MergeRow> = Vec::new();
+    let mut refs: Vec<MergeRowRef> = Vec::new();
+    for (index, path) in files.iter().enumerate() {
+        let name = path
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let meta = vm_meta_for(path);
+        let (duration, resolution, fps, codec, audio, size) = match &meta {
+            Some(meta) => (
+                video_merge::format_duration(meta.duration),
+                meta.resolution.clone(),
+                meta.fps.clone(),
+                meta.codec.clone(),
+                meta.audio.clone(),
+                video_merge::format_size(meta.size),
+            ),
+            None => (
+                "…".to_string(),
+                "…".to_string(),
+                "…".to_string(),
+                "读取中".to_string(),
+                "…".to_string(),
+                "…".to_string(),
+            ),
+        };
+        rows.push(MergeRow {
+            kind: 1,
+            checked: selected.contains(path),
+            muted: false,
+            group: "—".into(),
+            title: name.into(),
+            duration: duration.into(),
+            resolution: resolution.into(),
+            fps: fps.into(),
+            codec: codec.into(),
+            audio: audio.into(),
+            size: size.into(),
+            status: if meta.is_some() { "待扫描" } else { "读取中…" }.into(),
+            progress: 0,
+            speed: "".into(),
+        });
+        refs.push(MergeRowRef::File(index));
+    }
+    ui.set_vm_rows(ModelRc::new(VecModel::from(rows)));
+    *merge_refs().lock().unwrap() = refs;
+    let count = files.len();
+    let ready = vm_metas().lock().unwrap().len();
+    ui.set_vm_summary(
+        format!("共 {count} 个视频 · 已读取 {ready} 个", count = count, ready = ready).into(),
+    );
+    ui.set_vm_has_plan(false);
+}
+
+/// 把计划铺成「组行 + 片段行」，同时记下每行的映射。
 fn vm_refresh(ui: &AppWindow, plan: &video_merge::Plan) {
     let mut rows: Vec<MergeRow> = Vec::new();
     let mut refs: Vec<MergeRowRef> = Vec::new();
     for (group_index, group) in plan.groups.iter().enumerate() {
         let all_long = group.items.iter().all(|item| item.too_long);
-        let mut meta = group.label.clone();
-        if all_long {
-            meta.push_str(" · 均超 5 分钟，不参与合并");
-        }
+        let first = group.items.first();
+        let total_duration: f64 = group.items.iter().map(|item| item.duration.max(0.0)).sum();
         rows.push(MergeRow {
             kind: 0,
             checked: group.merge,
             muted: all_long,
-            title: format!(
-                "组{} · {} 个片段（已选 {}）",
-                group_index + 1,
-                group.items.len(),
-                group.included_count()
-            )
-            .into(),
-            meta: meta.into(),
+            group: format!("组{}", group_index + 1).into(),
+            title: format!("{} 段", group.items.len()).into(),
+            duration: video_merge::format_duration(total_duration).into(),
+            resolution: first.map(|item| item.resolution.clone()).unwrap_or_default().into(),
+            fps: first.map(|item| item.fps.clone()).unwrap_or_default().into(),
+            codec: first.map(|item| item.codec.clone()).unwrap_or_default().into(),
+            audio: first.map(|item| item.audio.clone()).unwrap_or_default().into(),
+            size: video_merge::format_size(group.items.iter().map(|item| item.size).sum()).into(),
+            status: if all_long {
+                "均超 5 分钟，已跳过".into()
+            } else if group.merge {
+                format!("兼容 · 已选 {}", group.included_count()).into()
+            } else {
+                "兼容 · 未勾选".into()
+            },
+            progress: 0,
+            speed: "".into(),
         });
         refs.push(MergeRowRef::Group(group_index));
         for (item_index, item) in group.items.iter().enumerate() {
@@ -1663,20 +4456,27 @@ fn vm_refresh(ui: &AppWindow, plan: &video_merge::Plan) {
                 .file_name()
                 .map(|value| value.to_string_lossy().to_string())
                 .unwrap_or_else(|| item.path.display().to_string());
-            let mut meta = format!(
-                "{} · {}",
-                video_merge::format_duration(item.duration),
-                video_merge::format_size(item.size)
-            );
-            if item.too_long {
-                meta.push_str(" · 超 5 分钟，已跳过");
-            }
             rows.push(MergeRow {
                 kind: 1,
                 checked: item.include,
                 muted: item.too_long,
+                group: format!("组{}", group_index + 1).into(),
                 title: name.into(),
-                meta: meta.into(),
+                duration: video_merge::format_duration(item.duration).into(),
+                resolution: item.resolution.clone().into(),
+                fps: item.fps.clone().into(),
+                codec: item.codec.clone().into(),
+                audio: item.audio.clone().into(),
+                size: video_merge::format_size(item.size).into(),
+                status: if item.too_long {
+                    "超 5 分钟，已跳过".into()
+                } else if item.include {
+                    "可合并".into()
+                } else {
+                    "未勾选".into()
+                },
+                progress: 0,
+                speed: "".into(),
             });
             refs.push(MergeRowRef::Item(group_index, item_index));
         }
@@ -1684,26 +4484,328 @@ fn vm_refresh(ui: &AppWindow, plan: &video_merge::Plan) {
     ui.set_vm_rows(ModelRc::new(VecModel::from(rows)));
     *merge_refs().lock().unwrap() = refs;
     let summary = if plan.groups.is_empty() {
-        "未找到可合并的视频".to_string()
+        "没有找到可合并的视频".to_string()
     } else {
         let checked = plan.groups.iter().filter(|group| group.merge).count();
         let included: usize = plan.groups.iter().map(|group| group.included_count()).sum();
-        format!(
+        let mut summary = format!(
             "共 {} 组 · 勾选 {} 组 · 参与 {} 段",
             plan.groups.len(),
             checked,
             included
-        )
+        );
+        if plan.skipped_long > 0 {
+            summary.push_str(&format!(" · 跳过超长 {} 段", plan.skipped_long));
+        }
+        summary
     };
     ui.set_vm_summary(summary.into());
     ui.set_vm_has_plan(!plan.groups.is_empty());
 }
 
-/// 扫描分组；`then_run` 为真时扫描完直接按默认勾选执行。
-fn vm_scan(weak: &slint::Weak<AppWindow>, then_run: bool) {
+fn vm_reset_plan() {
+    merge_plan().lock().unwrap().take();
+    merge_key().lock().unwrap().clear();
+    merge_param_key().lock().unwrap().clear();
+    merge_refs().lock().unwrap().clear();
+}
+
+fn vm_append_files(paths: Vec<PathBuf>) -> usize {
+    let mut files = vm_files().lock().unwrap();
+    let mut added = 0usize;
+    for path in paths {
+        if !path.is_file() || !encode::is_video_file(&path) {
+            continue;
+        }
+        if files.iter().any(|item| item == &path) {
+            continue;
+        }
+        files.push(path);
+        added += 1;
+    }
+    added
+}
+
+fn vm_status_files(ui: &AppWindow, message: impl Into<slint::SharedString>) {
+    ui.set_vm_status(message.into());
+}
+
+fn vm_add_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_vm_running() {
         return;
+    }
+    if ui.get_vm_loading() {
+        vm_status_files(&ui, "正在读取上一批视频，请稍候再添加。");
+        return;
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut ignored = 0usize;
+    for path in paths {
+        if path.is_file() {
+            if encode::is_video_file(&path) {
+                files.push(path);
+            } else {
+                ignored += 1;
+            }
+        } else if path.is_dir() {
+            dirs.push(path);
+        } else {
+            ignored += 1;
+        }
+    }
+
+    if dirs.is_empty() {
+        if files.is_empty() {
+            vm_status_files(&ui, format!("没有可添加的视频（忽略 {ignored} 个非视频/无效项）。"));
+            return;
+        }
+        vm_reset_plan();
+        let added = vm_append_files(files.clone());
+        vm_refresh_flat(&ui);
+        ui.set_vm_progress(0);
+        ui.set_vm_progress_text("0%".into());
+        vm_status_files(&ui, format!("已添加 {added} 个视频，正在读取视频信息…"));
+        vm_spawn_probe(weak, files, ignored, true);
+        return;
+    }
+
+    let recursive = ui.get_vm_recursive();
+    ui.set_vm_loading(true);
+    ui.set_vm_loading_text("正在读取文件夹… 已扫描 0 项".into());
+    ui.set_vm_progress(0);
+    ui.set_vm_progress_text("正在扫描文件夹…".into());
+    vm_status_files(&ui, "正在读取文件夹中的视频…");
+    let worker = weak.clone();
+    std::thread::spawn(move || {
+        let mut found: Vec<PathBuf> = Vec::new();
+        let mut scanned = 0usize;
+        let mut last = std::time::Instant::now();
+        for dir in &dirs {
+            let mut current = 0usize;
+            let progress_worker = worker.clone();
+            let result = encode::collect_videos_with_progress(dir, recursive, |count| {
+                current = count;
+                if last.elapsed() >= std::time::Duration::from_millis(120) {
+                    last = std::time::Instant::now();
+                    let text = format!("正在读取文件夹… 已扫描 {} 项", scanned + current);
+                    let ui_worker = progress_worker.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_worker.upgrade() {
+                            ui.set_vm_loading_text(text.into());
+                        }
+                    });
+                }
+            });
+            scanned += current;
+            if let Ok(mut videos) = result {
+                found.append(&mut videos);
+            }
+        }
+        let found_count = found.len();
+        let worker_ui = worker.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = worker_ui.upgrade() {
+                vm_reset_plan();
+                let added = vm_append_files(found.clone());
+                vm_refresh_flat(&ui);
+                if found.is_empty() {
+                    ui.set_vm_loading(false);
+                    ui.set_vm_loading_text("".into());
+                    vm_status_files(
+                        &ui,
+                        format!(
+                            "文件夹中没有找到视频（扫描 {found_count} 个文件，忽略 {ignored} 个非视频/无效项）。"
+                        ),
+                    );
+                } else {
+                    let ignored_note = if ignored > 0 {
+                        format!("，忽略 {ignored} 个非视频/无效项")
+                    } else {
+                        String::new()
+                    };
+                    vm_status_files(
+                        &ui,
+                        format!("文件夹中读取到 {found_count} 个视频，新增 {added} 个{ignored_note}；正在读取视频信息…"),
+                    );
+                    vm_spawn_probe(&worker_ui, found, 0, true);
+                }
+            }
+        });
+    });
+}
+
+/// 后台逐文件读取 ffprobe，读完后按需自动扫描分组并播放提示音。
+fn vm_spawn_probe(
+    weak: &slint::Weak<AppWindow>,
+    targets: Vec<PathBuf>,
+    ignored: usize,
+    auto_scan: bool,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let Some(ui) = weak.upgrade() else { return; };
+    ui.set_vm_loading(true);
+    ui.set_vm_progress(0);
+    ui.set_vm_progress_text(format!("0/{}", targets.len()).into());
+    let worker = weak.clone();
+    std::thread::spawn(move || {
+        let total = targets.len();
+        let progress_worker = worker.clone();
+        let (metas, unreadable) = video_merge::probe_files(&targets, |done, total| {
+            let percent = if total == 0 { 0 } else { (done * 100 / total) as i32 };
+            let text = format!("{done}/{total}");
+            let ui_worker = progress_worker.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_worker.upgrade() {
+                    ui.set_vm_progress(percent);
+                    ui.set_vm_progress_text(text.into());
+                    ui.set_vm_loading_text(format!("正在读取视频信息…  {done}/{total}").into());
+                }
+            });
+        });
+        {
+            let mut all = vm_metas().lock().unwrap();
+            all.retain(|meta| !targets.contains(&meta.path));
+            all.extend(metas.iter().cloned());
+            *vm_unreadable().lock().unwrap() += unreadable;
+        }
+        let worker_ui = worker.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = worker_ui.upgrade() {
+                vm_refresh_flat(&ui);
+                ui.set_vm_loading(false);
+                ui.set_vm_loading_text("".into());
+                ui.set_vm_progress(0);
+                ui.set_vm_progress_text("0%（0/0）".into());
+                let skipped = if ignored > 0 {
+                    format!("，忽略 {ignored} 个非视频/无效项")
+                } else {
+                    String::new()
+                };
+                if unreadable > 0 {
+                    ui.set_vm_status(
+                        format!("视频信息读取完成：{total} 个中 {unreadable} 个无法读取{skipped}。")
+                            .into(),
+                    );
+                } else {
+                    ui.set_vm_status(
+                        format!("视频信息读取完成：{total} 个视频{skipped}。").into(),
+                    );
+                }
+                if auto_scan && total > unreadable {
+                    vm_scan(&worker_ui, false);
+                } else if ui.get_vm_done_sound() {
+                    play_done_sound();
+                }
+            }
+        });
+    });
+}
+
+fn vm_remove_selected(weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_vm_running() || ui.get_vm_loading() {
+        return;
+    }
+    let remove: HashSet<PathBuf> = {
+        let guard = merge_plan().lock().unwrap();
+        match guard.as_ref() {
+            // 扫描后以计划里的勾选为准；扫描前按文件列表复选框。
+            Some(plan) => plan
+                .groups
+                .iter()
+                .flat_map(|group| group.items.iter())
+                .filter(|item| item.include)
+                .map(|item| item.path.clone())
+                .collect(),
+            None => vm_selected_paths(),
+        }
+    };
+    if remove.is_empty() {
+        ui.set_vm_status("没有勾选要移除的视频。".into());
+        return;
+    }
+    let before = vm_files().lock().unwrap().len();
+    vm_files().lock().unwrap().retain(|path| !remove.contains(path));
+    vm_metas().lock().unwrap().retain(|meta| !remove.contains(&meta.path));
+    vm_selected().lock().unwrap().retain(|path| !remove.contains(path));
+    vm_reset_plan();
+    vm_refresh_flat(&ui);
+    ui.set_vm_progress(0);
+    ui.set_vm_progress_text("0%".into());
+    ui.set_vm_status(format!("已移除 {} 个视频。", before - vm_files().lock().unwrap().len()).into());
+}
+
+fn vm_clear_list(weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_vm_running() {
+        return;
+    }
+    vm_files().lock().unwrap().clear();
+    vm_metas().lock().unwrap().clear();
+    *vm_unreadable().lock().unwrap() = 0;
+    vm_selected().lock().unwrap().clear();
+    vm_reset_plan();
+    ui.set_vm_rows(ModelRc::new(VecModel::from(Vec::<MergeRow>::new())));
+    ui.set_vm_summary("尚未添加视频".into());
+    ui.set_vm_has_plan(false);
+    ui.set_vm_loading(false);
+    ui.set_vm_progress(0);
+    ui.set_vm_progress_text("0%".into());
+    ui.set_vm_status("待处理视频列表已清空。".into());
+}
+
+fn vm_redetect(weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_vm_running() || ui.get_vm_loading() {
+        return;
+    }
+    let files = vm_files().lock().unwrap().clone();
+    if files.is_empty() {
+        return;
+    }
+    vm_metas().lock().unwrap().clear();
+    *vm_unreadable().lock().unwrap() = 0;
+    vm_reset_plan();
+    vm_refresh_flat(&ui);
+    ui.set_vm_status("正在重新检测视频信息…".into());
+    vm_spawn_probe(weak, files, 0, true);
+}
+
+fn vm_scan(weak: &slint::Weak<AppWindow>, then_run: bool) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_vm_running() || ui.get_vm_loading() {
+        return;
+    }
+    let mut files = vm_files().lock().unwrap().clone();
+    if files.is_empty() {
+        show_warning("请先添加视频文件。");
+        return;
+    }
+    let before_prune = files.len();
+    files.retain(|path| path.is_file());
+    if files.len() != before_prune {
+        let keep: HashSet<PathBuf> = files.iter().cloned().collect();
+        *vm_files().lock().unwrap() = files.clone();
+        vm_metas().lock().unwrap().retain(|meta| keep.contains(&meta.path));
+        vm_selected().lock().unwrap().retain(|path| keep.contains(path));
+        vm_refresh_flat(&ui);
+        if files.is_empty() {
+            ui.set_vm_summary("列表中的视频已不存在".into());
+            show_warning("列表里的视频路径都已不存在（可能已被移动），已自动清理。请重新添加视频。");
+            return;
+        }
+        ui.set_vm_status(
+            format!(
+                "已自动清理 {} 个不存在/已移动的路径，继续扫描剩余 {} 个视频。",
+                before_prune - files.len(),
+                files.len()
+            )
+            .into(),
+        );
     }
     let options = match vm_options(&ui) {
         Ok(options) => options,
@@ -1714,7 +4816,6 @@ fn vm_scan(weak: &slint::Weak<AppWindow>, then_run: bool) {
     };
     let key = vm_fingerprint(&options);
     let param_key = vm_param_key(&options);
-    // 只变选项（跳过 5 分钟 / 单文件组）时保留用户的组勾选。
     let same_params = *merge_param_key().lock().unwrap() == param_key;
     let (prefs, prev) = if same_params {
         let guard = merge_plan().lock().unwrap();
@@ -1726,15 +4827,27 @@ fn vm_scan(weak: &slint::Weak<AppWindow>, then_run: bool) {
         (Default::default(), None)
     };
 
-    ui.set_vm_running(true);
-    ui.set_vm_status(
-        if then_run {
-            "正在扫描分组…"
-        } else {
-            "正在读取视频参数…"
-        }
-        .into(),
-    );
+    let missing: Vec<PathBuf> = {
+        let metas = vm_metas().lock().unwrap();
+        files
+            .iter()
+            .filter(|path| !metas.iter().any(|meta| &meta.path == *path))
+            .cloned()
+            .collect()
+    };
+    ui.set_vm_loading(true);
+    ui.set_vm_loading_text(if missing.is_empty() {
+        "正在分组…".to_string()
+    } else {
+        format!("正在读取视频信息… 0/{}", missing.len())
+    }.into());
+    ui.set_vm_progress(0);
+    ui.set_vm_progress_text("0%".into());
+    ui.set_vm_status(if then_run {
+        "正在扫描分组…".to_string()
+    } else {
+        "正在读取视频参数并分组…".to_string()
+    }.into());
     ui.set_vm_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
 
     let worker = weak.clone();
@@ -1742,15 +4855,53 @@ fn vm_scan(weak: &slint::Weak<AppWindow>, then_run: bool) {
         let logger = worker.clone();
         let mut log =
             move |message: String, level: u8| vm_push_log(&logger, message, i32::from(level));
-        let planned = video_merge::plan(&options, &prefs, prev.as_ref(), &mut log);
 
+        if !missing.is_empty() {
+            let progress_worker = worker.clone();
+            let missing_total = missing.len();
+            let (new_metas, unreadable) = video_merge::probe_files(&missing, |done, total| {
+                let percent = if total == 0 { 0 } else { (done * 60 / total) as i32 };
+                let text = format!("读取信息 {done}/{total}");
+                let ui_worker = progress_worker.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_worker.upgrade() {
+                        ui.set_vm_progress(percent);
+                        ui.set_vm_progress_text(text.clone().into());
+                        ui.set_vm_loading_text(format!("正在读取视频信息…  {done}/{total}").into());
+                    }
+                });
+            });
+            let mut all = vm_metas().lock().unwrap();
+            all.retain(|meta| !missing.contains(&meta.path));
+            all.extend(new_metas);
+            *vm_unreadable().lock().unwrap() += unreadable;
+            if unreadable > 0 {
+                log(
+                    format!("{unreadable}/{missing_total} 个文件无法读取视频参数，已跳过。"),
+                    2,
+                );
+            }
+        }
+
+        let metas = vm_metas().lock().unwrap().clone();
+        let unreadable = *vm_unreadable().lock().unwrap();
+        let scan_worker = worker.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = scan_worker.upgrade() {
+                ui.set_vm_progress(70);
+                ui.set_vm_progress_text("分组中…".into());
+                ui.set_vm_loading_text("正在按编码 / 分辨率 / 帧率 / 音轨分组…".into());
+            }
+        });
+        let planned = video_merge::plan_probed(&options, &metas, unreadable, &prefs, prev.as_ref(), &mut log);
         let plan = match planned {
             Ok(plan) => plan,
             Err(message) => {
                 vm_push_log(&worker, format!("扫描失败：{message}"), 2);
-                let worker = worker.clone();
+                let worker_ui = worker.clone();
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = worker.upgrade() {
+                    if let Some(ui) = worker_ui.upgrade() {
+                        ui.set_vm_loading(false);
                         ui.set_vm_running(false);
                         ui.set_vm_status(format!("扫描失败：{message}").into());
                         show_error(&message);
@@ -1760,74 +4911,51 @@ fn vm_scan(weak: &slint::Weak<AppWindow>, then_run: bool) {
             }
         };
 
-        if !then_run {
-            let plan_for_ui = plan.clone();
-            let worker_ui = worker.clone();
-            let key_ui = key.clone();
-            let param_ui = param_key.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = worker_ui.upgrade() {
-                    *merge_key().lock().unwrap() = key_ui;
-                    *merge_param_key().lock().unwrap() = param_ui;
-                    *merge_plan().lock().unwrap() = Some(plan_for_ui.clone());
-                    vm_refresh(&ui, &plan_for_ui);
-                    ui.set_vm_running(false);
-                    let status = if plan_for_ui.groups.is_empty() {
-                        "未找到可合并的视频。".to_string()
-                    } else {
-                        format!(
-                            "扫描完成：{} 组，已勾选 {} 组。",
-                            plan_for_ui.groups.len(),
-                            plan_for_ui.runnable_groups()
-                        )
-                    };
-                    ui.set_vm_status(status.into());
+        let plan_for_ui = plan.clone();
+        let worker_ui = worker.clone();
+        let key_ui = key.clone();
+        let param_ui = param_key.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = worker_ui.upgrade() {
+                *merge_key().lock().unwrap() = key_ui;
+                *merge_param_key().lock().unwrap() = param_ui;
+                *merge_plan().lock().unwrap() = Some(plan_for_ui.clone());
+                ui.set_vm_loading(false);
+                ui.set_vm_progress(0);
+                ui.set_vm_progress_text("0%（0/0）".into());
+                vm_refresh(&ui, &plan_for_ui);
+                let status = if plan_for_ui.groups.is_empty() {
+                    "没有找到可合并的视频。".to_string()
+                } else {
+                    format!(
+                        "扫描完成：{} 组，已勾选 {} 组。",
+                        plan_for_ui.groups.len(),
+                        plan_for_ui.runnable_groups()
+                    )
+                };
+                ui.set_vm_status(status.into());
+                if then_run {
+                    ui.set_vm_running(true);
+                    ui.set_vm_progress(0);
+                    ui.set_vm_progress_text("0%".into());
+                    ui.set_vm_status("正在合并…".into());
                 }
-            });
-            return;
-        }
+            }
+        });
 
-        if plan.groups.is_empty() {
-            let message = if plan.skipped_long > 0 {
-                format!(
-                    "{} 个片段都超过 5 分钟，已按选项全部跳过。",
-                    plan.skipped_long
-                )
-            } else {
-                "未找到可合并的视频。".to_string()
-            };
-            let worker_ui = worker.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = worker_ui.upgrade() {
-                    ui.set_vm_running(false);
-                    ui.set_vm_status(message.clone().into());
-                    show_info("完成", &message);
-                }
-            });
-            return;
+        if then_run {
+            if plan.runnable_groups() == 0 {
+                let worker_ui = worker.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = worker_ui.upgrade() {
+                        ui.set_vm_status("没有选中任何要合并的分组。".into());
+                        show_warning("没有选中任何要合并的分组。\n单文件组需要勾选「单文件组也单独输出」。");
+                    }
+                });
+                return;
+            }
+            vm_execute_plan(worker.clone(), plan, options, key, param_key);
         }
-        if plan.runnable_groups() == 0 {
-            let plan_for_ui = plan.clone();
-            let worker_ui = worker.clone();
-            let key_ui = key.clone();
-            let param_ui = param_key.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = worker_ui.upgrade() {
-                    *merge_key().lock().unwrap() = key_ui;
-                    *merge_param_key().lock().unwrap() = param_ui;
-                    *merge_plan().lock().unwrap() = Some(plan_for_ui.clone());
-                    vm_refresh(&ui, &plan_for_ui);
-                    ui.set_vm_running(false);
-                    ui.set_vm_status("没有选中任何要合并的分组。".into());
-                    show_warning(
-                        "没有选中任何要合并的分组。\n单文件组需要勾选「单文件组也单独输出」。",
-                    );
-                }
-            });
-            return;
-        }
-
-        vm_execute_plan(worker.clone(), plan, options, key, param_key);
     });
 }
 
@@ -1839,30 +4967,84 @@ fn vm_execute_plan(
     key: String,
     param_key: String,
 ) {
+    vm_stop().store(false, Ordering::SeqCst);
     let logger = worker.clone();
     let mut log =
         move |message: String, level: u8| vm_push_log(&logger, message, i32::from(level));
     let moved = options.move_sources;
-    let result = video_merge::execute(&plan, &options, &mut log);
-    let plan_after = if moved { None } else { Some(plan) };
+    let progress_worker = worker.clone();
+    let mut on_group = move |progress: video_merge::MergeProgress| {
+        let text = if progress.total_groups == 0 {
+            format!("{}%", progress.percent)
+        } else {
+            format!(
+                "组 {}/{} · 片段 {}/{} · 组内 {}% · 总 {}%{}",
+                progress.group_index.max(progress.done_groups),
+                progress.total_groups,
+                progress.done_items,
+                progress.total_items,
+                progress.group_percent,
+                progress.percent,
+                if progress.speed.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", progress.speed)
+                }
+            )
+        };
+        let ui_worker = progress_worker.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_worker.upgrade() {
+                ui.set_vm_progress(progress.percent.clamp(0, 100));
+                ui.set_vm_progress_text(text.into());
+            }
+        });
+    };
+    let result = video_merge::execute_with_progress(
+        &plan,
+        &options,
+        &mut log,
+        &mut on_group,
+        vm_stop(),
+    );
+    let plan_after = Some(plan);
     let worker_ui = worker.clone();
     let _ = slint::invoke_from_event_loop(move || {
         let Some(ui) = worker_ui.upgrade() else { return; };
-        if let Some(plan) = &plan_after {
-            *merge_key().lock().unwrap() = key;
-            *merge_param_key().lock().unwrap() = param_key;
-            *merge_plan().lock().unwrap() = Some(plan.clone());
-            vm_refresh(&ui, plan);
-        } else {
-            // 源文件已搬走，旧计划作废
-            merge_plan().lock().unwrap().take();
-            ui.set_vm_rows(ModelRc::new(VecModel::from(Vec::<MergeRow>::new())));
-            ui.set_vm_has_plan(false);
-            ui.set_vm_summary("源视频已移动，请重新扫描分组。".into());
+        let mut moved_any = false;
+        if let Ok(summary) = &result {
+            if moved && !summary.moved_paths.is_empty() {
+                let moved_set: HashSet<PathBuf> = summary.moved_paths.iter().cloned().collect();
+                vm_files().lock().unwrap().retain(|path| !moved_set.contains(path));
+                vm_metas().lock().unwrap().retain(|meta| !moved_set.contains(&meta.path));
+                vm_selected().lock().unwrap().retain(|path| !moved_set.contains(path));
+                merge_plan().lock().unwrap().take();
+                vm_refresh_flat(&ui);
+                ui.set_vm_summary(
+                    format!(
+                        "已移除 {} 个已合并源文件 · 剩余 {} 个视频",
+                        summary.moved_paths.len(),
+                        vm_files().lock().unwrap().len()
+                    )
+                    .into(),
+                );
+                moved_any = true;
+            }
+        }
+        if !moved_any {
+            if let Some(plan) = &plan_after {
+                *merge_key().lock().unwrap() = key;
+                *merge_param_key().lock().unwrap() = param_key;
+                *merge_plan().lock().unwrap() = Some(plan.clone());
+                vm_refresh(&ui, plan);
+            }
         }
         ui.set_vm_running(false);
+        ui.set_vm_loading(false);
         match result {
             Ok(summary) => {
+                ui.set_vm_progress(100);
+                ui.set_vm_progress_text("100%（已完成）".into());
                 let mut status = format!(
                     "完成：{} 组，生成 {} 个文件（单文件 {}），失败 {} 个",
                     summary.groups, summary.merged, summary.singles, summary.failed
@@ -1876,25 +5058,38 @@ fn vm_execute_plan(
                 if summary.move_failed > 0 {
                     status.push_str(&format!(" · 移动失败 {}", summary.move_failed));
                 }
-                ui.set_vm_status(status.clone().into());
                 if summary.failed > 0 {
-                    show_warning(&format!("{status}\n有失败项，详情见日志。"));
+                    status.push_str(" · 失败项未移动");
+                }
+                ui.set_vm_status(status.clone().into());
+                if ui.get_vm_done_sound() {
+                    play_done_sound();
+                }
+                if summary.failed > 0 {
+                    show_warning(&format!("{status}\n有失败项，失败组源文件未移动；详情见日志。"));
                 } else {
                     show_info("完成", &format!("{status}\n详情见日志。"));
                 }
             }
             Err(message) => {
-                ui.set_vm_status(format!("合并失败：{message}").into());
-                show_error(&message);
+                if message.contains("已停止") {
+                    ui.set_vm_status("已停止合并。".into());
+                } else {
+                    ui.set_vm_status(format!("合并失败：{message}").into());
+                    show_error(&message);
+                }
             }
         }
     });
 }
 
-/// 开始合并：参数没变就直接执行当前勾选，变了先重扫。
 fn vm_start(weak: &slint::Weak<AppWindow>) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_vm_running() {
+        return;
+    }
+    if ui.get_vm_loading() {
+        ui.set_vm_status("正在读取视频信息，请稍候…".into());
         return;
     }
     let options = match vm_options(&ui) {
@@ -1926,6 +5121,8 @@ fn vm_start(weak: &slint::Weak<AppWindow>) {
                 return;
             }
             ui.set_vm_running(true);
+            ui.set_vm_progress(0);
+            ui.set_vm_progress_text("0%".into());
             ui.set_vm_status("正在合并…".into());
             let worker = weak.clone();
             std::thread::spawn(move || vm_execute_plan(worker, plan, options, key, param_key));
@@ -1956,17 +5153,29 @@ fn merge_space_warning(plan: &video_merge::Plan, options: &video_merge::Options)
 
 fn vm_toggle(weak: &slint::Weak<AppWindow>, index: usize) {
     let Some(ui) = weak.upgrade() else { return; };
-    if ui.get_vm_running() {
+    if ui.get_vm_running() || ui.get_vm_loading() {
         return;
     }
     let Some(row) = merge_refs().lock().unwrap().get(index).copied() else {
         return;
     };
+    if let MergeRowRef::File(file_index) = row {
+        let path = vm_files().lock().unwrap().get(file_index).cloned();
+        if let Some(path) = path {
+            let mut selected = vm_selected().lock().unwrap();
+            if !selected.remove(&path) {
+                selected.insert(path);
+            }
+        }
+        vm_refresh_flat(&ui);
+        return;
+    }
     let mut guard = merge_plan().lock().unwrap();
     let Some(plan) = guard.as_mut() else { return; };
     let changed = match row {
         MergeRowRef::Group(group) => plan.toggle_group(group),
         MergeRowRef::Item(group, item) => plan.toggle_item(group, item),
+        MergeRowRef::File(_) => false,
     };
     if !changed {
         let message = match row {
@@ -1981,6 +5190,7 @@ fn vm_toggle(weak: &slint::Weak<AppWindow>, index: usize) {
                     "该片段超过 5 分钟，取消勾选「跳过 5 分钟以上的视频」后才能参与合并"
                         .to_string()
                 }),
+            MergeRowRef::File(_) => None,
         };
         if let Some(message) = message {
             ui.set_vm_status(message.into());
@@ -1999,6 +5209,30 @@ fn vm_set_all(weak: &slint::Weak<AppWindow>, flag: bool) {
     let Some(plan) = guard.as_mut() else { return; };
     plan.set_all(flag);
     vm_refresh(&ui, plan);
+}
+
+fn vm_add_files_dialog(weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_vm_running() || ui.get_vm_loading() {
+        return;
+    }
+    let picked = rfd::FileDialog::new()
+        .set_title("添加视频文件")
+        .add_filter("视频文件", &["mp4", "mkv", "mov", "avi", "ts", "flv", "wmv", "webm", "m4v", "mpg", "mpeg", "m2ts", "mts"])
+        .pick_files();
+    if let Some(files) = picked {
+        vm_add_paths(weak, files);
+    }
+}
+
+fn vm_add_folder_dialog(weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = weak.upgrade() else { return; };
+    if ui.get_vm_running() || ui.get_vm_loading() {
+        return;
+    }
+    if let Some(folder) = rfd::FileDialog::new().set_title("添加视频文件夹").pick_folder() {
+        vm_add_paths(weak, vec![folder]);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2144,6 +5378,28 @@ fn auto_scale_for_4k() {
     }
 }
 
+/// 拖放落下时的鼠标屏幕坐标（物理像素）；winit 0.30 不在 DroppedFile 里带坐标。
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct NativePoint {
+    x: i32,
+    y: i32,
+}
+
+#[cfg(target_os = "windows")]
+fn cursor_screen_position() -> Option<(i32, i32)> {
+    unsafe extern "system" {
+        fn GetCursorPos(point: *mut NativePoint) -> i32;
+    }
+    let mut point = NativePoint::default();
+    if unsafe { GetCursorPos(&mut point) } != 0 {
+        Some((point.x, point.y))
+    } else {
+        None
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     // 差分测试入口：--cli 时不初始化窗口，直接跑工具函数。
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -2163,9 +5419,30 @@ fn main() -> Result<(), slint::PlatformError> {
     auto_scale_for_4k();
     let ui = AppWindow::new()?;
     *ui_slot().lock().unwrap() = Some(ui.as_weak());
+    {
+        let state = image_options().lock().unwrap().clone();
+        apply_image_options(&ui, &state);
+    }
+    {
+        let bridge = ui.global::<PathDropBridge>();
+        bridge.on_register(|page, field, x, y, width, height| {
+            let mut fields = path_drop_fields().lock().unwrap();
+            fields.retain(|entry| entry.page != page || entry.field != field);
+            fields.push(PathDropField {
+                page,
+                field,
+                x,
+                y,
+                width,
+                height,
+            });
+        });
+    }
     ui.set_ffmpeg_ready(ffmpeg_ready());
+    start_encoder_detect(&ui.as_weak());
     if let Some(page) = std::env::args().find_map(|arg| arg.strip_prefix("--page=").and_then(|v| v.parse::<i32>().ok())) {
         ui.set_current_page(page.clamp(0, 21));
+        ui.set_tool_log_expanded(false);
     }
     restore_window_state(&ui);
     // 资源管理器拖入文件：Slint 1.19 后端不转发 OS DroppedFile，
@@ -2173,22 +5450,25 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(target_os = "windows")]
     {
         let drop_weak = ui.as_weak();
-        ui.window().on_winit_window_event(move |_win, event| {
+        ui.window().on_winit_window_event(move |win, event| {
             let WindowEvent::DroppedFile(path) = event else {
                 return slint::winit_030::EventResult::Propagate;
             };
             let Some(ui) = drop_weak.upgrade() else {
                 return slint::winit_030::EventResult::PreventDefault;
             };
-            match ui.get_current_page() {
-                6 => add_item_paths(&drop_weak, vec![path.clone()]),
-                7 => {
-                    // ⑧ 视频压制：把拖入的视频文件/目录填入源路径输入框。
-                    ui.set_tool_source(path.to_string_lossy().to_string().into());
-                    ui.set_tool_status("已选择拖入的视频/目录，点“开始压制”。".into());
-                }
-                _ => {}
-            }
+            let position = win
+                .with_winit_window(|window| window.inner_position().ok())
+                .flatten()
+                .and_then(|inner| {
+                    cursor_screen_position()
+                        .map(|(x, y)| ((x - inner.x) as f64, (y - inner.y) as f64))
+                })
+                .map(|(px, py)| {
+                    let scale = ui.window().scale_factor() as f64;
+                    ((px / scale) as f32, (py / scale) as f32)
+                });
+            handle_dropped_path(&ui, path.clone(), position);
             slint::winit_030::EventResult::PreventDefault
         });
     }
@@ -2233,10 +5513,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             match clipboard_source() {
                 Some(path) => select_source(&ui, &path),
-                None => {
-                    ui.set_group_status("剪贴板里没有可用的文件夹路径".into());
-                    push_log(&weak, "剪贴板里没有可用的文件夹路径", 0);
-                }
+                None => {}
             }
         }
     });
@@ -2317,7 +5594,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             match clipboard_source() {
                 Some(path) => select_rename_source(&ui, &path),
-                None => show_warning("剪贴板里没有可用的文件夹路径。"),
+                None => {}
             }
         }
     });
@@ -2354,8 +5631,33 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_rename_rows(ModelRc::new(VecModel::from(Vec::<RenameRow>::new())));
                 ui.set_rename_old_width(0.0);
                 ui.set_rename_new_width(0.0);
-                ui.set_rename_long_paths("无超长路径文件".into());
+                ui.set_rename_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
+                ui.set_rename_log_expanded(false);
                 ui.set_rename_status("已清空预览。先预览，确认无误后再执行。".into());
+            }
+        }
+    });
+
+    ui.on_rename_log_clear({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_rename_logs(empty_logs());
+            }
+        }
+    });
+
+    ui.on_rename_log_copy({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                let text = ui
+                    .get_rename_logs()
+                    .iter()
+                    .map(|line| format!("{}  {}", line.time, line.message))
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                let _ = clipboard_win::set_clipboard_string(&text);
             }
         }
     });
@@ -2393,7 +5695,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_flatten_source(path.to_string_lossy().to_string().into());
                     ui.set_flatten_status("已选择根目录，点击“开始移动”。".into());
                 }
-                None => show_warning("剪贴板里没有可用的文件夹路径。"),
+                None => {}
             }
         }
     });
@@ -2436,7 +5738,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_empty_source(path.to_string_lossy().to_string().into());
                     ui.set_empty_status("已选择目标目录，点击“开始清理”。".into());
                 }
-                None => show_warning("剪贴板里没有可用的文件夹路径。"),
+                None => {}
             }
         }
     });
@@ -2502,7 +5804,26 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_tool_source(path.to_string_lossy().to_string().into());
                     ui.set_tool_status("已粘贴源路径，设置参数后点击开始。".into());
                 }
-                None => show_warning("剪贴板里没有可用的路径。"),
+                None => {}
+            }
+        }
+    });
+
+    ui.on_tool_paste_output({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if ui.get_tool_running() {
+                return;
+            }
+            match clipboard_source() {
+                Some(path) => {
+                    ui.set_tool_output(path.to_string_lossy().to_string().into());
+                    ui.set_tool_status("已粘贴输出路径，设置参数后点击开始。".into());
+                }
+                None => {}
             }
         }
     });
@@ -2512,27 +5833,621 @@ fn main() -> Result<(), slint::PlatformError> {
         move || start_tool(&weak)
     });
 
-    // ===== ⑨ 视频合并 =====
+    ui.on_tool_files_dropped({
+        let weak = weak.clone();
+        move |paths| {
+            let list: Vec<PathBuf> = paths.iter().map(|path| PathBuf::from(path.to_string())).collect();
+            let page = weak.upgrade().map(|ui| ui.get_current_page()).unwrap_or_default();
+            if page == 13 {
+                add_image_paths(&weak, list);
+            } else {
+                add_video_paths(&weak, list);
+            }
+        }
+    });
 
-    ui.on_vm_browse_source({
+    ui.on_tool_dropped_files({
+        move |data| {
+            let mut out: Vec<slint::SharedString> = Vec::new();
+            if data.has_file_paths() {
+                if let Ok(paths) = data.file_paths() {
+                    for path in paths {
+                        out.push(path.to_string_lossy().to_string().into());
+                    }
+                }
+            }
+            ModelRc::new(VecModel::from(out))
+        }
+    });
+
+    ui.on_tool_video_remove({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            {
+                let mut items = video_items().lock().unwrap();
+                let index = index.max(0) as usize;
+                if index < items.len() {
+                    let path = items.remove(index);
+                    video_selected().lock().unwrap().remove(&path);
+                }
+            }
+            refresh_video_list(&ui);
+            ui.set_tool_status("已从待处理列表移除。".into());
+        }
+    });
+
+    ui.on_tool_video_clear({
         let weak = weak.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_vm_running() {
+            if ui.get_tool_running() {
                 return;
             }
-            if let Some(path) = rfd::FileDialog::new().set_title("选择视频目录").pick_folder() {
-                ui.set_vm_source(path.to_string_lossy().to_string().into());
-                ui.set_vm_status("已选择源目录，点「扫描分组」读取参数。".into());
+            video_items().lock().unwrap().clear();
+            video_selected().lock().unwrap().clear();
+            refresh_video_list(&ui);
+            ui.set_tool_status("待处理视频列表已清空。".into());
+        }
+    });
+
+    ui.on_tool_image_add_files({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() || ui.get_tool_image_loading() {
+                return;
+            }
+            if let Some(files) = rfd::FileDialog::new()
+                .set_title("添加图片")
+                .add_filter("图片", &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"])
+                .pick_files()
+            {
+                add_image_paths(&weak, files);
             }
         }
+    });
+
+    ui.on_tool_image_add_folder({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() || ui.get_tool_image_loading() {
+                return;
+            }
+            if let Some(folder) = rfd::FileDialog::new().set_title("添加图片文件夹").pick_folder() {
+                add_image_paths(&weak, vec![folder]);
+            }
+        }
+    });
+
+    ui.on_tool_image_remove({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() || ui.get_tool_image_loading() {
+                return;
+            }
+            let index = index.max(0) as usize;
+            {
+                let mut files = tool_images().lock().unwrap();
+                if index < files.len() {
+                    let path = files.remove(index);
+                    image_states().lock().unwrap().remove(&path);
+                    image_results().lock().unwrap().remove(&path);
+                }
+            }
+            refresh_image_list(&ui);
+            ui.set_tool_status(format!("已移除 1 张；剩余 {} 张。", image_items_snapshot().len()).into());
+        }
+    });
+
+    ui.on_tool_image_clear({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() || ui.get_tool_image_loading() {
+                return;
+            }
+            tool_images().lock().unwrap().clear();
+            image_states().lock().unwrap().clear();
+            image_results().lock().unwrap().clear();
+            ui.set_image_progress(0);
+            ui.set_image_progress_text("0%".into());
+            refresh_image_list(&ui);
+            ui.set_tool_status("待处理图片列表已清空。".into());
+        }
+    });
+
+    ui.on_image_open_options({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            IMAGE_START_AFTER_OPTIONS.store(false, Ordering::SeqCst);
+            let state = image_options().lock().unwrap().clone();
+            apply_image_options(&ui, &state);
+            ui.set_image_options_open(true);
+        }
+    });
+
+    ui.on_image_close_options({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            IMAGE_START_AFTER_OPTIONS.store(false, Ordering::SeqCst);
+            let state = image_options().lock().unwrap().clone();
+            apply_image_options(&ui, &state);
+            ui.set_image_options_open(false);
+        }
+    });
+
+    ui.on_image_confirm_options({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let state = read_image_options(&ui);
+            *image_options().lock().unwrap() = state.clone();
+            if state.remember {
+                save_image_options(&state);
+            }
+            ui.set_image_options_open(false);
+            if IMAGE_START_AFTER_OPTIONS.swap(false, Ordering::SeqCst) {
+                start_image_compress(&weak);
+            } else {
+                ui.set_tool_status("操作选项已保存。".into());
+            }
+        }
+    });
+
+    ui.on_image_start({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_tool_running() {
+                return;
+            }
+            if image_items_snapshot().is_empty() {
+                show_error("请先把图片或文件夹添加到列表，再点「一键压缩」。");
+                return;
+            }
+            // 每次压缩前都先弹出操作选项确认参数。
+            IMAGE_START_AFTER_OPTIONS.store(true, Ordering::SeqCst);
+            let state = image_options().lock().unwrap().clone();
+            apply_image_options(&ui, &state);
+            ui.set_image_options_open(true);
+        }
+    });
+
+    ui.on_rs_browse_backup_source({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("选择要备份的文件")
+                .pick_file()
+            {
+                ui.set_rs_backup_source(path.to_string_lossy().to_string().into());
+            }
+        }
+    });
+    ui.on_rs_browse_backup_output({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("选择分片输出目录")
+                .pick_folder()
+            {
+                ui.set_rs_backup_output(path.to_string_lossy().to_string().into());
+            }
+        }
+    });
+    ui.on_rs_paste_backup_source({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = clipboard_file() {
+                ui.set_rs_backup_source(path.to_string_lossy().to_string().into());
+            }
+        }
+    });
+    ui.on_rs_paste_backup_output({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = clipboard_source() {
+                ui.set_rs_backup_output(path.to_string_lossy().to_string().into());
+            }
+        }
+    });
+    ui.on_rs_browse_restore_source({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("选择 .rsmeta 或 .rs.NNN 分片")
+                .pick_file()
+            {
+                ui.set_rs_restore_source(path.to_string_lossy().to_string().into());
+            }
+        }
+    });
+    ui.on_rs_paste_restore_source({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = clipboard_file() {
+                ui.set_rs_restore_source(path.to_string_lossy().to_string().into());
+            }
+        }
+    });
+    ui.on_rs_browse_restore_output({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("选择恢复输出目录")
+                .pick_folder()
+            {
+                ui.set_rs_restore_output(path.to_string_lossy().to_string().into());
+            }
+        }
+    });
+    ui.on_rs_paste_restore_output({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = clipboard_source() {
+                ui.set_rs_restore_output(path.to_string_lossy().to_string().into());
+            }
+        }
+    });
+    ui.on_rs_start_backup({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(source) = raw_path(&ui.get_rs_backup_source()) else {
+                show_error("请选择要备份的文件。");
+                return;
+            };
+            if !source.is_file() {
+                show_error("要备份的源文件不存在。");
+                return;
+            }
+            let shares = ui.get_rs_shares().max(0) as usize;
+            let threshold = ui.get_rs_threshold().max(0) as usize;
+            if !(3..=128).contains(&shares) {
+                show_error("分片数需在 3–128 之间。");
+                return;
+            }
+            if threshold == 0 || threshold > shares {
+                show_error("恢复阈值需在 1 到分片数之间。");
+                return;
+            }
+            let encrypt = ui.get_rs_encrypt();
+            let password = ui.get_rs_password().to_string();
+            if encrypt && password.is_empty() {
+                show_error("已勾选加密，请填写密码。");
+                return;
+            }
+            let encrypt_filename = ui.get_rs_encrypt_filename() && encrypt;
+            start_resobackup(
+                &weak,
+                ResoBackupRequest {
+                    restore: false,
+                    source,
+                    output: raw_path(&ui.get_rs_backup_output()),
+                    shares,
+                    threshold,
+                    password,
+                    encrypt,
+                    encrypt_filename,
+                },
+            );
+        }
+    });
+    ui.on_rs_start_restore({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(source) = raw_path(&ui.get_rs_restore_source()) else {
+                show_error("请选择 .rsmeta 或 .rs.NNN 分片。");
+                return;
+            };
+            if !source.is_file() {
+                show_error("分片或元数据文件不存在。");
+                return;
+            }
+            start_resobackup(
+                &weak,
+                ResoBackupRequest {
+                    restore: true,
+                    source,
+                    output: raw_path(&ui.get_rs_restore_output()),
+                    shares: 0,
+                    threshold: 0,
+                    password: ui.get_rs_restore_password().to_string(),
+                    encrypt: false,
+                    encrypt_filename: false,
+                },
+            );
+        }
+    });
+
+    ui.on_image_browse_output({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = rfd::FileDialog::new().set_title("选择图片输出目录").pick_folder() {
+                ui.set_image_output_dir(path.to_string_lossy().to_string().into());
+            }
+        }
+    });
+
+    ui.on_image_paste_output({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            match clipboard_source() {
+                Some(path) => {
+                    ui.set_image_output_dir(path.to_string_lossy().to_string().into());
+                }
+                None => {}
+            }
+        }
+    });
+
+    ui.on_image_paste_fail_dir({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            match clipboard_source() {
+                Some(path) => {
+                    ui.set_image_fail_dir(path.to_string_lossy().to_string().into());
+                }
+                None => {}
+            }
+        }
+    });
+
+    ui.on_vc_toggle_select({
+        let weak = weak.clone();
+        move |index, selected| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let path = {
+                let items = video_items().lock().unwrap();
+                items.get(index.max(0) as usize).cloned()
+            };
+            let Some(path) = path else { return; };
+            {
+                let mut picked = video_selected().lock().unwrap();
+                if selected {
+                    picked.insert(path);
+                } else {
+                    picked.remove(&path);
+                }
+            }
+            refresh_video_list(&ui);
+        }
+    });
+
+    ui.on_vc_select_all({
+        let weak = weak.clone();
+        move |selected| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let items = video_items_snapshot();
+            let mut picked = video_selected().lock().unwrap();
+            if selected {
+                picked.extend(items);
+            } else {
+                picked.clear();
+            }
+            drop(picked);
+            refresh_video_list(&ui);
+        }
+    });
+
+    ui.on_vc_remove_selected({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() {
+                return;
+            }
+            let removed = {
+                let picked = video_selected().lock().unwrap().clone();
+                let removed = picked.len();
+                let mut items = video_items().lock().unwrap();
+                items.retain(|path| !picked.contains(path));
+                removed
+            };
+            video_selected().lock().unwrap().clear();
+            refresh_video_list(&ui);
+            if video_items().lock().unwrap().is_empty() {
+                ui.set_vc_overall_progress(0);
+                ui.set_vc_overall_text("0%（0/0）".into());
+            }
+            ui.set_tool_status(format!("已移除选中的 {removed} 个视频。").into());
+        }
+    });
+
+    ui.on_vc_clear_list({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() {
+                return;
+            }
+            video_items().lock().unwrap().clear();
+            video_selected().lock().unwrap().clear();
+            video_states().lock().unwrap().clear();
+            refresh_video_list(&ui);
+            ui.set_vc_overall_progress(0);
+            ui.set_vc_overall_text("0%（0/0）".into());
+            ui.set_tool_status("待处理视频列表已清空。".into());
+        }
+    });
+
+    ui.on_logs_clear({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            clear_logs_for_page(&ui, ui.get_current_page());
+        }
+    });
+
+    ui.on_logs_copy({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let lines = logs_for_page(&ui, ui.get_current_page());
+            if lines.is_empty() {
+                return;
+            }
+            let text = lines
+                .iter()
+                .map(|line| format!("[{}] {}", line.time, line.message))
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            let _ = clipboard_win::set_clipboard_string(&text);
+        }
+    });
+
+    // ===== ⑧ 专用参数区 =====
+
+    ui.on_vc_add_files({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() || ui.get_tool_video_loading() {
+                return;
+            }
+            let picked = rfd::FileDialog::new()
+                .set_title("选择视频")
+                .add_filter(
+                    "视频文件",
+                    &[
+                        "mp4", "flv", "ts", "mkv", "mov", "avi", "wmv", "m4v", "webm", "m2ts",
+                        "mts", "mpg", "mpeg", "3gp", "rmvb", "rm", "vob", "f4v", "asf", "ogv",
+                    ],
+                )
+                .add_filter("所有文件", &["*"])
+                .pick_files();
+            if let Some(paths) = picked {
+                add_video_paths(&weak, paths);
+            }
+        }
+    });
+
+    ui.on_vc_add_folder({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() || ui.get_tool_video_loading() {
+                return;
+            }
+            if let Some(folder) = rfd::FileDialog::new().set_title("选择视频文件夹").pick_folder() {
+                add_video_paths(&weak, vec![folder]);
+            }
+        }
+    });
+
+    ui.on_vc_paste_output({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() {
+                return;
+            }
+            match clipboard_source() {
+                Some(path) => {
+                    ui.set_tool_output(path.to_string_lossy().to_string().into());
+                    ui.set_tool_status("已粘贴输出目录；留空则成品写在源文件旁边。".into());
+                }
+                None => {}
+            }
+        }
+    });
+
+    ui.on_vc_start({
+        let weak = weak.clone();
+        move || start_video_batch(&weak)
+    });
+
+    ui.on_vc_mode_changed({
+        let weak = weak.clone();
+        move |_index| {
+            if let Some(ui) = weak.upgrade() {
+                refresh_video_param_ui(&ui);
+                if !ui.get_tool_running() && ui.get_vc_mode() == 3 {
+                    ui.set_tool_status("极速转封装：只换容器，不重新编码。".into());
+                }
+            }
+        }
+    });
+
+    ui.on_vc_codec_changed({
+        let weak = weak.clone();
+        move |_index| {
+            if let Some(ui) = weak.upgrade() {
+                refresh_video_param_ui(&ui);
+                // 自动切 H.265 的提示只在启动时有效；用户手动选 AV1 后要说明已改用软件编码，
+                // 避免状态栏一直挂着「已自动切到 H.265」与实际编码格式矛盾。
+                let set = encoder_set_slot().lock().unwrap().clone();
+                if !ui.get_tool_running() {
+                    if let Some(set) = set {
+                        let av1_hw = set
+                            .av1
+                            .as_deref()
+                            .map(encode::is_hardware)
+                            .unwrap_or(false);
+                        if ui.get_vc_codec() == 1 {
+                            if !av1_hw {
+                                ui.set_tool_status(
+                                    "AV1 无硬件编码，使用软件 libsvtav1（preset 0~13）。".into(),
+                                );
+                            }
+                        } else if ui.get_tool_status().contains("使用软件 libsvtav1") {
+                            ui.set_tool_status("已切换到 H.265。".into());
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // ===== ⑨ 视频合并 =====
+
+    ui.on_vm_add_files({
+        let weak = weak.clone();
+        move || vm_add_files_dialog(&weak)
+    });
+
+    ui.on_vm_add_folder({
+        let weak = weak.clone();
+        move || vm_add_folder_dialog(&weak)
+    });
+
+    ui.on_vm_remove_selected({
+        let weak = weak.clone();
+        move || vm_remove_selected(&weak)
+    });
+
+    ui.on_vm_clear_list({
+        let weak = weak.clone();
+        move || vm_clear_list(&weak)
+    });
+
+    ui.on_vm_redetect({
+        let weak = weak.clone();
+        move || vm_redetect(&weak)
     });
 
     ui.on_vm_browse_output({
         let weak = weak.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_vm_running() {
+            if ui.get_vm_running() || ui.get_vm_loading() {
                 return;
             }
             if let Some(path) = rfd::FileDialog::new().set_title("选择输出目录").pick_folder() {
@@ -2546,7 +6461,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = weak.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return; };
-            if ui.get_vm_running() {
+            if ui.get_vm_running() || ui.get_vm_loading() {
                 return;
             }
             if let Some(path) = rfd::FileDialog::new()
@@ -2571,12 +6486,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_vm_move_dir(path.to_string_lossy().to_string().into());
                     ui.set_vm_status("已粘贴移动目录。".into());
                 }
-                None => show_warning("剪贴板里没有可用的路径。"),
+                None => {}
             }
         }
     });
 
-    ui.on_vm_paste_source({
+    ui.on_vm_paste_output({
         let weak = weak.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return; };
@@ -2585,10 +6500,10 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             match clipboard_source() {
                 Some(path) => {
-                    ui.set_vm_source(path.to_string_lossy().to_string().into());
-                    ui.set_vm_status("已粘贴源路径，点「扫描分组」读取参数。".into());
+                    ui.set_vm_output(path.to_string_lossy().to_string().into());
+                    ui.set_vm_status("已粘贴输出目录。".into());
                 }
-                None => show_warning("剪贴板里没有可用的路径。"),
+                None => {}
             }
         }
     });
@@ -2601,6 +6516,19 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_vm_start({
         let weak = weak.clone();
         move || vm_start(&weak)
+    });
+
+    ui.on_vm_stop({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if !ui.get_vm_running() {
+                return;
+            }
+            vm_stop().store(true, Ordering::SeqCst);
+            ui.set_vm_status("正在停止…".into());
+            vm_push_log(&weak, "收到停止请求，正在结束当前 ffmpeg 进程。", 1);
+        }
     });
 
     ui.on_vm_toggle({
@@ -2638,6 +6566,63 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    ui.on_vm_done_sound_changed({
+        let weak = weak.clone();
+        move |flag| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_vm_done_sound(flag);
+            }
+        }
+    });
+
+    ui.on_vm_files_dropped({
+        let weak = weak.clone();
+        move |paths| {
+            let list: Vec<PathBuf> = paths.iter().map(|path| PathBuf::from(path.to_string())).collect();
+            vm_add_paths(&weak, list);
+        }
+    });
+
+    ui.on_vm_dropped_files({
+        move |data| {
+            let mut out: Vec<slint::SharedString> = Vec::new();
+            if data.has_file_paths() {
+                if let Ok(paths) = data.file_paths() {
+                    for path in paths {
+                        out.push(path.to_string_lossy().to_string().into());
+                    }
+                }
+            }
+            ModelRc::new(VecModel::from(out))
+        }
+    });
+
+    ui.global::<FolderDrop>().on_paths(|data| {
+        let mut out: Vec<slint::SharedString> = Vec::new();
+        if data.has_file_paths() {
+            if let Ok(paths) = data.file_paths() {
+                for path in paths {
+                    if path.is_dir() {
+                        out.push(path.to_string_lossy().to_string().into());
+                    }
+                }
+            }
+        }
+        ModelRc::new(VecModel::from(out))
+    });
+
+    ui.global::<FileDrop>().on_paths(|data| {
+        let mut out: Vec<slint::SharedString> = Vec::new();
+        if data.has_file_paths() {
+            if let Ok(paths) = data.file_paths() {
+                for path in paths {
+                    out.push(path.to_string_lossy().to_string().into());
+                }
+            }
+        }
+        ModelRc::new(VecModel::from(out))
+    });
+
     ui.on_tool_page_changed({
         let weak = weak.clone();
         move |page| {
@@ -2647,7 +6632,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // ===== ⑦ 文件名处理（序号命名 + 删除/添加/替换） =====
+    // ===== ⑥ 文件名处理（序号重命名 + 添加 / 替换 / 删除） =====
 
     ui.on_edit_add_files({
         let weak = weak.clone();
@@ -2734,6 +6719,635 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    ui.on_hash_browse_source({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if let Some(path) = rfd::FileDialog::new().set_title("选择扫描根目录").pick_folder() {
+                ui.set_tool_source(path.to_string_lossy().to_string().into());
+                if grouping::clean_value(&ui.get_tool_output().to_string()).is_empty() {
+                    ui.set_tool_output(path.join("filehash.db").to_string_lossy().to_string().into());
+                }
+                refresh_hash_info(&ui);
+                ui.set_tool_status("已选择扫描根目录。".into());
+            }
+        }
+    });
+
+    ui.on_hash_paste_source({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if let Some(path) = clipboard_source() {
+                ui.set_tool_source(path.to_string_lossy().to_string().into());
+                if grouping::clean_value(&ui.get_tool_output().to_string()).is_empty() {
+                    ui.set_tool_output(path.join("filehash.db").to_string_lossy().to_string().into());
+                }
+                refresh_hash_info(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_browse_db({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("选择哈希数据库")
+                .add_filter("SQLite", &["db"])
+                .pick_file()
+            {
+                ui.set_tool_output(path.to_string_lossy().to_string().into());
+                refresh_hash_info(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_paste_db({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if let Some(path) = clipboard_source() {
+                ui.set_tool_output(path.to_string_lossy().to_string().into());
+                refresh_hash_info(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_open_manage({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            refresh_hash_roots(&ui);
+            ui.set_hash_manage_open(true);
+        }
+    });
+
+    ui.on_hash_start({
+        let weak = weak.clone();
+        move || start_hash_scan(&weak, false)
+    });
+
+    ui.on_hash_view({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                load_hash_view(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_fill({
+        let weak = weak.clone();
+        move || start_hash_scan(&weak, true)
+    });
+
+    ui.on_hash_merge({
+        let weak = weak.clone();
+        move || merge_hash_dbs(&weak)
+    });
+
+    ui.on_hash_parent({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                find_parent_hash_db(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_search_run({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hash_page(1);
+                refresh_hash_rows(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_include_missing_changed({
+        let weak = weak.clone();
+        move |_value| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hash_page(1);
+                refresh_hash_rows(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_export({        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                export_hash_csv(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_page_prev({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hash_page((ui.get_hash_page() - 1).max(1));
+                refresh_hash_rows(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_page_next({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hash_page((ui.get_hash_page() + 1).min(ui.get_hash_pages().max(1)));
+                refresh_hash_rows(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_filter_set({
+        let weak = weak.clone();
+        move |kind| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hash_filter(kind);
+                ui.set_hash_page(1);
+                refresh_hash_rows(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_select_page({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let visible: Vec<String> = ui
+                .get_hash_rows()
+                .iter()
+                .map(|row| row.rel.to_string().to_lowercase())
+                .collect();
+            let mut selected = HASH_SELECTED.lock().unwrap();
+            for rel in visible {
+                selected.insert(rel);
+            }
+            drop(selected);
+            refresh_hash_rows(&ui);
+        }
+    });
+
+    ui.on_hash_select_all({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let all: Vec<String> = HASH_ROWS
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| row.rel_path.to_lowercase())
+                .collect();
+            let mut selected = HASH_SELECTED.lock().unwrap();
+            selected.extend(all);
+            drop(selected);
+            refresh_hash_rows(&ui);
+        }
+    });
+
+    ui.on_hash_select_none({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            HASH_SELECTED.lock().unwrap().clear();
+            refresh_hash_rows(&ui);
+        }
+    });
+
+    ui.on_hash_write_db({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let Some(source) = hash_source_root(&ui) else {
+                show_error("请先选择扫描根目录。");
+                return;
+            };
+            let db = hash_db_path(&source, &ui.get_tool_output().to_string());
+            if !db.is_file() {
+                show_error("当前数据库不存在，请先执行一次扫描。");
+                return;
+            }
+            let selected = HASH_SELECTED.lock().unwrap().clone();
+            let rows: Vec<hashscan::DiffRow> = HASH_ROWS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|row| {
+                    selected.contains(&row.rel_path.to_lowercase())
+                        && row.kind != hashscan::DiffKind::Same
+                })
+                .cloned()
+                .collect();
+            if rows.is_empty() {
+                show_info("写入数据库", "请先勾选要写回的差异行（新增 / 变更 / 缺失 / 补哈希）。");
+                return;
+            }
+            match hashscan::write_selected(&db, &rows) {
+                Ok(summary) => {
+                    let text = format!(
+                        "已写入数据库：新增 {}｜更新 {}｜标记缺失 {}｜跳过 {}",
+                        summary.added, summary.updated, summary.removed, summary.skipped
+                    );
+                    HASH_SELECTED.lock().unwrap().clear();
+                    let mut loaded = hashscan::load_records(&db).unwrap_or_default();
+                    for row in loaded.iter_mut() {
+                        if row.kind != hashscan::DiffKind::Missing {
+                            row.kind = hashscan::DiffKind::Same;
+                            row.note = "库内一致".into();
+                        }
+                    }
+                    *HASH_ROWS.lock().unwrap() = loaded;
+                    refresh_hash_rows(&ui);
+                    refresh_hash_info(&ui);
+                    push_tool_log(&ui.as_weak(), text.clone(), 1);
+                    ui.set_hash_scan_summary(text.clone().into());
+                    ui.set_tool_status(text.into());
+                }
+                Err(error) => show_error(&error),
+            }
+        }
+    });
+
+    ui.on_hash_toggle_row({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let Some(rel) = hash_visible_relative(&ui, index) else { return; };
+            {
+                let mut selected = HASH_SELECTED.lock().unwrap();
+                let key = rel.to_lowercase();
+                if !selected.remove(&key) {
+                    selected.insert(key);
+                }
+            }
+            refresh_hash_rows(&ui);
+        }
+    });
+
+    ui.on_hash_copy_path({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let Some(rel) = hash_visible_relative(&ui, index) else { return; };
+            let Some(root) = hash_source_root(&ui) else { return; };
+            let full = root.join(rel.replace('\\', "/"));
+            let _ = clipboard_win::set_clipboard_string(&full.to_string_lossy());
+            ui.set_tool_status(format!("已复制：{}", full.display()).into());
+        }
+    });
+
+    ui.on_hash_reveal({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let Some(rel) = hash_visible_relative(&ui, index) else { return; };
+            let Some(root) = hash_source_root(&ui) else { return; };
+            let full = root.join(rel.replace('\\', "/"));
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("/select,\"{}\"", full.display()))
+                .spawn();
+        }
+    });
+
+    ui.on_hash_root_add({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let Some(folder) = rfd::FileDialog::new().set_title("添加扫描目录").pick_folder() else {
+                return;
+            };
+            let db = folder.join("filehash.db");
+            {
+                let mut roots = HASH_ROOTS.lock().unwrap();
+                if roots.iter().any(|root| root.path == folder) {
+                    ui.set_tool_status("该目录已在管理列表中。".into());
+                    return;
+                }
+                roots.push(HashRootEntry {
+                    path: folder,
+                    db,
+                    enabled: true,
+                    checked: false,
+                });
+            }
+            save_hash_roots();
+            refresh_hash_roots(&ui);
+        }
+    });
+
+    ui.on_hash_root_remove({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let index = ui.get_hash_manage_selected();
+            {
+                let mut roots = HASH_ROOTS.lock().unwrap();
+                if index >= 0 && (index as usize) < roots.len() {
+                    roots.remove(index as usize);
+                } else {
+                    return;
+                }
+            }
+            ui.set_hash_manage_selected(-1);
+            save_hash_roots();
+            refresh_hash_roots(&ui);
+        }
+    });
+
+    ui.on_hash_root_toggle({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let index = ui.get_hash_manage_selected();
+            {
+                let mut roots = HASH_ROOTS.lock().unwrap();
+                if let Some(root) = roots.get_mut(index.max(0) as usize) {
+                    root.enabled = !root.enabled;
+                } else {
+                    return;
+                }
+            }
+            save_hash_roots();
+            refresh_hash_roots(&ui);
+        }
+    });
+
+    ui.on_hash_root_refresh({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                refresh_hash_roots(&ui);
+                refresh_hash_info(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_root_set_current({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let index = ui.get_hash_manage_selected();
+            let entry = HASH_ROOTS.lock().unwrap().get(index.max(0) as usize).cloned();
+            if let Some(entry) = entry {
+                ui.set_tool_source(entry.path.to_string_lossy().to_string().into());
+                ui.set_tool_output(entry.db.to_string_lossy().to_string().into());
+                refresh_hash_info(&ui);
+                ui.set_tool_status(format!("已设为当前扫描目录：{}", entry.path.display()).into());
+            }
+        }
+    });
+
+    ui.on_hash_root_select_all({
+        let weak = weak.clone();
+        move |checked| {
+            let Some(ui) = weak.upgrade() else { return; };
+            {
+                let mut roots = HASH_ROOTS.lock().unwrap();
+                for root in roots.iter_mut() {
+                    root.checked = checked;
+                }
+            }
+            save_hash_roots();
+            refresh_hash_roots(&ui);
+        }
+    });
+
+    ui.on_hash_root_check_duplicates({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let roots = HASH_ROOTS.lock().unwrap().clone();
+            let candidates: Vec<_> = roots.iter().filter(|root| root.checked).collect();
+            let target = candidates
+                .first()
+                .copied()
+                .or_else(|| roots.get(ui.get_hash_manage_selected().max(0) as usize));
+            let Some(target) = target else {
+                show_info("检查重复", "请先在列表中选择一个目录。");
+                return;
+            };
+            match hashscan::find_duplicates(&target.db, 50) {
+                Ok(groups) => {
+                    if groups.is_empty() {
+                        show_info("检查重复", "没有发现重复文件。");
+                        return;
+                    }
+                    open_hash_duplicates(&ui, &target.path, groups);
+                }
+                Err(error) => show_error(&error),
+            }
+        }
+    });
+
+    ui.on_hash_root_check_mirror({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let roots = HASH_ROOTS.lock().unwrap().clone();
+            let checked: Vec<_> = roots.iter().filter(|root| root.checked).collect();
+            if checked.len() < 2 {
+                show_info("检查不重复（镜像）", "请至少勾选两个扫描目录，再进行镜像比对。");
+                return;
+            }
+            open_hash_mirror(
+                &ui,
+                checked[0].path.clone(),
+                checked[0].db.clone(),
+                checked[1].path.clone(),
+                checked[1].db.clone(),
+            );
+        }
+    });
+
+    ui.on_hash_mirror_close({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hash_mirror_open(false);
+            }
+        }
+    });
+
+    ui.on_hash_mirror_set_filter({
+        let weak = weak.clone();
+        move |filter| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hash_mirror_filter(filter);
+                refresh_hash_mirror(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_mirror_set_mode({
+        let weak = weak.clone();
+        move |mode| {
+            let Some(ui) = weak.upgrade() else { return; };
+            {
+                let mut context = HASH_MIRROR_CTX.lock().unwrap();
+                if let Some(context) = context.as_mut() {
+                    context.mode = mode;
+                }
+            }
+            ui.set_hash_mirror_mode(mode);
+            if let Err(error) = run_hash_mirror(&ui) {
+                show_error(&error);
+            }
+        }
+    });
+
+    ui.on_hash_mirror_swap({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            {
+                let mut context = HASH_MIRROR_CTX.lock().unwrap();
+                if let Some(value) = context.as_mut() {
+                    std::mem::swap(&mut value.left_root, &mut value.right_root);
+                    std::mem::swap(&mut value.left_db, &mut value.right_db);
+                }
+            }
+            if let Err(error) = run_hash_mirror(&ui) {
+                show_error(&error);
+            }
+        }
+    });
+
+    ui.on_hash_mirror_export({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let context = HASH_MIRROR_CTX.lock().unwrap().clone();
+            let summary = HASH_MIRROR.lock().unwrap().clone();
+            let (Some(context), Some(summary)) = (context, summary) else {
+                show_info("导出镜像比对", "当前没有可比对的记录。");
+                return;
+            };
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("导出镜像比对 CSV")
+                .set_file_name("mirror-compare.csv")
+                .add_filter("CSV", &["csv"])
+                .save_file()
+            else {
+                return;
+            };
+            match hashscan::export_mirror_csv(
+                &context.left_root,
+                &context.right_root,
+                &summary.rows,
+                &path,
+            ) {
+                Ok(count) => ui.set_tool_status(format!("已导出 {count} 条镜像比对记录：{}", path.display()).into()),
+                Err(error) => show_error(&error),
+            }
+        }
+    });
+
+    ui.on_hash_dup_close({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hash_dup_open(false);
+            }
+        }
+    });
+
+    ui.on_hash_dup_copy({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let path = HASH_DUP_PATHS
+                .lock()
+                .unwrap()
+                .get(index.max(0) as usize)
+                .cloned()
+                .unwrap_or_default();
+            if path.is_empty() {
+                return;
+            }
+            match clipboard_win::set_clipboard_string(&path) {
+                Ok(()) => ui.set_tool_status(format!("已复制相对路径：{path}").into()),
+                Err(error) => show_error(&format!("复制失败：{error}")),
+            }
+        }
+    });
+
+    ui.on_hash_dup_reveal({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let rel = HASH_DUP_PATHS
+                .lock()
+                .unwrap()
+                .get(index.max(0) as usize)
+                .cloned()
+                .unwrap_or_default();
+            let root = raw_path(&ui.get_hash_dup_root().to_string());
+            let Some(root) = root else { return; };
+            if rel.is_empty() {
+                return;
+            }
+            let full = root.join(rel.replace('\\', "/"));
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("/select,\"{}\"", full.display()))
+                .spawn();
+        }
+    });
+
+    ui.on_hash_root_scan_history({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let roots = HASH_ROOTS.lock().unwrap().clone();
+            let target = roots.get(ui.get_hash_manage_selected().max(0) as usize);
+            let Some(target) = target else {
+                show_info("扫描记录", "请先在列表中选择一个目录。");
+                return;
+            };
+            let info = hashscan::db_info(&target.db);
+            show_info(
+                "扫描记录",
+                &format!(
+                    "目录：{}\n数据库：{}\n记录：{} 条\n有效：{} 条\n已计算 SHA：{} 条\n缺失：{} 条\n最后扫描：{}",
+                    target.path.display(),
+                    target.db.display(),
+                    info.records,
+                    info.active,
+                    info.hashed,
+                    info.missing,
+                    hashscan::fmt_time(Some(info.last_scan))
+                ),
+            );
+        }
+    });
+
+    ui.on_hash_root_open_folder({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let roots = HASH_ROOTS.lock().unwrap().clone();
+            let target = roots.get(ui.get_hash_manage_selected().max(0) as usize);
+            if let Some(target) = target {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(target.path.to_string_lossy().to_string())
+                    .spawn();
+            }
+        }
+    });
+
+    ui.on_hash_root_close({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hash_manage_open(false);
+            }
+        }
+    });
+
     ui.on_dialog_primary({
         let weak = weak.clone();
         move || {
@@ -2779,7 +7393,158 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    // 调试构建：用环境变量模拟拖入并自动开始，便于本地回归（release 不包含）。
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("FT_TEST_PAGE") {
+        if let Ok(page) = raw.trim().parse::<i32>() {
+            ui.set_current_page(page);
+        }
+    }
+
     apply_tool_defaults(&ui, ui.get_current_page());
+
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("FT_TEST_HASH") {
+        if !raw.trim().is_empty() {
+            let source = PathBuf::from(&raw);
+            ui.set_current_page(20);
+            let weak = ui.as_weak();
+            let source_text = raw.clone();
+            let db_text = source.join("filehash.db").to_string_lossy().to_string();
+            slint::Timer::single_shot(std::time::Duration::from_millis(300), {
+                let weak = weak.clone();
+                let source_text = source_text.clone();
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_tool_source(source_text.clone().into());
+                        ui.set_tool_output(db_text.clone().into());
+                        ui.set_tool_select(2);
+                        ui.set_tool_check1(true);
+                        refresh_hash_info(&ui);
+                    }
+                }
+            });
+            slint::Timer::single_shot(std::time::Duration::from_millis(700), move || {
+                start_hash_scan(&weak, false);
+            });
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("FT_TEST_MIRROR") {
+        let parts: Vec<_> = raw.split(';').filter(|part| !part.trim().is_empty()).collect();
+        if parts.len() >= 2 {
+            let mut left = None;
+            let mut right = None;
+            for (index, part) in parts.iter().take(2).enumerate() {
+                let root = PathBuf::from(part.trim());
+                let db = root.join("filehash.db");
+                let mut log = |_: String, _: u8| {};
+                let _ = hashscan::run(
+                    hashscan::Options {
+                        source: root.clone(),
+                        db: db.clone(),
+                        mode: hashscan::Mode::Full,
+                        recursive: true,
+                        sample: 0,
+                    },
+                    &mut log,
+                );
+                let entry = HashRootEntry {
+                    path: root,
+                    db,
+                    enabled: true,
+                    checked: true,
+                };
+                if index == 0 {
+                    left = Some(entry);
+                } else {
+                    right = Some(entry);
+                }
+            }
+            if let (Some(left), Some(right)) = (left, right) {
+                *HASH_ROOTS.lock().unwrap() = vec![left.clone(), right.clone()];
+                let _ = HASH_ROOTS_LOADED.set(());
+                let weak = ui.as_weak();
+                slint::Timer::single_shot(std::time::Duration::from_millis(700), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_current_page(20);
+                        refresh_hash_roots(&ui);
+                        open_hash_mirror(&ui, left.path, left.db, right.path, right.db);
+                    }
+                });
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("FT_TEST_IMAGES") {
+        let paths: Vec<PathBuf> = raw
+            .split(';')
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if !paths.is_empty() {
+            ui.set_current_page(13);
+            ui.set_tool_log_expanded(false);
+            let weak = ui.as_weak();
+            slint::Timer::single_shot(std::time::Duration::from_millis(300), move || {
+                add_image_paths(&weak, paths);
+            });
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("FT_TEST_MERGE") {
+        let paths: Vec<PathBuf> = raw
+            .split(';')
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if !paths.is_empty() {
+            ui.set_current_page(8);
+            ui.set_tool_log_expanded(false);
+            let weak = ui.as_weak();
+            slint::Timer::single_shot(std::time::Duration::from_millis(200), move || {
+                vm_add_paths(&weak, paths);
+                if std::env::var("FT_TEST_MERGE_SCAN").ok().as_deref() == Some("1") {
+                    let scan = weak.clone();
+                    slint::Timer::single_shot(std::time::Duration::from_millis(1500), move || {
+                        let auto_run = std::env::var("FT_TEST_MERGE_RUN").ok().as_deref() == Some("1");
+                        vm_scan(&scan, auto_run);
+                    });
+                }
+            });
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("FT_TEST_VIDEO") {
+        let paths: Vec<PathBuf> = raw
+            .split(';')
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if !paths.is_empty() {
+            ui.set_current_page(7);
+            ui.set_tool_log_expanded(false);
+            add_video_paths(&ui.as_weak(), paths);
+            let weak = ui.as_weak();
+            slint::Timer::single_shot(std::time::Duration::from_millis(900), move || {
+                let Some(ui) = weak.upgrade() else { return; };
+                ui.set_tool_log_expanded(false);
+                ui.set_vc_mode(2);
+                ui.set_vc_quality(30);
+                ui.set_vc_concurrency(2);
+                if std::env::var("FT_TEST_AUTOSTART").ok().as_deref() == Some("1") {
+                    let worker = weak.clone();
+                    slint::Timer::single_shot(std::time::Duration::from_millis(6000), move || {
+                        start_video_batch(&worker);
+                    });
+                }
+            });
+        }
+    }
 
     ui.run()?;
     Ok(())

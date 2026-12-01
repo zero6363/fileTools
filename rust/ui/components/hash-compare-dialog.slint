@@ -1,0 +1,373 @@
+import { Theme } from "../theme.slint";
+import { HashMirrorRow } from "../models.slint";
+import { AppButton, ButtonKind } from "./app-button.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// ⑳ 检查不重复（镜像比对）：左右库按相对路径或 SHA256 对齐，界面参考 Python 版。
+export component HashCompareDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> left-root: "";
+    in property <string> right-root: "";
+    in property <int> mode-index: 0;
+    in property <int> filter-index: 0;
+    in property <[HashMirrorRow]> rows: [];
+    in property <string> summary-text: "";
+    in property <string> left-count: "";
+    in property <string> right-count: "";
+
+    callback close();
+    callback set-mode(int);
+    callback set-filter(int);
+    callback swap();
+    callback export-csv();
+
+    visible: root.open;
+    z: 200;
+    background: #00000055;
+
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => {}
+    }
+
+    card := Rectangle {
+        width: min(1060px, parent.width - 24px);
+        height: min(720px, parent.height - 24px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-modal + 4px;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.white;
+        clip: true;
+        drop-shadow-blur: 32px;
+        drop-shadow-color: #00000044;
+        drop-shadow-offset-y: 10px;
+
+        VerticalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 6px;
+
+            HorizontalLayout {
+                height: 34px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "检查不重复（镜像比对）";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                AppButton {
+                    label: "关闭";
+                    compact: true;
+                    kind: ButtonKind.ghost;
+                    clicked => { root.close(); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: "左：\{root.left-root}";
+                    font-size: 13px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.left-count;
+                    font-size: 12.5px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: "右：\{root.right-root}";
+                    font-size: 13px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.right-count;
+                    font-size: 12.5px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                height: 28px;
+                spacing: 16px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle {
+                        width: 16px;
+                        height: 16px;
+                        y: 6px;
+                        border-radius: 8px;
+                        border-width: 2px;
+                        border-color: root.mode-index == 0 ? Theme.accent : Theme.line;
+                        background: Theme.white;
+                        if root.mode-index == 0 : Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            x: 2px;
+                            y: 2px;
+                            border-radius: 4px;
+                            background: Theme.accent;
+                        }
+                        TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            clicked => { root.set-mode(0); }
+                        }
+                    }
+                    TouchArea {
+                        width: 130px;
+                        height: 28px;
+                        clicked => { root.set-mode(0); }
+                        Text {
+                            text: "按路径比对（镜像）";
+                            font-size: 13px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle {
+                        width: 16px;
+                        height: 16px;
+                        y: 6px;
+                        border-radius: 8px;
+                        border-width: 2px;
+                        border-color: root.mode-index == 1 ? Theme.accent : Theme.line;
+                        background: Theme.white;
+                        if root.mode-index == 1 : Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            x: 2px;
+                            y: 2px;
+                            border-radius: 4px;
+                            background: Theme.accent;
+                        }
+                        TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            clicked => { root.set-mode(1); }
+                        }
+                    }
+                    TouchArea {
+                        width: 200px;
+                        height: 28px;
+                        clicked => { root.set-mode(1); }
+                        Text {
+                            text: "按哈希比对（找改名 / 移动）";
+                            font-size: 13px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                Text {
+                    text: root.mode-index == 0 ? "路径 + 哈希 / 大小 + 时间" : "只比较已计算 SHA256 的记录";
+                    font-size: 12px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+            }
+
+            // 表头
+            Rectangle {
+                height: 30px;
+                background: Theme.surface-subtle;
+                border-radius: 4px;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 6px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "左：相对路径 / 大小 / 修改时间";
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        width: 24px;
+                        text: "";
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "右：相对路径 / 大小 / 修改时间";
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // 结果
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 180px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: Theme.line-soft;
+                background: Theme.white;
+                clip: true;
+
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    content-height: max(list.preferred-height, self.height);
+                    vertical-scrollbar-policy: as-needed;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                    list := VerticalLayout {
+                        width: parent.width;
+                        spacing: 1px;
+
+                        for row[index] in root.rows : Rectangle {
+                            height: 38px;
+                            background: row.kind == 5 ? Theme.white
+                                : (row.kind == 3 || row.kind == 4 ? #FFF8EC : #FFF3F2);
+
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                spacing: 6px;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 32px;
+                                    y: 3px;
+                                    border-radius: 4px;
+                                    background: row.has-left ? Theme.white : transparent;
+                                    border-width: row.has-left ? 1px : 0px;
+                                    border-color: Theme.line-soft;
+
+                                    VerticalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        spacing: 0px;
+                                        Text {
+                                            text: row.has-left ? row.left-rel : "—";
+                                            font-size: 12.5px;
+                                            color: row.has-left ? Theme.text-2 : Theme.faint;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: row.has-left ? row.left-size + " · " + row.left-time : "";
+                                            font-size: 10.5px;
+                                            color: Theme.faint;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    width: 24px;
+                                    text: !row.has-left ? "→" : (!row.has-right ? "←" : (row.kind == 5 ? "=" : "≠"));
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    color: row.kind == 5 ? Theme.faint : Theme.danger;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 32px;
+                                    y: 3px;
+                                    border-radius: 4px;
+                                    background: row.has-right ? Theme.white : transparent;
+                                    border-width: row.has-right ? 1px : 0px;
+                                    border-color: Theme.line-soft;
+
+                                    VerticalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        spacing: 0px;
+                                        Text {
+                                            text: row.has-right ? row.right-rel : "—";
+                                            font-size: 12.5px;
+                                            color: row.has-right ? Theme.text-2 : Theme.faint;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: row.has-right ? row.right-size + " · " + row.right-time : "";
+                                            font-size: 10.5px;
+                                            color: Theme.faint;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.rows.length == 0 : Text {
+                            height: 70px;
+                            text: "没有符合条件的记录。";
+                            font-size: 13px;
+                            color: Theme.faint;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // 分类筛选
+            HorizontalLayout {
+                height: 28px;
+                spacing: 5px;
+                AppButton { label: "全部"; compact: true; kind: root.filter-index == 0 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(0); } }
+                AppButton { label: "左侧有更新"; compact: true; kind: root.filter-index == 1 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(1); } }
+                AppButton { label: "右侧有更新"; compact: true; kind: root.filter-index == 2 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(2); } }
+                AppButton { label: "内容不同"; compact: true; kind: root.filter-index == 3 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(3); } }
+                AppButton { label: "只在左边"; compact: true; kind: root.filter-index == 4 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(4); } }
+                AppButton { label: "只在右边"; compact: true; kind: root.filter-index == 5 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(5); } }
+                AppButton { label: "内容一致"; compact: true; kind: root.filter-index == 6 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(6); } }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+            }
+
+            Text {
+                height: 20px;
+                text: root.summary-text;
+                font-size: 12.5px;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                AppButton { label: "交换左右"; compact: true; kind: ButtonKind.secondary; clicked => { root.swap(); } }
+                AppButton { label: "导出 CSV"; compact: true; kind: ButtonKind.secondary; clicked => { root.export-csv(); } }
+                AppButton { label: "关闭"; compact: true; kind: ButtonKind.primary; clicked => { root.close(); } }
+            }
+        }
+    }
+}

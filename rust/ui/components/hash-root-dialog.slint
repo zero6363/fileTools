@@ -1,0 +1,199 @@
+import { Theme } from "../theme.slint";
+import { HashRoot } from "../models.slint";
+import { Checkbox } from "./checkbox.slint";
+import { AppButton, ButtonKind } from "./app-button.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// ⑳ 管理扫描目录：与 Python 版对应的目录 / 数据库 / 记录 / 最后扫描 / 模式 / 状态列表。
+export component HashRootDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <[HashRoot]> roots: [];
+    in property <string> config-path: "";
+    in-out property <int> selected-index: -1;
+
+    callback add-root();
+    callback remove-root();
+    callback toggle-root();
+    callback refresh();
+    callback set-current();
+    callback select-all(bool);
+    callback check-duplicates();
+    callback check-mirror();
+    callback scan-history();
+    callback open-folder();
+    callback close();
+
+    visible: root.open;
+    background: #00000066;
+    z: 100;
+
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => {}
+    }
+
+    card := Rectangle {
+        width: min(980px, parent.width - 48px);
+        height: min(620px, parent.height - 40px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-modal + 4px;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.white;
+        clip: true;
+        drop-shadow-blur: 32px;
+        drop-shadow-color: #00000044;
+        drop-shadow-offset-y: 10px;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                height: 36px;
+                spacing: 12px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "管理扫描目录";
+                    font-size: 22px;
+                    font-weight: 600;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                }
+
+                TouchArea {
+                    width: 30px;
+                    height: 30px;
+                    clicked => { root.close(); }
+                    Text { text: "✕"; font-size: 16px; color: Theme.faint; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+
+            Text {
+                height: 20px;
+                text: "配置：\{root.config-path}　（目录可多选）";
+                font-size: 13px;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle { height: 1px; background: Theme.line-soft; }
+
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 260px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.line-soft;
+                background: Theme.white;
+                clip: true;
+
+                VerticalLayout {
+                    spacing: 0;
+
+                    Rectangle {
+                        height: 30px;
+                        background: Theme.surface-subtle;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 10px;
+                            spacing: 6px;
+
+                            Text { width: 24px; text: ""; }
+                            Text { horizontal-stretch: 1; text: "扫描目录"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 140px; text: "数据库"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 116px; text: "记录"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 146px; text: "最后扫描"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 64px; text: "模式"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 52px; text: "状态"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.line-soft; }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: max(roots-body.preferred-height, self.height);
+                        vertical-scrollbar-policy: as-needed;
+                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                        roots-body := VerticalLayout {
+                            width: parent.width;
+                            spacing: 0;
+
+                            for row[index] in root.roots : Rectangle {
+                                height: 32px;
+                                background: index == root.selected-index ? Theme.accent-soft : (Math.mod(index, 2) == 0 ? Theme.white : Theme.surface-subtle);
+
+                                TouchArea {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    clicked => { root.selected-index = index; }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
+
+                                    Checkbox {
+                                        width: 24px;
+                                        checked: row.checked;
+                                        toggled => {
+                                            root.selected-index = index;
+                                            root.toggle-root();
+                                        }
+                                    }
+                                    Text { horizontal-stretch: 1; text: row.path; font-size: 13px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 140px; text: row.db; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 116px; text: row.records; font-size: 12.5px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 146px; text: row.last; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 64px; text: row.mode; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; }
+                                    Text { width: 52px; text: row.enabled ? "启用" : "禁用"; font-size: 12.5px; color: row.enabled ? Theme.success : Theme.faint; vertical-alignment: center; }
+                                }
+                            }
+
+                            if root.roots.length == 0 : Text {
+                                height: 80px;
+                                text: "还没有添加扫描目录。点击下方「添加目录」开始。";
+                                font-size: 13.5px;
+                                color: Theme.faint;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 6px;
+                AppButton { label: "添加目录"; compact: true; kind: ButtonKind.primary; clicked => { root.add-root(); } }
+                AppButton { label: "移除选中"; compact: true; kind: ButtonKind.ghost; clicked => { root.remove-root(); } }
+                AppButton { label: "禁用 / 启用"; compact: true; kind: ButtonKind.secondary; clicked => { root.toggle-root(); } }
+                AppButton { label: "刷新"; compact: true; kind: ButtonKind.secondary; clicked => { root.refresh(); } }
+                AppButton { label: "设为扫描目录"; compact: true; kind: ButtonKind.secondary; clicked => { root.set-current(); } }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                AppButton { label: "全选"; compact: true; kind: ButtonKind.ghost; clicked => { root.select-all(true); } }
+                AppButton { label: "全不选"; compact: true; kind: ButtonKind.ghost; clicked => { root.select-all(false); } }
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 6px;
+                AppButton { label: "检查重复"; compact: true; kind: ButtonKind.secondary; clicked => { root.check-duplicates(); } }
+                AppButton { label: "检查不重复（镜像）"; compact: true; kind: ButtonKind.secondary; clicked => { root.check-mirror(); } }
+                AppButton { label: "扫描记录"; compact: true; kind: ButtonKind.secondary; clicked => { root.scan-history(); } }
+                AppButton { label: "打开文件夹"; compact: true; kind: ButtonKind.secondary; clicked => { root.open-folder(); } }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                AppButton { label: "关闭"; kind: ButtonKind.primary; clicked => { root.close(); } }
+            }
+        }
+    }
+}

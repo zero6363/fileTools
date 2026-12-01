@@ -34,6 +34,17 @@ pub struct Options {
     /// 源质量低于目标质量时也强行重编码
     pub force: bool,
     pub recursive: bool,
+    /// 勾选“设置图片压缩”；不勾时按质量 100 处理。
+    pub enable_compress: bool,
+    /// 保留 Exif（当前仅对 JPEG 原样复制场景生效）。
+    pub keep_exif: bool,
+    /// 0 = mozjpeg，1 = 内置编码器
+    pub encoder: i64,
+    /// 压缩失败时复制原图到 faildir。
+    pub collect_failed: bool,
+    pub faildir: PathBuf,
+    /// 勾选后把处理日志追加到 compressor.log。
+    pub enable_log: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -47,15 +58,100 @@ pub struct Summary {
     pub saved_bytes: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct FileResult {
+    pub path: PathBuf,
+    /// 完成 / 跳过 / 动图 / 只读 / 失败
+    pub status: &'static str,
+    pub detail: String,
+    /// 0=未处理 1=压缩成功 2=变大 3=通过 4=动图 5=只读 6=失败
+    pub category: i32,
+    pub before: u64,
+    pub after: Option<u64>,
+    pub quality: Option<u8>,
+    /// 实际输出文件（覆盖原图且换格式时与 path 不同）。
+    pub target: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BatchResult {
+    pub summary: Summary,
+    pub files: Vec<FileResult>,
+}
+
 fn ext_lower(path: &Path) -> String {
     path.extension()
         .map(|value| value.to_string_lossy().to_lowercase())
         .unwrap_or_default()
 }
 
+pub fn is_image_file(path: &Path) -> bool {
+    IMAGE_EXTS.contains(&ext_lower(path).as_str())
+}
+
 fn is_jpeg_ext(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "jpe" | "jfif")
 }
+
+/// 取出 JPEG 里需要原样保留的 APP1 段（Exif / XMP）。
+/// 用 cjpeg 或 image 重编码都会丢掉这些段，勾选“保留 Exif”时在写盘前塞回去。
+fn jpeg_app1_segments(data: &[u8]) -> Vec<Vec<u8>> {
+    let mut segments = Vec::new();
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return segments;
+    }
+    let mut offset = 2usize;
+    while offset + 4 <= data.len() {
+        if data[offset] != 0xFF {
+            break;
+        }
+        let marker = data[offset + 1];
+        if marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0x00 | 0xD8 | 0xD9) {
+            offset += 2;
+            continue;
+        }
+        let length = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        if length < 2 || offset + 2 + length > data.len() {
+            break;
+        }
+        let payload = &data[offset + 4..offset + 2 + length];
+        let keep = marker == 0xE1
+            && (payload.starts_with(b"Exif\0\0")
+                || payload.starts_with(b"http://ns.adobe.com/xap/1.0/")
+                || payload.starts_with(b"http://ns.adobe.com/xmp/extension/"));
+        if keep {
+            segments.push(data[offset..offset + 2 + length].to_vec());
+        }
+        offset += 2 + length;
+    }
+    segments
+}
+
+fn copy_jpeg_app1(source: &Path, target: &Path) -> Result<(), String> {
+    let source_data = fs::read(source).map_err(|error| format!("读取 Exif 失败：{error}"))?;
+    let segments = jpeg_app1_segments(&source_data);
+    if segments.is_empty() {
+        return Ok(());
+    }
+    let target_data = fs::read(target).map_err(|error| format!("读取目标图片失败：{error}"))?;
+    if target_data.len() < 2 || target_data[0] != 0xFF || target_data[1] != 0xD8 {
+        return Ok(());
+    }
+    if !jpeg_app1_segments(&target_data).is_empty() {
+        return Ok(());
+    }
+    let mut output = Vec::with_capacity(target_data.len() + segments.iter().map(Vec::len).sum::<usize>());
+    output.extend_from_slice(&target_data[..2]);
+    for segment in &segments {
+        output.extend_from_slice(segment);
+    }
+    output.extend_from_slice(&target_data[2..]);
+    fs::write(target, output).map_err(|error| format!("写回 Exif 失败：{error}"))
+}
+
 
 fn ijg_table(quality: u32) -> [u32; 64] {
     let scale = if quality < 50 {
@@ -160,7 +256,7 @@ fn is_readonly(path: &Path) -> bool {
 }
 
 /// 动图检测：GIF 多个图像描述符，或 WebP 含 ANIM 块。
-fn is_animated(path: &Path) -> bool {
+pub fn is_animated(path: &Path) -> bool {
     let Ok(data) = fs::read(path) else {
         return false;
     };
@@ -183,7 +279,52 @@ fn is_animated(path: &Path) -> bool {
     if data.len() > 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         return data.windows(4).any(|window| window == b"ANIM");
     }
+    if data.len() > 8
+        && ((&data[0..4] == b"II*\0") || (&data[0..4] == b"MM\0*"))
+    {
+        return tiff_page_count(&data) > 1;
+    }
     false
+}
+
+/// 粗略统计 TIFF 的 IFD 数量；多于 1 个就当作多页/动图。
+fn tiff_page_count(data: &[u8]) -> usize {
+    let little = &data[0..2] == b"II";
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let bytes = data.get(offset..offset + 2)?;
+        Some(if little {
+            u16::from_le_bytes([bytes[0], bytes[1]])
+        } else {
+            u16::from_be_bytes([bytes[0], bytes[1]])
+        })
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let bytes = data.get(offset..offset + 4)?;
+        Some(if little {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        } else {
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        })
+    };
+    let Some(mut offset) = read_u32(4).map(|value| value as usize) else {
+        return 0;
+    };
+    let mut pages = 0usize;
+    while offset > 0 && offset + 2 <= data.len() && pages < 64 {
+        let Some(count) = read_u16(offset).map(usize::from) else {
+            break;
+        };
+        pages += 1;
+        let next_at = offset + 2 + count * 12;
+        let Some(next) = read_u32(next_at).map(|value| value as usize) else {
+            break;
+        };
+        if next == offset {
+            break;
+        }
+        offset = next;
+    }
+    pages
 }
 
 fn avoid_collision(target: &Path, source: &Path) -> PathBuf {
@@ -297,7 +438,7 @@ fn encode_with_image(source: &Path, dest: &Path, ext: &str, quality: u8) -> Resu
 }
 
 enum Outcome {
-    Ok { before: u64, after: u64 },
+    Ok { before: u64, after: u64, target: PathBuf },
     Passed(&'static str),
     Animated,
     Readonly,
@@ -310,6 +451,11 @@ fn compress_one(
 ) -> Result<Outcome, String> {
     let src_ext = ext_lower(source);
     let (target, out_ext) = target_path(source, options);
+    let target_quality = if options.enable_compress {
+        options.quality
+    } else {
+        100
+    };
     if options.save_mode == 0 && target == source && is_readonly(source) {
         return Ok(Outcome::Readonly);
     }
@@ -328,8 +474,8 @@ fn compress_one(
     if out_ext == "jpg" || out_ext == "jpeg" {
         if !options.force {
             if let Some(quality) = existing_quality {
-                if quality < options.quality {
-                    return Ok(Outcome::Passed("源量化质量低于目标质量"));
+                if quality <= target_quality {
+                    return Ok(Outcome::Passed("源量化质量不高于目标质量"));
                 }
             }
         }
@@ -347,8 +493,10 @@ fn compress_one(
     let _ = fs::remove_file(&temp);
 
     let is_jpeg_target = out_ext == "jpg" || out_ext == "jpeg";
+    let moz_tools = if options.encoder == 0 { tools } else { None };
+    let keep_exif = options.keep_exif && source_is_jpeg && is_jpeg_target;
     let result = if is_jpeg_target {
-        if let Some((cjpeg, jpegtran)) = tools {
+        if let Some((cjpeg, jpegtran)) = moz_tools {
             let ppm = if source_is_jpeg {
                 None
             } else {
@@ -359,7 +507,7 @@ fn compress_one(
             let input = ppm.as_deref().unwrap_or(source);
             let args: Vec<String> = vec![
                 "-quality".into(),
-                options.quality.to_string(),
+                target_quality.to_string(),
                 "-optimize".into(),
                 "-progressive".into(),
                 "-outfile".into(),
@@ -394,13 +542,16 @@ fn compress_one(
                 let _ = fs::remove_file(ppm);
             }
         } else {
-            encode_with_image(source, &temp, "jpg", options.quality)?;
+            encode_with_image(source, &temp, "jpg", target_quality)?;
         }
         true
     } else {
-        encode_with_image(source, &temp, &out_ext, options.quality)?;
+        encode_with_image(source, &temp, &out_ext, target_quality)?;
         true
     };
+    if keep_exif {
+        copy_jpeg_app1(source, &temp)?;
+    }
 
     let after = fs::metadata(&temp)
         .map(|meta| meta.len())
@@ -424,7 +575,15 @@ fn compress_one(
     if options.save_mode == 0 && target != source && fsops::path_exists(&source) {
         let _ = fs::remove_file(source);
     }
-    Ok(Outcome::Ok { before, after })
+    Ok(Outcome::Ok {
+        before,
+        after,
+        target,
+    })
+}
+
+pub fn collect_images(source: &Path, recursive: bool) -> Result<Vec<PathBuf>, String> {
+    collect(source, recursive)
 }
 
 fn collect(source: &Path, recursive: bool) -> Result<Vec<PathBuf>, String> {
@@ -467,9 +626,69 @@ fn collect(source: &Path, recursive: bool) -> Result<Vec<PathBuf>, String> {
 
 pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary, String> {
     let files = collect(&options.source, options.recursive)?;
+    run_files(&options, files, log)
+}
+
+/// 直接处理一份明确文件列表（来自 ⑬ 拖入列表）；不再扫描源目录。
+pub fn run_files(
+    options: &Options,
+    files: Vec<PathBuf>,
+    log: &mut impl FnMut(String, u8),
+) -> Result<Summary, String> {
+    Ok(run_files_report(options, files, log, &|_, _| {})?.summary)
+}
+
+fn failure_dir(source: &Path, options: &Options) -> PathBuf {
+    if options.faildir.is_absolute() {
+        return options.faildir.clone();
+    }
+    source
+        .parent()
+        .map(|parent| parent.join(&options.faildir))
+        .unwrap_or_else(|| options.faildir.clone())
+}
+
+fn collect_failed_file(source: &Path, options: &Options, log: &mut impl FnMut(String, u8)) {
+    if !options.collect_failed {
+        return;
+    }
+    let dir = failure_dir(source, options);
+    if let Err(error) = fs::create_dir_all(&dir) {
+        log(format!("创建失败收集目录失败 {}：{error}", dir.display()), 2);
+        return;
+    }
+    let dest = fsops::unique_path(&dir.join(source.file_name().unwrap_or_default()));
+    match fs::copy(source, &dest) {
+        Ok(_) => log(format!("已复制失败文件到 {}", dest.display()), 0),
+        Err(error) => log(format!("复制失败文件失败 {}：{error}", source.display()), 2),
+    }
+}
+
+fn append_compressor_log(message: &str) {
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("compressor.log")))
+        .unwrap_or_else(|| PathBuf::from("compressor.log"));
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(file, "{timestamp} {message}");
+    }
+}
+
+/// 直接处理一份明确文件列表（来自 ⑬ 拖入列表）；返回逐文件状态给界面。
+pub fn run_files_report(
+    options: &Options,
+    files: Vec<PathBuf>,
+    log: &mut impl FnMut(String, u8),
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<BatchResult, String> {
     if files.is_empty() {
         log("未找到支持的图片。".into(), 0);
-        return Ok(Summary::default());
+        return Ok(BatchResult::default());
     }
     if options.save_mode == 2 && options.outdir.as_os_str().is_empty() {
         return Err("保存到指定目录时必须填写输出目录。".into());
@@ -479,17 +698,27 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
             .map_err(|error| format!("创建输出目录失败：{error}"))?;
     }
     let tools = mozjpeg_tools();
-    if tools.is_none() {
-        log(
+    let mut log_line = |message: String, level: u8| {
+        if options.enable_log {
+            append_compressor_log(&message);
+        }
+        log(message, level);
+    };
+    if tools.is_none() && options.encoder == 0 {
+        log_line(
             "提示：未找到 bin\\mozjpeg（cjpeg/jpegtran），本次使用内置 JPEG 编码回退。".into(),
             2,
         );
     }
-    log(
+    log_line(
         format!(
-            "共找到 {} 张图片，质量 {}，{}，开始处理…",
+            "共 {} 张图片，质量 {}，{}，开始处理…",
             files.len(),
-            options.quality,
+            if options.enable_compress {
+                options.quality
+            } else {
+                100
+            },
             if options.to_jpeg {
                 "统一转为 JPG"
             } else {
@@ -498,53 +727,84 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
         ),
         0,
     );
-    let mut summary = Summary::default();
-    for path in files {
-        let label = path
-            .file_name()
-            .map(|value| value.to_string_lossy().to_string())
-            .unwrap_or_default();
-        match compress_one(&path, &options, tools.as_ref()) {
-            Ok(Outcome::Ok { before, after }) => {
-                summary.ok += 1;
-                summary.saved_bytes += before as i64 - after as i64;
+    let total = files.len();
+    let target_quality = if options.enable_compress {
+        options.quality
+    } else {
+        100
+    };
+    let mut result = BatchResult::default();
+    for (index, path) in files.into_iter().enumerate() {
+        let label = path.display().to_string();
+        let before = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        let source_quality = estimate_jpeg_quality(&path);
+        let mut target = None;
+        let (status, detail, category, after, quality) = match compress_one(&path, options, tools.as_ref()) {
+            Ok(Outcome::Ok { before, after, target: output }) => {
+                if options.save_mode == 0 && output != path {
+                    target = Some(output);
+                }
+                result.summary.ok += 1;
+                result.summary.saved_bytes += before as i64 - after as i64;
                 let ratio = if before > 0 {
                     (1.0 - after as f64 / before as f64) * 100.0
                 } else {
                     0.0
                 };
-                log(
-                    format!(
-                        "✔ {label}　{} → {}（省 {ratio:.1}%）",
-                        human_size(before),
-                        human_size(after)
-                    ),
-                    0,
+                let detail = format!(
+                    "{} → {}（省 {ratio:.1}%）",
+                    human_size(before),
+                    human_size(after)
                 );
+                log_line(format!("✔ {label}　{detail}"), 0);
+                ("完成", detail, 1, Some(after), Some(target_quality))
             }
             Ok(Outcome::Passed(reason)) => {
-                if reason.contains("体积更大") {
-                    summary.bigger += 1;
+                let bigger = reason.contains("体积更大");
+                if bigger {
+                    result.summary.bigger += 1;
                 } else {
-                    summary.passed += 1;
+                    result.summary.passed += 1;
                 }
-                log(format!("跳过·{reason}　{label}"), 0);
+                log_line(format!("跳过·{reason}　{label}"), 0);
+                (
+                    "跳过",
+                    reason.to_string(),
+                    if bigger { 2 } else { 3 },
+                    Some(before),
+                    source_quality,
+                )
             }
             Ok(Outcome::Animated) => {
-                summary.animated += 1;
-                log(format!("跳过·动图　{label}"), 0);
+                result.summary.animated += 1;
+                log_line(format!("跳过·动图　{label}"), 0);
+                ("动图", "动图，已跳过".into(), 4, Some(before), source_quality)
             }
             Ok(Outcome::Readonly) => {
-                summary.readonly += 1;
-                log(format!("跳过·只读　{label}"), 0);
+                result.summary.readonly += 1;
+                log_line(format!("跳过·只读　{label}"), 0);
+                ("只读", "文件只读，已跳过".into(), 5, Some(before), source_quality)
             }
             Err(error) => {
-                summary.failed += 1;
-                log(format!("✘ {label}：{error}"), 2);
+                result.summary.failed += 1;
+                log_line(format!("✘ {label}：{error}"), 2);
+                collect_failed_file(&path, options, &mut log_line);
+                ("失败", error, 6, None, source_quality)
             }
-        }
+        };
+        result.files.push(FileResult {
+            path,
+            status,
+            detail,
+            category,
+            before,
+            after,
+            quality,
+            target,
+        });
+        progress(index + 1, total);
     }
-    Ok(summary)
+    Ok(result)
 }
 
 fn human_size(bytes: u64) -> String {
@@ -606,6 +866,12 @@ mod tests {
             quality: 80,
             force: false,
             recursive: false,
+            enable_compress: true,
+            keep_exif: false,
+            encoder: 0,
+            collect_failed: false,
+            faildir: PathBuf::from("dist"),
+            enable_log: false,
         };
         let (target, ext) = target_path(&src, &base);
         assert_eq!(ext, "jpg");
@@ -629,11 +895,78 @@ mod tests {
     }
 
     #[test]
+    fn overwrite_to_jpg_reports_the_new_target() {
+        let dir = temp_dir("overwrite-jpg");
+        let src = dir.join("a.png");
+        let image = image::RgbImage::from_fn(64, 48, |x, y| {
+            image::Rgb([(x * 4) as u8, (y * 5) as u8, ((x + y) * 3) as u8])
+        });
+        image.save(&src).unwrap();
+        let original_len = fs::metadata(&src).unwrap().len();
+        let options = Options {
+            source: src.clone(),
+            save_mode: 0,
+            outdir: PathBuf::new(),
+            to_jpeg: true,
+            quality: 60,
+            force: false,
+            recursive: false,
+            enable_compress: true,
+            keep_exif: false,
+            encoder: 1,
+            collect_failed: false,
+            faildir: PathBuf::from("dist"),
+            enable_log: false,
+        };
+        let mut log = |_message: String, _kind: u8| {};
+        let batch = run_files_report(&options, vec![src.clone()], &mut log, &|_done: usize, _total: usize| {}).unwrap();
+        let result = &batch.files[0];
+        let target = result.target.as_ref().unwrap();
+        assert_eq!(target, &dir.join("a.jpg"));
+        assert!(target.is_file());
+        assert!(!src.exists(), "覆盖原图并换格式时应删除旧 png");
+        assert_eq!(result.before, original_len);
+        assert!(result.after.unwrap() < result.before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn detects_static_gif_as_not_animated() {
         let dir = temp_dir("gif");
         let path = dir.join("a.gif");
         fs::write(&path, b"GIF89a\x01\x00\x01\x00\x00\x00\x00;").unwrap();
         assert!(!is_animated(&path));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn skips_when_source_quality_equals_target() {
+        let dir = temp_dir("equal-quality");
+        let path = dir.join("q75.jpg");
+        write_jpeg(&path, 75);
+        let quality = estimate_jpeg_quality(&path).unwrap();
+        let options = Options {
+            source: path.clone(),
+            save_mode: 0,
+            outdir: PathBuf::new(),
+            to_jpeg: true,
+            quality,
+            force: false,
+            recursive: false,
+            enable_compress: true,
+            keep_exif: false,
+            encoder: 1,
+            collect_failed: false,
+            faildir: PathBuf::from("dist"),
+            enable_log: false,
+        };
+        let before = fs::read(&path).unwrap();
+        let mut log = |_message: String, _kind: u8| {};
+        let batch = run_files_report(&options, vec![path.clone()], &mut log, &|_done: usize, _total: usize| {}).unwrap();
+        assert_eq!(batch.summary.passed, 1);
+        assert_eq!(batch.summary.ok, 0);
+        assert_eq!(batch.files[0].status, "跳过");
+        assert_eq!(fs::read(&path).unwrap(), before, "跳过后不应改写源文件");
         let _ = fs::remove_dir_all(dir);
     }
 }

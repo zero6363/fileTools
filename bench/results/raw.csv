@@ -1,0 +1,97 @@
+scenario,title,impl,rep,files,bytes,ok,wall_ms,cpu_ms,peak_mb,read_mb,write_mb,exit_code,stdout
+empty_dirs,"④ 删除空文件夹（6,600 个）",python,1,6600,0,1,6145.5,5781.2,23.1,3.7,0.0,0,RESULT	OK	删除 12060 个空目录
+empty_dirs,"④ 删除空文件夹（6,600 个）",python,2,6600,0,1,6526.5,6234.4,23.2,3.7,0.0,0,RESULT	OK	删除 12060 个空目录
+empty_dirs,"④ 删除空文件夹（6,600 个）",python,3,6600,0,1,6163.9,5906.2,23.3,3.7,0.0,0,RESULT	OK	删除 12060 个空目录
+empty_dirs,"④ 删除空文件夹（6,600 个）",rust,1,6600,0,1,16516.6,15796.9,3.5,0.0,1.0,0,s\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g59\e097\inner | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g59\e097 | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g59\e098\inner | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g5
+empty_dirs,"④ 删除空文件夹（6,600 个）",rust,2,6600,0,1,16804.6,16296.9,3.5,0.0,1.0,0,s\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g59\e097\inner | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g59\e097 | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g59\e098\inner | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g5
+empty_dirs,"④ 删除空文件夹（6,600 个）",rust,3,6600,0,1,15921.0,15062.5,3.4,0.0,1.0,0,s\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g59\e097\inner | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g59\e097 | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g59\e098\inner | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\empty6k\g5
+flatten,③ 扁平化到根目录（含重名改名）,python,1,10000,0,1,29145.0,13531.2,27.5,9.3,4.8,0,RESULT	OK	flatten 10000
+flatten,③ 扁平化到根目录（含重名改名）,python,2,10000,0,1,15179.2,13250.0,25.8,3.7,0.0,0,RESULT	OK	flatten 10000
+flatten,③ 扁平化到根目录（含重名改名）,python,3,10000,0,1,15272.9,13609.4,25.7,3.7,0.0,0,RESULT	OK	flatten 10000
+flatten,③ 扁平化到根目录（含重名改名）,rust,1,10000,0,1,31638.6,15546.9,5.5,5.3,5.1,0,\Local\Temp\ftbench\_work\tree10k\d097 | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\tree10k\d098\sub\deep | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\tree10k\d098\sub | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\tree10k\d098 | LOG	0	  已删除：C:\Users\
+flatten,③ 扁平化到根目录（含重名改名）,rust,2,10000,0,1,143246.3,140296.9,5.8,0.0,0.5,0,\Local\Temp\ftbench\_work\tree10k\d097 | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\tree10k\d098\sub\deep | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\tree10k\d098\sub | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\tree10k\d098 | LOG	0	  已删除：C:\Users\
+flatten,③ 扁平化到根目录（含重名改名）,rust,3,10000,0,1,141567.2,136859.4,5.9,0.0,0.5,0,\Local\Temp\ftbench\_work\tree10k\d097 | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\tree10k\d098\sub\deep | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\tree10k\d098\sub | LOG	0	  已删除：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\tree10k\d098 | LOG	0	  已删除：C:\Users\
+group_count,① 按数量分组（每组 200）,python,1,5000,0,1,6288.3,5000.0,24.0,3.8,0.0,0,RESULT	OK	grouped
+group_count,① 按数量分组（每组 200）,python,2,5000,0,1,5269.0,4546.9,23.4,3.7,0.0,0,RESULT	OK	grouped
+group_count,① 按数量分组（每组 200）,python,3,5000,0,1,4535.4,4203.1,23.1,3.7,0.0,0,RESULT	OK	grouped
+group_count,① 按数量分组（每组 200）,rust,1,5000,0,1,11944.7,10203.1,3.9,0.0,0.0,0,_4：本组 200 个文件 | LOG	0	  组_5：本组 200 个文件 | LOG	0	  组_6：本组 200 个文件 | LOG	0	  组_7：本组 200 个文件 | LOG	0	  组_8：本组 200 个文件 | LOG	0	  组_9：本组 200 个文件 | LOG	0	  组_10：本组 200 个文件 | LOG	0	  组_11：本组 200 个文件 | LOG	0	  组_12：本组 200 个文件 | LOG	0	  组_13：本组 200 个文件 | LOG	0	  组_14：本组 200 个文件 | LOG	0	  组_15：本组 200 个文件 | LOG
+group_count,① 按数量分组（每组 200）,rust,2,5000,0,1,17395.2,11515.6,3.9,0.0,0.0,0,_4：本组 200 个文件 | LOG	0	  组_5：本组 200 个文件 | LOG	0	  组_6：本组 200 个文件 | LOG	0	  组_7：本组 200 个文件 | LOG	0	  组_8：本组 200 个文件 | LOG	0	  组_9：本组 200 个文件 | LOG	0	  组_10：本组 200 个文件 | LOG	0	  组_11：本组 200 个文件 | LOG	0	  组_12：本组 200 个文件 | LOG	0	  组_13：本组 200 个文件 | LOG	0	  组_14：本组 200 个文件 | LOG	0	  组_15：本组 200 个文件 | LOG
+group_count,① 按数量分组（每组 200）,rust,3,5000,0,1,12431.4,9578.1,4.0,0.0,0.0,0,_4：本组 200 个文件 | LOG	0	  组_5：本组 200 个文件 | LOG	0	  组_6：本组 200 个文件 | LOG	0	  组_7：本组 200 个文件 | LOG	0	  组_8：本组 200 个文件 | LOG	0	  组_9：本组 200 个文件 | LOG	0	  组_10：本组 200 个文件 | LOG	0	  组_11：本组 200 个文件 | LOG	0	  组_12：本组 200 个文件 | LOG	0	  组_13：本组 200 个文件 | LOG	0	  组_14：本组 200 个文件 | LOG	0	  组_15：本组 200 个文件 | LOG
+hashscan,㉑ 哈希完整建档（1 GB）,python,1,2000,1073741824,1,26317.8,4171.9,41.9,1005.2,2.0,0,RESULT	OK	files=2000 hashed=1048576000
+hashscan,㉑ 哈希完整建档（1 GB）,python,2,2000,1073741824,1,3662.1,3515.6,29.9,1004.8,1.5,0,RESULT	OK	files=2000 hashed=1048576000
+hashscan,㉑ 哈希完整建档（1 GB）,python,3,2000,1073741824,1,3658.2,3593.8,30.0,1004.8,1.5,0,RESULT	OK	files=2000 hashed=1048576000
+hashscan,㉑ 哈希完整建档（1 GB）,rust,1,2000,1073741824,1,3546.8,3437.5,6.9,1000.0,0.7,0,2a74c） | LOG	0	新增　blob_1989.bin（sha256 8876b822793c） | LOG	0	新增　blob_1990.bin（sha256 babef2910596） | LOG	0	新增　blob_1991.bin（sha256 2ea483b5a1b7） | LOG	0	新增　blob_1992.bin（sha256 8fbc2200f4b4） | LOG	0	新增　blob_1993.bin（sha256 2e0b1ba8d360） | LOG	0	新增　blob_1994.bin（sha256 c8c8e1eea543） | LOG	0	新增　blob_1
+hashscan,㉑ 哈希完整建档（1 GB）,rust,2,2000,1073741824,1,3454.9,3312.5,6.9,1000.0,0.7,0,2a74c） | LOG	0	新增　blob_1989.bin（sha256 8876b822793c） | LOG	0	新增　blob_1990.bin（sha256 babef2910596） | LOG	0	新增　blob_1991.bin（sha256 2ea483b5a1b7） | LOG	0	新增　blob_1992.bin（sha256 8fbc2200f4b4） | LOG	0	新增　blob_1993.bin（sha256 2e0b1ba8d360） | LOG	0	新增　blob_1994.bin（sha256 c8c8e1eea543） | LOG	0	新增　blob_1
+hashscan,㉑ 哈希完整建档（1 GB）,rust,3,2000,1073741824,1,3463.0,3296.9,6.8,1000.0,0.7,0,2a74c） | LOG	0	新增　blob_1989.bin（sha256 8876b822793c） | LOG	0	新增　blob_1990.bin（sha256 babef2910596） | LOG	0	新增　blob_1991.bin（sha256 2ea483b5a1b7） | LOG	0	新增　blob_1992.bin（sha256 8fbc2200f4b4） | LOG	0	新增　blob_1993.bin（sha256 2e0b1ba8d360） | LOG	0	新增　blob_1994.bin（sha256 c8c8e1eea543） | LOG	0	新增　blob_1
+image_md,⑮ 图片生成 MD（300 张）,python,1,300,0,1,847.9,812.5,23.4,174.4,170.7,0,RESULT	OK	generated
+image_md,⑮ 图片生成 MD（300 张）,python,2,300,0,1,787.0,703.1,23.3,174.4,170.7,0,RESULT	OK	generated
+image_md,⑮ 图片生成 MD（300 张）,python,3,300,0,1,773.0,609.4,23.0,174.4,170.7,0,RESULT	OK	generated
+image_md,⑮ 图片生成 MD（300 张）,rust,1,300,0,1,1025.8,687.5,3.8,170.6,170.7,0,LOG	1	已生成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\img300\记录\img300.md（复制 300 张图片） | RESULT	OK	完成：整理 300 张图片（复制 300 张）-> C:\Users\Admin\AppData\Local\Temp\ftbench\_work\img300\记录\img300.md
+image_md,⑮ 图片生成 MD（300 张）,rust,2,300,0,1,777.5,562.5,3.8,170.6,170.7,0,LOG	1	已生成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\img300\记录\img300.md（复制 300 张图片） | RESULT	OK	完成：整理 300 张图片（复制 300 张）-> C:\Users\Admin\AppData\Local\Temp\ftbench\_work\img300\记录\img300.md
+image_md,⑮ 图片生成 MD（300 张）,rust,3,300,0,1,765.2,640.6,3.8,170.6,170.7,0,LOG	1	已生成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\img300\记录\img300.md（复制 300 张图片） | RESULT	OK	完成：整理 300 张图片（复制 300 张）-> C:\Users\Admin\AppData\Local\Temp\ftbench\_work\img300\记录\img300.md
+seq_rename,⑥ 序号重命名（全量，宽 4）,python,1,5000,0,1,7716.2,7406.2,28.2,3.7,0.0,0,RESULT	OK	重命名 5000 个，失败 0 个
+seq_rename,⑥ 序号重命名（全量，宽 4）,python,2,5000,0,1,8703.9,7546.9,28.2,3.7,0.0,0,RESULT	OK	重命名 5000 个，失败 0 个
+seq_rename,⑥ 序号重命名（全量，宽 4）,python,3,5000,0,1,8237.3,7687.5,28.4,3.7,0.0,0,RESULT	OK	重命名 5000 个，失败 0 个
+seq_rename,⑥ 序号重命名（全量，宽 4）,rust,1,5000,0,1,19679.6,18406.2,7.3,0.0,0.2,0,83.bin -> 4983.bin | LOG	0	IMG_04984.bin -> 4984.bin | LOG	0	IMG_04985.bin -> 4985.bin | LOG	0	IMG_04986.bin -> 4986.bin | LOG	0	IMG_04987.bin -> 4987.bin | LOG	0	IMG_04988.bin -> 4988.bin | LOG	0	IMG_04989.bin -> 4989.bin | LOG	0	IMG_04990.bin -> 4990.bin | LOG	0	IMG_04991.bin -> 4991.bin | LOG	0	I
+seq_rename,⑥ 序号重命名（全量，宽 4）,rust,2,5000,0,1,20843.6,18875.0,7.3,0.0,0.2,0,83.bin -> 4983.bin | LOG	0	IMG_04984.bin -> 4984.bin | LOG	0	IMG_04985.bin -> 4985.bin | LOG	0	IMG_04986.bin -> 4986.bin | LOG	0	IMG_04987.bin -> 4987.bin | LOG	0	IMG_04988.bin -> 4988.bin | LOG	0	IMG_04989.bin -> 4989.bin | LOG	0	IMG_04990.bin -> 4990.bin | LOG	0	IMG_04991.bin -> 4991.bin | LOG	0	I
+seq_rename,⑥ 序号重命名（全量，宽 4）,rust,3,5000,0,1,20384.6,19109.4,7.5,0.0,0.2,0,83.bin -> 4983.bin | LOG	0	IMG_04984.bin -> 4984.bin | LOG	0	IMG_04985.bin -> 4985.bin | LOG	0	IMG_04986.bin -> 4986.bin | LOG	0	IMG_04987.bin -> 4987.bin | LOG	0	IMG_04988.bin -> 4988.bin | LOG	0	IMG_04989.bin -> 4989.bin | LOG	0	IMG_04990.bin -> 4990.bin | LOG	0	IMG_04991.bin -> 4991.bin | LOG	0	I
+startup:py_exe,文件工具箱.exe 启动（到窗口可见）,py_exe,1,0,0,1,3472.4,3156.2,46.9,80.0,93.0,0,
+startup:py_exe,文件工具箱.exe 启动（到窗口可见）,py_exe,2,0,0,1,3440.9,3078.1,46.9,80.0,93.0,0,
+startup:py_exe,文件工具箱.exe 启动（到窗口可见）,py_exe,3,0,0,1,3508.2,2984.4,47.0,80.0,93.0,0,
+startup:py_exe,文件工具箱.exe 启动（到窗口可见）,py_exe,4,0,0,1,3402.8,3015.6,46.9,80.0,93.0,0,
+startup:py_exe,文件工具箱.exe 启动（到窗口可见）,py_exe,5,0,0,1,3541.8,3031.2,47.2,80.0,93.0,0,
+startup:py_gui_src,Python 源码启动 GUI（到窗口可见）,py_gui_src,1,0,0,1,1123.3,1015.6,34.7,5.2,0.0,0,
+startup:py_gui_src,Python 源码启动 GUI（到窗口可见）,py_gui_src,2,0,0,1,999.5,984.4,34.7,5.2,0.0,0,
+startup:py_gui_src,Python 源码启动 GUI（到窗口可见）,py_gui_src,3,0,0,1,1055.9,937.5,34.8,5.2,0.0,0,
+startup:py_gui_src,Python 源码启动 GUI（到窗口可见）,py_gui_src,4,0,0,1,1037.8,984.4,34.6,5.2,0.0,0,
+startup:py_gui_src,Python 源码启动 GUI（到窗口可见）,py_gui_src,5,0,0,1,1026.2,937.5,34.7,5.2,0.0,0,
+startup:py_import,Python 导入 toolbox 全部模块,py_import,1,0,0,1,457.4,390.6,25.6,4.7,0.0,0,
+startup:py_import,Python 导入 toolbox 全部模块,py_import,2,0,0,1,455.4,421.9,25.4,4.7,0.0,0,
+startup:py_import,Python 导入 toolbox 全部模块,py_import,3,0,0,1,454.7,421.9,25.6,4.7,0.0,0,
+startup:py_import,Python 导入 toolbox 全部模块,py_import,4,0,0,1,431.8,421.9,25.6,4.7,0.0,0,
+startup:py_import,Python 导入 toolbox 全部模块,py_import,5,0,0,1,435.8,421.9,25.6,4.7,0.0,0,
+startup:py_interp,Python 解释器裸启动 (python -c pass),py_interp,1,0,0,1,73.1,62.5,8.2,0.0,0.0,0,
+startup:py_interp,Python 解释器裸启动 (python -c pass),py_interp,2,0,0,1,75.8,62.5,8.0,0.0,0.0,0,
+startup:py_interp,Python 解释器裸启动 (python -c pass),py_interp,3,0,0,1,77.8,62.5,8.1,0.0,0.0,0,
+startup:py_interp,Python 解释器裸启动 (python -c pass),py_interp,4,0,0,1,74.5,62.5,8.1,0.0,0.0,0,
+startup:py_interp,Python 解释器裸启动 (python -c pass),py_interp,5,0,0,1,77.6,78.1,8.1,0.0,0.0,0,
+startup:rust_cli_base,Rust CLI 空跑（参数错误即退）,rust_cli_base,1,0,0,1,96.6,31.2,3.4,0.0,0.0,1,
+startup:rust_cli_base,Rust CLI 空跑（参数错误即退）,rust_cli_base,2,0,0,1,94.5,31.2,3.3,0.0,0.0,1,
+startup:rust_cli_base,Rust CLI 空跑（参数错误即退）,rust_cli_base,3,0,0,1,91.5,78.1,3.4,0.0,0.0,1,
+startup:rust_cli_base,Rust CLI 空跑（参数错误即退）,rust_cli_base,4,0,0,1,92.3,31.2,3.4,0.0,0.0,1,
+startup:rust_cli_base,Rust CLI 空跑（参数错误即退）,rust_cli_base,5,0,0,1,98.1,46.9,3.2,0.0,0.0,1,
+startup:rust_gui,FileToolbox-Rust.exe 启动（到窗口可见）,rust_gui,1,0,0,1,34.2,78.1,4.3,0.0,0.0,0,
+startup:rust_gui,FileToolbox-Rust.exe 启动（到窗口可见）,rust_gui,2,0,0,1,31.9,46.9,4.3,0.0,0.0,0,
+startup:rust_gui,FileToolbox-Rust.exe 启动（到窗口可见）,rust_gui,3,0,0,1,36.5,31.2,4.3,0.0,0.0,0,
+startup:rust_gui,FileToolbox-Rust.exe 启动（到窗口可见）,rust_gui,4,0,0,1,32.2,31.2,4.4,0.0,0.0,0,
+startup:rust_gui,FileToolbox-Rust.exe 启动（到窗口可见）,rust_gui,5,0,0,1,33.4,46.9,4.3,0.0,0.0,0,
+subtitle,"⑫ 字幕清理（1,500 个 srt）",python,1,1500,0,1,401.6,390.6,23.5,3.7,0.0,0,RESULT	OK	scanned
+subtitle,"⑫ 字幕清理（1,500 个 srt）",python,2,1500,0,1,391.4,406.2,23.5,3.7,0.0,0,RESULT	OK	scanned
+subtitle,"⑫ 字幕清理（1,500 个 srt）",python,3,1500,0,1,362.9,359.4,23.6,3.7,0.0,0,RESULT	OK	scanned
+subtitle,"⑫ 字幕清理（1,500 个 srt）",rust,1,1500,0,1,3344.8,3031.2,4.0,0.0,0.1,0,ideo/movie_1489.srt | LOG	0	  已移动：movie_1490.srt -> novideo/movie_1490.srt | LOG	0	  已移动：movie_1491.srt -> novideo/movie_1491.srt | LOG	0	  已移动：movie_1492.srt -> novideo/movie_1492.srt | LOG	0	  已移动：movie_1493.srt -> novideo/movie_1493.srt | LOG	0	  已移动：movie_1494.srt -> novideo/movie_1494.srt | LOG
+subtitle,"⑫ 字幕清理（1,500 个 srt）",rust,2,1500,0,1,2764.5,2656.2,4.0,0.0,0.1,0,ideo/movie_1489.srt | LOG	0	  已移动：movie_1490.srt -> novideo/movie_1490.srt | LOG	0	  已移动：movie_1491.srt -> novideo/movie_1491.srt | LOG	0	  已移动：movie_1492.srt -> novideo/movie_1492.srt | LOG	0	  已移动：movie_1493.srt -> novideo/movie_1493.srt | LOG	0	  已移动：movie_1494.srt -> novideo/movie_1494.srt | LOG
+subtitle,"⑫ 字幕清理（1,500 个 srt）",rust,3,1500,0,1,2789.5,2640.6,4.0,0.0,0.1,0,ideo/movie_1489.srt | LOG	0	  已移动：movie_1490.srt -> novideo/movie_1490.srt | LOG	0	  已移动：movie_1491.srt -> novideo/movie_1491.srt | LOG	0	  已移动：movie_1492.srt -> novideo/movie_1492.srt | LOG	0	  已移动：movie_1493.srt -> novideo/movie_1493.srt | LOG	0	  已移动：movie_1494.srt -> novideo/movie_1494.srt | LOG
+trim_add,⑦ 名称前加文字（全量）,python,1,5000,0,1,8858.3,8062.5,28.1,3.8,0.0,0,RESULT	OK	重命名 5000 个，失败 0 个
+trim_add,⑦ 名称前加文字（全量）,python,2,5000,0,1,9206.1,8218.8,28.2,3.8,0.0,0,RESULT	OK	重命名 5000 个，失败 0 个
+trim_add,⑦ 名称前加文字（全量）,python,3,5000,0,1,9150.6,8187.5,28.2,3.7,0.0,0,RESULT	OK	重命名 5000 个，失败 0 个
+trim_add,⑦ 名称前加文字（全量）,rust,1,5000,0,1,20917.1,19343.8,8.0,0.0,0.2,0,bin | LOG	0	IMG_04987.bin -> 前缀_IMG_04987.bin | LOG	0	IMG_04988.bin -> 前缀_IMG_04988.bin | LOG	0	IMG_04989.bin -> 前缀_IMG_04989.bin | LOG	0	IMG_04990.bin -> 前缀_IMG_04990.bin | LOG	0	IMG_04991.bin -> 前缀_IMG_04991.bin | LOG	0	IMG_04992.bin -> 前缀_IMG_04992.bin | LOG	0	IMG_04993.bin -> 前缀_IMG_04993.bin | 
+trim_add,⑦ 名称前加文字（全量）,rust,2,5000,0,1,21663.4,19859.4,8.0,0.0,0.2,0,bin | LOG	0	IMG_04987.bin -> 前缀_IMG_04987.bin | LOG	0	IMG_04988.bin -> 前缀_IMG_04988.bin | LOG	0	IMG_04989.bin -> 前缀_IMG_04989.bin | LOG	0	IMG_04990.bin -> 前缀_IMG_04990.bin | LOG	0	IMG_04991.bin -> 前缀_IMG_04991.bin | LOG	0	IMG_04992.bin -> 前缀_IMG_04992.bin | LOG	0	IMG_04993.bin -> 前缀_IMG_04993.bin | 
+trim_add,⑦ 名称前加文字（全量）,rust,3,5000,0,1,20960.3,19234.4,8.0,0.0,0.2,0,bin | LOG	0	IMG_04987.bin -> 前缀_IMG_04987.bin | LOG	0	IMG_04988.bin -> 前缀_IMG_04988.bin | LOG	0	IMG_04989.bin -> 前缀_IMG_04989.bin | LOG	0	IMG_04990.bin -> 前缀_IMG_04990.bin | LOG	0	IMG_04991.bin -> 前缀_IMG_04991.bin | LOG	0	IMG_04992.bin -> 前缀_IMG_04992.bin | LOG	0	IMG_04993.bin -> 前缀_IMG_04993.bin | 
+txt_merge,"⑰ TXT 合并（3,000 × 16 KB）",python,1,3000,0,1,30688.2,6000.0,284.5,53.1,50.6,0,RESULT	OK	merged
+txt_merge,"⑰ TXT 合并（3,000 × 16 KB）",python,2,3000,0,1,29473.3,29046.9,234.5,51.6,47.9,0,RESULT	OK	merged
+txt_merge,"⑰ TXT 合并（3,000 × 16 KB）",python,3,3000,0,1,29757.1,29187.5,234.6,51.6,47.9,0,RESULT	OK	merged
+txt_merge,"⑰ TXT 合并（3,000 × 16 KB）",rust,1,3000,0,1,3620.8,1734.4,258.8,48.0,50.4,0,LOG	0	合并 3000 个文件（按相对路径自然排序）-> C:\Users\Admin\AppData\Local\Temp\ftbench\_work\text3k\doc_0000_合并结果.txt | RESULT	OK	完成：合并 3000 个文件，失败 0 个 -> doc_0000_合并结果.txt
+txt_merge,"⑰ TXT 合并（3,000 × 16 KB）",rust,2,3000,0,1,1824.2,1656.2,258.7,46.9,47.9,0,LOG	0	合并 3000 个文件（按相对路径自然排序）-> C:\Users\Admin\AppData\Local\Temp\ftbench\_work\text3k\doc_0000_合并结果.txt | RESULT	OK	完成：合并 3000 个文件，失败 0 个 -> doc_0000_合并结果.txt
+txt_merge,"⑰ TXT 合并（3,000 × 16 KB）",rust,3,3000,0,1,1818.3,1609.4,258.9,46.9,47.9,0,LOG	0	合并 3000 个文件（按相对路径自然排序）-> C:\Users\Admin\AppData\Local\Temp\ftbench\_work\text3k\doc_0000_合并结果.txt | RESULT	OK	完成：合并 3000 个文件，失败 0 个 -> doc_0000_合并结果.txt
+txt_rename,⑱ TXT 按首行重命名,python,1,3000,0,1,6729.6,6515.6,50.1,51.6,0.0,0,RESULT	OK	renamed
+txt_rename,⑱ TXT 按首行重命名,python,2,3000,0,1,33080.7,8453.1,50.3,51.6,0.0,0,RESULT	OK	renamed
+txt_rename,⑱ TXT 按首行重命名,python,3,3000,0,1,32995.8,8031.2,50.0,51.6,0.0,0,RESULT	OK	renamed
+txt_rename,⑱ TXT 按首行重命名,rust,1,3000,0,1,31120.5,6421.9,4.2,46.9,0.2,0,txt | LOG	0	doc_2987.txt -> 第 2987 篇 标题：测试文本.txt | LOG	0	doc_2988.txt -> 第 2988 篇 标题：测试文本.txt | LOG	0	doc_2989.txt -> 第 2989 篇 标题：测试文本.txt | LOG	0	doc_2990.txt -> 第 2990 篇 标题：测试文本.txt | LOG	0	doc_2991.txt -> 第 2991 篇 标题：测试文本.txt | LOG	0	doc_2992.txt -> 第 2992 篇 标题：测试文本.txt | LOG	0	doc_2993.txt -> 第 
+txt_rename,⑱ TXT 按首行重命名,rust,2,3000,0,1,31255.5,6218.8,4.4,46.9,0.2,0,txt | LOG	0	doc_2987.txt -> 第 2987 篇 标题：测试文本.txt | LOG	0	doc_2988.txt -> 第 2988 篇 标题：测试文本.txt | LOG	0	doc_2989.txt -> 第 2989 篇 标题：测试文本.txt | LOG	0	doc_2990.txt -> 第 2990 篇 标题：测试文本.txt | LOG	0	doc_2991.txt -> 第 2991 篇 标题：测试文本.txt | LOG	0	doc_2992.txt -> 第 2992 篇 标题：测试文本.txt | LOG	0	doc_2993.txt -> 第 
+txt_rename,⑱ TXT 按首行重命名,rust,3,3000,0,1,31244.6,6937.5,4.3,46.9,0.2,0,txt | LOG	0	doc_2987.txt -> 第 2987 篇 标题：测试文本.txt | LOG	0	doc_2988.txt -> 第 2988 篇 标题：测试文本.txt | LOG	0	doc_2989.txt -> 第 2989 篇 标题：测试文本.txt | LOG	0	doc_2990.txt -> 第 2990 篇 标题：测试文本.txt | LOG	0	doc_2991.txt -> 第 2991 篇 标题：测试文本.txt | LOG	0	doc_2992.txt -> 第 2992 篇 标题：测试文本.txt | LOG	0	doc_2993.txt -> 第 
+webp,⑫ WebP 转 JPG（300 张）,python,1,300,0,1,21969.0,19078.1,41.0,110.6,169.0,0,RESULT	OK	converted
+webp,⑫ WebP 转 JPG（300 张）,python,2,300,0,1,21794.0,18828.1,41.2,110.6,169.0,0,RESULT	OK	converted
+webp,⑫ WebP 转 JPG（300 张）,python,3,300,0,1,20831.5,18234.4,40.9,110.6,169.0,0,RESULT	OK	converted
+webp,⑫ WebP 转 JPG（300 张）,rust,1,300,0,0,136600.7,134421.9,9.0,25.7,39.3,1,rs\Admin\AppData\Local\Temp\ftbench\_work\webp300\pic_062.jpg | LOG	0	完成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\webp300\pic_063.jpg | LOG	0	完成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\webp300\pic_064.jpg | LOG	0	完成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\webp300\pic_065.jpg |
+webp,⑫ WebP 转 JPG（300 张）,rust,2,300,0,0,60438.4,59140.6,8.9,11.2,17.1,1,rs\Admin\AppData\Local\Temp\ftbench\_work\webp300\pic_022.jpg | LOG	0	完成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\webp300\pic_023.jpg | LOG	0	完成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\webp300\pic_024.jpg | LOG	0	完成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\webp300\pic_025.jpg |
+webp,⑫ WebP 转 JPG（300 张）,rust,3,300,0,1,587244.6,578031.2,11.4,108.6,167.9,0,0\pic_292.jpg | LOG	0	完成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\webp300\pic_293.jpg | LOG	0	完成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\webp300\pic_294.jpg | LOG	0	完成：C:\Users\Admin\AppData\Local\Temp\ftbench\_work\webp300\pic_295.jpg | LOG	0	完成：C:\Users\Admin\AppData\Local\Temp\ftbe

@@ -31,6 +31,8 @@ pub struct Options {
     pub container: String,
     pub recursive: bool,
     pub keep_structure: bool,
+    /// 输出目录留空时，直接输出到每个视频所在目录。
+    pub per_video_dir: bool,
     /// 并发线程数（1–16）
     pub threads: usize,
 }
@@ -318,6 +320,7 @@ fn truncate(text: &str, limit: usize) -> String {
 pub fn run(
     options: Options,
     log: &mut (impl FnMut(String, u8) + Send),
+    progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<Summary, String> {
     if !options.source.is_dir() {
         return Err(format!("源目录不存在：{}", options.source.display()));
@@ -344,6 +347,8 @@ pub fn run(
     let summary = Arc::new(Mutex::new(Summary::default()));
     let log = Arc::new(Mutex::new(log));
     let next = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicUsize::new(0));
+    let total = files.len();
     let threads = options.threads.clamp(1, 16).min(files.len().max(1));
     let files = Arc::new(files);
 
@@ -353,6 +358,7 @@ pub fn run(
             let summary = Arc::clone(&summary);
             let log = Arc::clone(&log);
             let next = Arc::clone(&next);
+            let done = Arc::clone(&done);
             let options = options.clone();
             let ffmpeg_path = ffmpeg_path.clone();
             let probe = probe.clone();
@@ -364,7 +370,11 @@ pub fn run(
                     let Some((src, rel)) = files.get(index) else {
                         break;
                     };
-                    let folder = if options.keep_structure && !rel.as_os_str().is_empty() {
+                    let folder = if options.per_video_dir {
+                        src.parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| options.dest.clone())
+                    } else if options.keep_structure && !rel.as_os_str().is_empty() {
                         options.dest.join(rel)
                     } else {
                         options.dest.clone()
@@ -397,6 +407,10 @@ pub fn run(
                         }
                         Err(message) => (*emit)(format!("✘ {message}"), 2),
                     }
+                    drop(emit);
+                    drop(stats);
+                    let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    progress(completed, total);
                 }
             });
         }
@@ -470,9 +484,11 @@ mod tests {
                 container: "auto".into(),
                 recursive: false,
                 keep_structure: true,
+                per_video_dir: false,
                 threads: 2,
             },
             &mut |message, _| lines.push(message),
+            &|_, _| {},
         )
         .unwrap();
         assert_eq!(summary.ok, 1, "lines: {lines:?}");

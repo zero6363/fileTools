@@ -485,6 +485,20 @@ pub fn run_backup(
     if options.encrypt_filename && !options.encrypt {
         return Err("加密文件名需要先启用加密。".into());
     }
+    let parity = options.shares.saturating_sub(options.threshold);
+    log(
+        format!(
+            "参数：{} 片 / 阈值 {}（冗余 {} 份，存储膨胀约 {:.2}x）",
+            options.shares,
+            options.threshold,
+            parity,
+            options.shares as f64 / options.threshold.max(1) as f64
+        ),
+        0,
+    );
+    if parity == 0 {
+        log("警告：恢复阈值等于分片数，没有任何冗余；任意一片损坏都无法恢复。".into(), 2);
+    }
     let plain = fs::read(&options.input).map_err(|error| format!("读取输入失败：{error}"))?;
     let out = if options.output.as_os_str().is_empty() {
         options
@@ -954,7 +968,7 @@ pub fn run_restore(
     }
 
     let out_dir = if output.as_os_str().is_empty() {
-        directory.clone()
+        directory.join("rebuild")
     } else {
         output.to_path_buf()
     };
@@ -1064,6 +1078,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(restored).unwrap(), b"hello world");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restores_without_rsmeta_from_embedded_metadata() {
+        let dir = temp_dir("no-meta");
+        fs::write(dir.join("hello.bin"), b"embedded meta").unwrap();
+        let backup = run_backup(
+            &BackupOptions {
+                input: dir.join("hello.bin"),
+                output: dir.join("out"),
+                shares: 5,
+                threshold: 3,
+                password: String::new(),
+                encrypt: false,
+                encrypt_filename: false,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let shard = dir.join("out").join(format!("{}.rs.001", backup.prefix));
+        assert!(shard.is_file(), "shard missing: {}", shard.display());
+        fs::remove_file(&backup.meta_path).unwrap();
+        let restored = run_restore(&shard, "", &dir.join("restore"), &mut |_, _| {}).unwrap();
+        assert_eq!(fs::read(restored).unwrap(), b"embedded meta");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn encrypted_restore_without_rsmeta_uses_embedded_metadata() {
+        let dir = temp_dir("no-meta-enc");
+        fs::write(dir.join("secret.bin"), b"embedded secret").unwrap();
+        let backup = run_backup(
+            &BackupOptions {
+                input: dir.join("secret.bin"),
+                output: dir.join("out"),
+                shares: 5,
+                threshold: 3,
+                password: "pw456".into(),
+                encrypt: true,
+                encrypt_filename: true,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let shard = dir.join("out").join(format!("{}.rs.001", backup.prefix));
+        assert!(shard.is_file(), "shard missing: {}", shard.display());
+        fs::remove_file(&backup.meta_path).unwrap();
+        let restored = run_restore(&shard, "pw456", &dir.join("restore"), &mut |_, _| {}).unwrap();
+        assert_eq!(fs::read(restored).unwrap(), b"embedded secret");
         let _ = fs::remove_dir_all(dir);
     }
 

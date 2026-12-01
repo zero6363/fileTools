@@ -1,0 +1,2 @@
+LOG	0	合并 3000 个文件（按相对路径自然排序）-> C:\Users\Admin\AppData\Local\Temp\ftbench\_work\text3k\doc_0000_合并结果.txt
+RESULT	OK	完成：合并 3000 个文件，失败 0 个 -> doc_0000_合并结果.txt

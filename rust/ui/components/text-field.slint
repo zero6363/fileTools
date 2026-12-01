@@ -3,6 +3,10 @@ import { Theme } from "../theme.slint";
 export component TextField inherits Rectangle {
     in-out property <string> text: "";
     in property <string> placeholder: "";
+    /// 未聚焦时从开头显示，适合“格式列表”等非路径文本。
+    in property <bool> show-start: false;
+    /// 密码框：以圆点显示输入内容。
+    in property <bool> mask: false;
     callback edited(string);
 
     // 文字超出输入框宽度时，内容整体向左滚动的距离。
@@ -42,11 +46,12 @@ export component TextField inherits Rectangle {
         // 聚焦后跟着光标左右滚动，保证光标和选区始终在可视区内。
         x: 10px - (self.has-focus
             ? root.scroll-x
-            : Math.max(0px, self.width - (parent.width - 20px)));
+            : (root.show-start ? 0px : Math.max(0px, self.width - (parent.width - 20px))));
         // 宽度至少等于文字实际宽度，超出部分由外层 clip 裁掉，再靠 x 平移显示
         width: max(parent.width - 20px - self.text-cursor-width, self.preferred-width);
         height: parent.height;
         text <=> root.text;
+        input-type: root.mask ? InputType.password : InputType.text;
         font-size: Theme.font-control;
         color: Theme.ink;
         vertical-alignment: center;
@@ -62,8 +67,10 @@ export component TextField inherits Rectangle {
 
         changed has-focus => {
             if (self.has-focus) {
-                // 与未聚焦时的“显示末尾”对齐，避免聚焦瞬间文字跳动
-                root.scroll-x = Math.max(0px, self.width - (parent.width - 20px));
+                // 与未聚焦时的显示位置对齐，避免聚焦瞬间文字跳动
+                root.scroll-x = root.show-start
+                    ? 0px
+                    : Math.max(0px, self.width - (parent.width - 20px));
             }
         }
 

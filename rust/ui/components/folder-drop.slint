@@ -1,0 +1,9 @@
+/// 全局文件拖入取值：给 PathRow 这类通用组件用，避免每个页面重复声明 pure callback。
+export global FolderDrop {
+    pure callback paths(data-transfer) -> [string];
+}
+
+/// 文件和目录都接受：ReSoBackup 的源文件框、恢复分片框用。
+export global FileDrop {
+    pure callback paths(data-transfer) -> [string];
+}

@@ -75,8 +75,63 @@ fn lang_variants(stem: &str, limit: usize) -> Vec<String> {
     result
 }
 
-fn path_exists_under(path: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|root| path.starts_with(root))
+fn is_archive_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("novideo") || name.eq_ignore_ascii_case("nosrt")
+        })
+}
+
+/// 扫描视频和字幕；递归时跳过所有 novideo/nosrt 归档目录。
+fn scan_media(
+    root: &Path,
+    options: &Options,
+    video_exts: &HashSet<String>,
+    sub_exts: &HashSet<String>,
+) -> Result<(Vec<(PathBuf, String)>, Vec<(PathBuf, String)>), String> {
+    let mut videos = Vec::new();
+    let mut subs = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|error| format!("无法读取目录 {}：{error}", dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                if options.recursive && !is_archive_dir(&path) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let Some(name) = path.file_name().map(|value| value.to_string_lossy().to_string())
+            else {
+                continue;
+            };
+            let (stem, ext) = split_stem(&name);
+            if video_exts.contains(&ext) {
+                videos.push((path, stem));
+            } else if sub_exts.contains(&ext) {
+                subs.push((path, stem));
+            }
+        }
+    }
+    Ok((videos, subs))
+}
+
+/// 归档目录跟着文件走：`sub/a.srt` -> `sub/novideo/a.srt`。
+fn archive_dir_for(path: &Path, folder: &str) -> PathBuf {
+    path.parent()
+        .map(|parent| parent.join(folder))
+        .unwrap_or_else(|| PathBuf::from(folder))
+}
+
+fn relative_label(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
 }
 
 pub fn run(
@@ -98,26 +153,7 @@ pub fn run(
             .into_iter()
             .collect();
 
-    let dest_sub = root.join("novideo");
-    let dest_vid = root.join("nosrt");
-    let skip = vec![dest_sub.clone(), dest_vid.clone()];
-
-    let mut videos: Vec<(PathBuf, String)> = Vec::new();
-    let mut subs: Vec<(PathBuf, String)> = Vec::new();
-    for path in fsops::list_files(root, options.recursive)? {
-        if path_exists_under(&path, &skip) {
-            continue;
-        }
-        let Some(name) = path.file_name().map(|value| value.to_string_lossy().to_string()) else {
-            continue;
-        };
-        let (stem, ext) = split_stem(&name);
-        if video_exts.contains(&ext) {
-            videos.push((path, stem));
-        } else if sub_exts.contains(&ext) {
-            subs.push((path, stem));
-        }
-    }
+    let (videos, subs) = scan_media(root, options, &video_exts, &sub_exts)?;
     log(format!(
         "扫描完成：视频 {} 个，字幕 {} 个。",
         videos.len(),
@@ -150,30 +186,33 @@ pub fn run(
             log("没有发现无字幕伴生的视频。".into());
         } else if options.preview {
             for (path, _) in &orphans {
-                log(format!(
-                    "  [仅列出] {}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ));
+                log(format!("  [仅列出] {}", relative_label(root, path)));
             }
         } else {
-            fs::create_dir_all(&dest_vid)
-                .map_err(|error| format!("无法创建 {}：{error}", dest_vid.display()))?;
-            for (path, _) in orphans {
-                let dest = fsops::unique_path(&dest_vid.join(path.file_name().unwrap_or_default()));
-                match fs::rename(&path, &dest).or_else(|_| {
-                    fs::copy(&path, &dest).and_then(|_| fs::remove_file(&path))
+            for (path, _) in &orphans {
+                let dest_dir = archive_dir_for(path, "nosrt");
+                if let Err(error) = fs::create_dir_all(&dest_dir) {
+                    log(format!(
+                        "  无法创建 {}：{error}",
+                        dest_dir.display()
+                    ));
+                    continue;
+                }
+                let dest = fsops::unique_path(&dest_dir.join(path.file_name().unwrap_or_default()));
+                match fs::rename(path, &dest).or_else(|_| {
+                    fs::copy(path, &dest).and_then(|_| fs::remove_file(path))
                 }) {
                     Ok(()) => {
                         summary.moved_videos += 1;
                         log(format!(
-                            "  已移动：{} -> nosrt/{}",
-                            path.file_name().unwrap_or_default().to_string_lossy(),
-                            dest.file_name().unwrap_or_default().to_string_lossy()
+                            "  已移动：{} -> {}",
+                            relative_label(root, path),
+                            relative_label(root, &dest)
                         ));
                     }
                     Err(error) => log(format!(
                         "  移动失败：{} -> {error}",
-                        path.display()
+                        relative_label(root, path)
                     )),
                 }
             }
@@ -204,30 +243,31 @@ pub fn run(
             log("没有发现无视频伴生的字幕。".into());
         } else if options.preview {
             for (path, _) in &orphans {
-                log(format!(
-                    "  [仅列出] {}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ));
+                log(format!("  [仅列出] {}", relative_label(root, path)));
             }
         } else {
-            fs::create_dir_all(&dest_sub)
-                .map_err(|error| format!("无法创建 {}：{error}", dest_sub.display()))?;
             for (path, _) in orphans {
-                let dest = fsops::unique_path(&dest_sub.join(path.file_name().unwrap_or_default()));
+                let dest_dir = archive_dir_for(&path, "novideo");
+                if let Err(error) = fs::create_dir_all(&dest_dir) {
+                    log(format!("  无法创建 {}：{error}", dest_dir.display()));
+                    continue;
+                }
+                let dest =
+                    fsops::unique_path(&dest_dir.join(path.file_name().unwrap_or_default()));
                 match fs::rename(&path, &dest).or_else(|_| {
                     fs::copy(&path, &dest).and_then(|_| fs::remove_file(&path))
                 }) {
                     Ok(()) => {
                         summary.moved_subs += 1;
                         log(format!(
-                            "  已移动：{} -> novideo/{}",
-                            path.file_name().unwrap_or_default().to_string_lossy(),
-                            dest.file_name().unwrap_or_default().to_string_lossy()
+                            "  已移动：{} -> {}",
+                            relative_label(root, &path),
+                            relative_label(root, &dest)
                         ));
                     }
                     Err(error) => log(format!(
                         "  移动失败：{} -> {error}",
-                        path.display()
+                        relative_label(root, &path)
                     )),
                 }
             }

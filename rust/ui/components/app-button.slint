@@ -5,6 +5,9 @@ export enum ButtonKind {
     secondary,
     ghost,
     danger,
+    success,
+    /// 透明底、主题蓝文字；用于“粘贴”等轻量文字按钮。
+    link,
 }
 
 export component AppButton inherits Rectangle {
@@ -24,8 +27,12 @@ export component AppButton inherits Rectangle {
         ? (touch.has-hover ? Theme.accent-ink : Theme.accent)
         : root.kind == ButtonKind.danger
         ? Theme.danger
+        : root.kind == ButtonKind.success
+        ? Theme.success
         : root.kind == ButtonKind.ghost
         ? (touch.has-hover ? Theme.hover : transparent)
+        : root.kind == ButtonKind.link
+        ? (touch.has-hover ? Theme.accent-soft : transparent)
         : (touch.has-hover ? Theme.hover : Theme.white);
 
     label-text := Text {
@@ -36,10 +43,14 @@ export component AppButton inherits Rectangle {
         font-weight: 500;
         horizontal-alignment: center;
         vertical-alignment: center;
-        color: root.kind == ButtonKind.primary || root.kind == ButtonKind.danger
+        color: root.kind == ButtonKind.primary
+            || root.kind == ButtonKind.danger
+            || root.kind == ButtonKind.success
             ? Theme.white
             : root.kind == ButtonKind.ghost
             ? Theme.text-2
+            : root.kind == ButtonKind.link
+            ? Theme.accent
             : Theme.text;
     }
 

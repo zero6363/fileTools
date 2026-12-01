@@ -158,7 +158,14 @@ pub fn apply(plan: &Plan, mut log: impl FnMut(&str)) -> (usize, usize, Vec<Strin
             continue;
         }
         match fs::rename(&item.old, &item.new) {
-            Ok(()) => success += 1,
+            Ok(()) => {
+                success += 1;
+                log(&format!(
+                    "成功：{} -> {}",
+                    item.old.display(),
+                    item.new.display()
+                ));
+            }
             Err(error) => {
                 failed += 1;
                 let message = format!("失败：{} 原因:{error}", item.old.display());

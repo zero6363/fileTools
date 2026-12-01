@@ -1,0 +1,201 @@
+import { Theme } from "../theme.slint";
+import { ImageItem } from "../models.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// ⑬ 图片压缩：待处理图片表格（图片名 / 路径 / 大小 / 量化质量 / 压缩后 / 节省 / 状态）。
+export component ImagePendingList inherits Rectangle {
+    in property <[ImageItem]> items: [];
+    in property <string> summary: "共 0 张图片";
+    in property <bool> loading: false;
+    in property <string> loading-text: "正在读取图片信息…";
+    in property <int> filter-index: 0;
+
+    callback remove(int);
+    callback clear();
+
+    property <bool> menu-open: false;
+    property <length> menu-x: 0px;
+    property <length> menu-y: 0px;
+
+    min-height: 300px;
+    border-radius: Theme.radius-panel;
+    border-width: 1px;
+    border-color: Theme.line-soft;
+    background: Theme.surface-subtle;
+    clip: true;
+
+    VerticalLayout {
+        padding-top: 4px;
+        padding-bottom: 4px;
+        padding-left: 10px;
+        padding-right: 24px;
+        spacing: 2px;
+
+        HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+            padding-left: 4px;
+            padding-right: 4px;
+
+            Text { width: 150px; text: "图片名"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+            Text { horizontal-stretch: 1; text: "路径"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+            Text { width: 76px; text: "图片大小"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 70px; text: "量化质量"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 88px; text: "压缩后大小"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 70px; text: "节省"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 88px; text: "状态"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 26px; text: ""; }
+        }
+
+        Rectangle { height: 1px; background: Theme.line-soft; }
+
+        if root.loading : HorizontalLayout {
+            height: 30px;
+            spacing: 8px;
+            padding-left: 4px;
+
+            Rectangle { width: 3px; height: 16px; border-radius: 1.5px; background: Theme.accent; }
+            Text {
+                horizontal-stretch: 1;
+                text: root.loading-text;
+                font-size: 14px;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        if !root.loading && root.items.length == 0 : Text {
+            horizontal-stretch: 1;
+            text: "把图片或文件夹拖到这里；支持 jpg / jpeg / png / webp / bmp / tif / tiff。右击列表可清空。";
+            font-size: 14px;
+            color: Theme.faint;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+
+        if root.items.length > 0 : ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: max(self.height, root.items.length * 40px);
+            vertical-scrollbar-policy: as-needed;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+            VerticalLayout {
+                width: parent.width;
+                spacing: 0px;
+
+                for item[index] in root.items : Rectangle {
+                    height: 40px;
+                    vertical-stretch: 0;
+                    if root.filter-index == 0
+                        || (root.filter-index == 7 && item.category == 0)
+                        || (root.filter-index >= 1 && root.filter-index <= 6 && item.category == root.filter-index) : Rectangle {
+                        height: 40px;
+                        background: Math.mod(index, 2) == 0 ? Theme.white : transparent;
+
+                        // 整行区域承接右键：记录鼠标在列表中的位置，菜单跟随右键出现。
+                        row-touch := TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
+                                    root.menu-x = row-touch.absolute-position.x + row-touch.mouse-x - root.absolute-position.x;
+                                    root.menu-y = row-touch.absolute-position.y + row-touch.mouse-y - root.absolute-position.y;
+                                    root.menu-open = true;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            spacing: 8px;
+
+                            Text {
+                                width: 150px;
+                                text: item.name;
+                                font-size: 14px;
+                                color: Theme.text-2;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: item.path;
+                                font-size: 13.5px;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text { width: 76px; text: item.size; font-size: 14px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
+                            Text { width: 70px; text: item.quality; font-size: 14px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
+                            Text { width: 88px; text: item.after-size; font-size: 14px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
+                            Text { width: 70px; text: item.saved; font-size: 14px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
+                            Text { width: 88px; text: item.status; font-size: 14px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+
+                            Rectangle {
+                                width: 26px;
+                                height: parent.height;
+
+                                Text {
+                                    text: "×";
+                                    font-size: 18px;
+                                    color: Theme.faint;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.remove(index); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 点击菜单外任意位置关闭，行为与桌面右键菜单一致。
+    if root.menu-open : TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.menu-open = false; }
+    }
+
+    // 跟随鼠标位置显示的右键菜单；不占布局，浮在表格上方。
+    if root.menu-open : Rectangle {
+        x: Math.max(4px, Math.min(root.menu-x, root.width - 148px));
+        y: Math.max(4px, Math.min(root.menu-y, root.height - 42px));
+        width: 140px;
+        height: 38px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.line-soft;
+        background: Theme.white;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #22000000;
+        drop-shadow-offset-y: 3px;
+
+        Text {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            text: "清空列表";
+            font-size: 14px;
+            color: Theme.danger;
+            vertical-alignment: center;
+        }
+
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.menu-open = false;
+                root.clear();
+            }
+        }
+    }
+}

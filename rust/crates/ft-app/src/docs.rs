@@ -2,7 +2,7 @@
 //!
 //! ⑮：把目录里的图片复制到 `<输出文件夹>/appdata/Image/`，生成 `<源目录名>.md`；
 //!     图片块 `![文件名](appdata/Image/...)`，可按文件夹分 `##` 小节、可附 `> 文件：` 行。
-//! ⑯：把 TXT 按「每行 N 字」折行渲染成 950px 宽的白色 PNG 长图（黑字）。
+//! ⑯：把 TXT 按「每行 N 字」折行渲染成自动宽度的白色 PNG 长图（黑字）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use image::{Rgb, RgbImage};
-use imageproc::drawing::draw_text_mut;
+use imageproc::drawing::{draw_text_mut, text_size};
 
 use crate::fsops;
 
@@ -660,6 +660,65 @@ pub fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
     lines
 }
 
+/// 按实际像素宽度再折一次，处理超长英文单词、超大字号或用户把每行字数调得很大的情况。
+/// 优先在空格、标点和中文字符边界断开；只有找不到合适断点时才硬切。
+fn wrap_text_by_pixels(
+    text: &str,
+    scale: PxScale,
+    font: &FontVec,
+    max_width: u32,
+) -> Vec<String> {
+    let max_width = max_width.max(32);
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    if text_size(scale, font, text).0 <= max_width {
+        return vec![text.to_string()];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let mut end = start + 1;
+        let mut last_break = None;
+        while end <= chars.len() {
+            let candidate: String = chars[start..end].iter().collect();
+            if text_size(scale, font, &candidate).0 > max_width {
+                break;
+            }
+            let ch = chars[end - 1];
+            if ch.is_whitespace() || "，。！？；：、,.!?;:".contains(ch) {
+                last_break = Some(end);
+            }
+            end += 1;
+        }
+        if end > chars.len() {
+            end = chars.len();
+        }
+        if end <= start {
+            end = start + 1;
+        }
+        if end < chars.len() {
+            if let Some(brk) = last_break {
+                // 断点太靠前会让每行过短，保留至少一半容量。
+                if brk > start + (end - start) / 2 {
+                    end = brk;
+                }
+            }
+        }
+        let line: String = chars[start..end].iter().collect();
+        lines.push(line.trim_end().to_string());
+        start = end;
+        while start < chars.len() && chars[start] == '\n' {
+            start += 1;
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
 fn load_font(path: &Path) -> Result<FontVec, String> {
     let data =
         fs::read(path).map_err(|error| format!("字体加载失败 {}：{error}", path.display()))?;
@@ -691,6 +750,10 @@ fn render_txt(
     if text.trim().is_empty() {
         return Err("文件为空".into());
     }
+    let scale = PxScale::from(font_size.max(6.0));
+    let scaled = font.as_scaled(scale);
+    let line_height = (scaled.height() + 6.0).ceil() as u32;
+    let max_canvas_width = 4096u32;
     let mut lines: Vec<String> = Vec::new();
     for manual in text.split('\n') {
         let manual = manual.trim_end_matches('\r');
@@ -698,16 +761,31 @@ fn render_txt(
             lines.push(String::new());
             continue;
         }
-        lines.extend(wrap_text(manual, max_chars));
+        // 先按用户设定的“每行字数”做语义折行，长句优先在标点处断开；
+        // 再按真实像素宽度兜底，避免大字号/英文长单词把画布撑爆。
+        for logical in wrap_text(manual, max_chars.max(1)) {
+            lines.extend(wrap_text_by_pixels(
+                &logical,
+                scale,
+                font,
+                max_canvas_width - 20,
+            ));
+        }
     }
     if lines.is_empty() {
         lines.push(String::new());
     }
-    let scale = PxScale::from(font_size);
-    let scaled = font.as_scaled(scale);
-    let line_height = (scaled.height() + 6.0).ceil() as u32;
-    let height = (lines.len() as u32).saturating_mul(line_height).saturating_add(20);
-    let mut canvas = RgbImage::from_pixel(950, height.max(24), Rgb([255, 255, 255]));
+    // 短句不强行铺满固定宽度；按最长行自动加宽，最小 480px，上限 4096px。
+    let longest = lines
+        .iter()
+        .map(|line| text_size(scale, font, line).0)
+        .max()
+        .unwrap_or(0);
+    let width = (longest.saturating_add(20)).max(480).min(max_canvas_width);
+    let height = (lines.len() as u32)
+        .saturating_mul(line_height)
+        .saturating_add(20);
+    let mut canvas = RgbImage::from_pixel(width, height.max(24), Rgb([255, 255, 255]));
     let mut y = 10i32;
     for line in &lines {
         if !line.is_empty() {
@@ -723,6 +801,7 @@ fn render_txt(
         }
         y += line_height as i32;
     }
+    // 若最长行仍超过画布（理论上已被像素折行兜底），裁掉多余部分而不是写出损坏 PNG。
     canvas
         .save(dest)
         .map_err(|error| format!("保存 PNG 失败：{error}"))
@@ -815,6 +894,80 @@ mod tests {
     fn keeps_blank_lines() {
         let lines = wrap_text("", 10);
         assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn txt2img_auto_width_follows_content() {
+        let dir = temp_dir("txt2img_width");
+        let font = PathBuf::from("C:/Windows/Fonts/simhei.ttf");
+        if !font.is_file() {
+            return;
+        }
+        let long = "这是一行用来测试自动宽度和长句适配的中文".repeat(8);
+        fs::write(dir.join("long.txt"), &long).unwrap();
+        let summary = txt_to_images(
+            Txt2ImgOptions {
+                source: dir.clone(),
+                output: dir.join("out"),
+                font_path: font.clone(),
+                font_size: 16.0,
+                max_chars: 200,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(summary.ok, 1);
+        let long_png = image::open(dir.join("out").join("long.png")).unwrap();
+        assert!(long_png.width() > 950, "width={}", long_png.width());
+        assert!(long_png.width() <= 4096);
+
+        fs::write(dir.join("short.txt"), "短句").unwrap();
+        txt_to_images(
+            Txt2ImgOptions {
+                source: dir.clone(),
+                output: dir.join("out"),
+                font_path: font,
+                font_size: 16.0,
+                max_chars: 50,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let short_png = image::open(dir.join("out").join("short.png")).unwrap();
+        assert!(short_png.width() < long_png.width());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn md_update_appends_new_images_without_duplicates() {
+        let dir = temp_dir("md_append");
+        image::RgbImage::from_pixel(4, 4, Rgb([1, 2, 3]))
+            .save(dir.join("a.png"))
+            .unwrap();
+        let options = MdOptions {
+            source: dir.clone(),
+            folder: "记录".into(),
+            recursive: false,
+            add_folder_name: false,
+            add_file_name: true,
+        };
+        generate_md(options.clone(), &mut |_, _| {}).unwrap();
+        let md_path = dir.join("记录").join(format!(
+            "{}.md",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        let mut md = fs::read_to_string(&md_path).unwrap();
+        md.push_str("\n手写备注\n");
+        fs::write(&md_path, md).unwrap();
+        image::RgbImage::from_pixel(4, 4, Rgb([4, 5, 6]))
+            .save(dir.join("b.png"))
+            .unwrap();
+        generate_md(options, &mut |_, _| {}).unwrap();
+        let updated = fs::read_to_string(&md_path).unwrap();
+        assert!(updated.contains("手写备注"));
+        assert_eq!(updated.matches("![a.png]").count(), 1);
+        assert_eq!(updated.matches("![b.png]").count(), 1);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -941,7 +1094,7 @@ mod tests {
         let png = dir.join("out").join("a.png");
         assert!(png.is_file());
         let image = image::open(&png).unwrap();
-        assert_eq!(image.width(), 950);
+        assert!(image.width() >= 480, "width={}", image.width());
         let _ = fs::remove_dir_all(dir);
     }
 }

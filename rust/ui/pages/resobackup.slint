@@ -1,0 +1,293 @@
+import { Theme } from "../theme.slint";
+import { LogLine } from "../models.slint";
+import { PageHeader } from "../components/page-header.slint";
+import { PathRow } from "../components/path-row.slint";
+import { TextField } from "../components/text-field.slint";
+import { NumberField } from "../components/number-field.slint";
+import { Checkbox } from "../components/checkbox.slint";
+import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { LogPanel } from "../components/log-panel.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// ⑳ ReSoBackup：备份 / 恢复分成两组，与 Python/Tk 版布局一致。
+export component ResoBackupPage inherits Rectangle {
+    in-out property <string> backup-source: "";
+    in-out property <string> backup-output: "";
+    in-out property <string> restore-source: "";
+    in-out property <string> restore-output: "";
+    in-out property <int> shares: 8;
+    in-out property <int> threshold: 5;
+    in-out property <string> password: "";
+    in-out property <string> restore-password: "";
+    in-out property <bool> encrypt: false;
+    in-out property <bool> encrypt-filename: false;
+    in-out property <[LogLine]> logs: [];
+    in-out property <string> status-note: "";
+    in-out property <bool> running: false;
+    in-out property <bool> log-expanded: false;
+
+    callback browse-backup-source();
+    callback paste-backup-source();
+    callback paste-backup-output();
+    callback browse-backup-output();
+    callback browse-restore-source();
+    callback paste-restore-source();
+    callback paste-restore-output();
+    callback browse-restore-output();
+    callback start-backup();
+    callback start-restore();
+    callback log-clear();
+    callback log-copy();
+
+    property <int> parity: max(0, root.shares - root.threshold);
+    property <float> expansion: Math.round(root.shares * 100.0 / max(1, root.threshold)) / 100.0;
+    property <string> warning-text: root.threshold > root.shares
+        ? "恢复阈值不能大于分片数"
+        : root.threshold < 1
+        ? "恢复阈值至少为 1"
+        : root.shares < 3
+        ? "分片数至少为 3"
+        : "冗余 \{root.parity} 份（可丢失 \{root.parity} 份），存储膨胀约 \{root.expansion}x"
+            + (root.parity == 0 ? " · 没有冗余，任意一片损坏都无法恢复" : "");
+
+    background: Theme.white;
+
+    ScrollView {
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: max(body.preferred-height, self.height);
+        vertical-scrollbar-policy: as-needed;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+        body := VerticalLayout {
+            width: parent.width;
+            padding-top: Theme.page-pad-top;
+            padding-bottom: 14px;
+            padding-left: Theme.page-pad-x;
+            padding-right: Theme.page-pad-x;
+            spacing: 0;
+
+            PageHeader {
+                title: "⑳ ReSoBackup备份";
+                description: "把文件切成 N 份，任意 K 份即可恢复；可选 AES-256 加密与隐藏文件名。";
+            }
+
+            Rectangle { height: 6px; background: transparent; }
+
+            // ---------------- 备份 ----------------
+            Rectangle {
+                height: 306px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.line-soft;
+                background: Theme.white;
+
+                backup-card := VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+
+                    Text { text: "备份"; font-size: 16px; font-weight: 600; color: Theme.text; height: 24px; }
+
+                    // 源文件
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 10px;
+
+                        Text { width: 108px; text: "源文件："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
+                        PathRow {
+                            text <=> root.backup-source;
+                            field-width: 480px;
+                            page: 19;
+                            field: 0;
+                            folder-drop: false;
+                            file-drop: true;
+                            placeholder: "选择要备份的文件";
+                            browse => { root.browse-backup-source(); }
+                            paste => { root.paste-backup-source(); }
+                        }
+                    }
+
+                    // 分片 / 阈值
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 8px;
+
+                        Text { width: 108px; text: "分片/阈值："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
+                        NumberField {
+                            width: 132px;
+                            value <=> root.shares;
+                            minimum: 3;
+                            maximum: 128;
+                            step: 1;
+                        }
+                        Text { width: 60px; text: "份，任意"; font-size: 15px; color: Theme.text-2; vertical-alignment: center; }
+                        NumberField {
+                            width: 132px;
+                            value <=> root.threshold;
+                            minimum: 1;
+                            maximum: root.shares;
+                            step: 1;
+                        }
+                        Text { width: 70px; text: "份可恢复"; font-size: 15px; color: Theme.text-2; vertical-alignment: center; }
+                    }
+
+                    // 加密
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 10px;
+                        padding-left: 118px;
+
+                        Checkbox { label: "加密（AES-256-GCM）"; checked <=> root.encrypt; }
+                        Text { width: 42px; text: "密码："; font-size: 15px; color: Theme.text-2; vertical-alignment: center; }
+                        TextField {
+                            width: 220px;
+                            text <=> root.password;
+                            mask: true;
+                            placeholder: "加密密码";
+                        }
+                        Checkbox { label: "加密文件名"; checked <=> root.encrypt-filename; enabled: root.encrypt; }
+                    }
+
+                    // 输出目录
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 10px;
+
+                        Text { width: 108px; text: "输出目录："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
+                        PathRow {
+                            text <=> root.backup-output;
+                            field-width: 480px;
+                            page: 19;
+                            field: 1;
+                            placeholder: "留空 = 源文件目录";
+                            browse => { root.browse-backup-output(); }
+                            paste => { root.paste-backup-output(); }
+                        }
+                    }
+
+                    Text {
+                        height: 22px;
+                        text: root.warning-text;
+                        font-size: 14.5px;
+                        color: root.warning-text == "" ? Theme.muted : Theme.warning;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        height: 36px;
+                        padding-left: 118px;
+
+                        AppButton {
+                            label: "开始备份";
+                            kind: ButtonKind.primary;
+                            enabled: !root.running;
+                            clicked => { root.start-backup(); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 10px; background: transparent; }
+
+            // ---------------- 恢复 ----------------
+            Rectangle {
+                height: 224px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.line-soft;
+                background: Theme.white;
+
+                restore-card := VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+
+                    Text { text: "恢复"; font-size: 16px; font-weight: 600; color: Theme.text; height: 24px; }
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 10px;
+
+                        Text { width: 108px; text: "分片/元数据："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
+                        PathRow {
+                            text <=> root.restore-source;
+                            field-width: 480px;
+                            page: 19;
+                            field: 2;
+                            folder-drop: false;
+                            file-drop: true;
+                            placeholder: "选择 .rsmeta 或 .rs001";
+                            browse => { root.browse-restore-source(); }
+                            paste => { root.paste-restore-source(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 10px;
+
+                        Text { width: 42px; text: "密码："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
+                        TextField {
+                            width: 220px;
+                            text <=> root.restore-password;
+                            mask: true;
+                            placeholder: "加密备份必填";
+                        }
+                        Text { text: "仅加密备份需要"; font-size: 14px; color: Theme.muted; vertical-alignment: center; }
+                    }
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 10px;
+
+                        Text { width: 108px; text: "输出目录："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
+                        PathRow {
+                            text <=> root.restore-output;
+                            field-width: 480px;
+                            page: 19;
+                            field: 3;
+                            placeholder: "留空 = 分片目录\\rebuild";
+                            browse => { root.browse-restore-output(); }
+                            paste => { root.paste-restore-output(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 36px;
+                        padding-left: 118px;
+
+                        AppButton {
+                            label: "开始恢复";
+                            kind: ButtonKind.success;
+                            enabled: !root.running;
+                            clicked => { root.start-restore(); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 12px; background: transparent; }
+
+            LogPanel {
+                height: root.log-expanded ? 150px : 48px;
+                lines: root.logs;
+                clear => { root.log-clear(); }
+                copy => { root.log-copy(); }
+                empty-text: "尚无日志。填写参数后点击「开始备份」或「开始恢复」。";
+                collapsible: true;
+                expanded <=> root.log-expanded;
+            }
+
+            Rectangle { height: 4px; background: transparent; }
+
+            Text {
+                height: 22px;
+                text: root.status-note;
+                font-size: 14.5px;
+                color: Theme.faint;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

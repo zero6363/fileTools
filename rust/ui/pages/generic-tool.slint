@@ -1,17 +1,22 @@
 import { Theme } from "../theme.slint";
-import { LogLine } from "../models.slint";
+import { LogLine, VideoItem, ImageItem } from "../models.slint";
 import { PageHeader } from "../components/page-header.slint";
 import { PathRow } from "../components/path-row.slint";
 import { TextField } from "../components/text-field.slint";
+import { EditableCombo } from "../components/editable-combo.slint";
 import { NumberField } from "../components/number-field.slint";
 import { Checkbox } from "../components/checkbox.slint";
 import { SelectField } from "../components/select-field.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
 import { LogPanel } from "../components/log-panel.slint";
+import { VideoPendingList } from "../components/video-pending-list.slint";
+import { ImagePendingList } from "../components/image-pending-list.slint";
+import { ScrollView } from "std-widgets.slint";
 
 export component GenericToolPage inherits Rectangle {
     in property <string> page-title: "";
     in property <string> page-description: "";
+    in property <int> page-index: -1;
     in property <string> tip: "";
     in property <string> source-label: "源目录：";
     in property <string> output-label: "";
@@ -20,17 +25,52 @@ export component GenericToolPage inherits Rectangle {
     in property <string> number-label: "";
     in property <string> select-label: "";
     in property <[string]> select-options: [];
+    /// 文本框可同时作为“可编辑下拉”使用；空数组表示普通文本框。
+    in property <[string]> text-combo-options: [];
+    in property <[string]> text2-combo-options: [];
+    in property <length> text-field-width: 480px;
+    in property <length> text2-field-width: 480px;
+    /// 第二参数使用数字步进器（TXT 转图片的“每行字数”）。
+    in property <bool> text2-number: false;
+    in property <int> text2-number-minimum: 1;
+    in property <int> text2-number-maximum: 100000;
+    in property <int> text2-number-step: 1;
     in property <string> start-label: "开始处理";
     in property <string> check1-label: "";
     in property <string> check2-label: "";
     in property <string> check3-label: "";
     in property <string> check4-label: "";
     in property <string> check5-label: "";
+    /// 数字参数是否放到下拉框下面（音轨提取：线程数在容器下方）。
+    in property <bool> number-below-select: false;
+    /// 仅部分页面显示处理进度条。
+    in property <bool> show-progress: false;
+    in property <int> progress: 0;
+    in property <string> progress-text: "0%";
+    in property <string> output-placeholder: "选择或粘贴输出路径";
+
+    /// ⑧ 视频压制：显示待处理视频列表并接收拖入。
+    in property <bool> drop-list-enabled: false;
+    in property <[VideoItem]> video-items: [];
+    in property <string> video-summary: "共 0 个视频（只收视频文件）";
+    in property <bool> video-loading: false;
+    in property <string> video-loading-text: "正在读取…";
+    /// ⑬ 图片压缩：图片待处理列表
+    in property <bool> image-list-enabled: false;
+    in property <[ImageItem]> image-items: [];
+    in property <string> image-summary: "共 0 张图片";
+    in property <bool> image-loading: false;
+    in property <string> image-loading-text: "正在读取图片信息…";
+    /// 日志面板是否可收起（所有页面统一可收起且默认折叠）。
+    in property <bool> log-collapsible: true;
+
+    in-out property <bool> log-expanded: false;
 
     in-out property <string> source-text: "";
     in-out property <string> output-text: "";
     in-out property <string> text-value: "";
     in-out property <string> text2-value: "";
+    in-out property <int> number2-value: 50;
     in-out property <int> number-value: 0;
     in-out property <int> select-index: 0;
     in-out property <bool> check1: false;
@@ -45,13 +85,33 @@ export component GenericToolPage inherits Rectangle {
     callback browse-source();
     callback browse-output();
     callback paste-source();
+    callback paste-output();
+    callback text-edited(string);
+    callback text2-edited(string);
     callback start();
+    callback video-remove(int);
+    callback video-clear();
+    callback image-add-files();
+    callback image-add-folder();
+    callback image-remove(int);
+    callback image-clear();
+    callback files-dropped([string]);
+    pure callback dropped-files(data-transfer) -> [string];
+    callback log-clear();
+    callback log-copy();
 
     background: Theme.white;
 
-    VerticalLayout {
+    ScrollView {
         width: parent.width;
         height: parent.height;
+        content-width: self.width;
+        content-height: max(page-body.preferred-height, self.height);
+        vertical-scrollbar-policy: as-needed;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+        page-body := VerticalLayout {
+        width: parent.width;
         padding-top: Theme.page-pad-top;
         padding-bottom: 14px;
         padding-left: Theme.page-pad-x;
@@ -95,6 +155,8 @@ export component GenericToolPage inherits Rectangle {
 
                 PathRow {
                     text <=> root.source-text;
+                    page: root.page-index;
+                    field: 0;
                     placeholder: "选择或粘贴路径";
                     browse-label: "浏览...";
                     browse => {
@@ -103,6 +165,59 @@ export component GenericToolPage inherits Rectangle {
                     paste => {
                         root.paste-source();
                     }
+                }
+            }
+
+            if root.image-list-enabled : HorizontalLayout {
+                height: 32px;
+                spacing: 8px;
+                padding-left: Theme.label-column + 12px;
+
+                AppButton { label: "添加图片"; kind: ButtonKind.secondary; enabled: !root.running && !root.image-loading; clicked => { root.image-add-files(); } }
+                AppButton { label: "添加文件夹"; kind: ButtonKind.secondary; enabled: !root.running && !root.image-loading; clicked => { root.image-add-folder(); } }
+                AppButton {
+                    label: "清空列表";
+                    kind: ButtonKind.ghost;
+                    enabled: !root.running && !root.image-loading && root.image-items.length > 0;
+                    clicked => { root.image-clear(); }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.image-summary;
+                    font-size: 14px;
+                    color: Theme.faint;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            if root.image-list-enabled : Rectangle {
+                height: 300px;
+
+                ImagePendingList {
+                    width: parent.width;
+                    height: parent.height;
+                    items: root.image-items;
+                    summary: root.image-summary;
+                    loading: root.image-loading;
+                    loading-text: root.image-loading-text;
+                    remove(index) => { root.image-remove(index); }
+                    clear => { root.image-clear(); }
+                }
+            }
+
+            if root.drop-list-enabled && !root.image-list-enabled : VideoPendingList {
+                width: parent.width;
+                items: root.video-items;
+                summary: root.video-summary;
+                loading: root.video-loading;
+                loading-text: root.video-loading-text;
+                remove(index) => {
+                    root.video-remove(index);
+                }
+                clear => {
+                    root.video-clear();
                 }
             }
 
@@ -120,13 +235,15 @@ export component GenericToolPage inherits Rectangle {
 
                 PathRow {
                     text <=> root.output-text;
-                    placeholder: "选择或粘贴输出路径";
+                    page: root.page-index;
+                    field: 1;
+                    placeholder: root.output-placeholder;
                     browse-label: "浏览...";
                     browse => {
                         root.browse-output();
                     }
                     paste => {
-                        root.paste-source();
+                        root.paste-output();
                     }
                 }
             }
@@ -143,14 +260,24 @@ export component GenericToolPage inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                TextField {
-                    width: 260px;
+                if root.text-combo-options.length > 0 : EditableCombo {
+                    width: root.text-field-width;
+                    text <=> root.text-value;
+                    options: root.text-combo-options;
+                    placeholder: "填写或选择";
+                    edited(value) => { root.text-edited(value); }
+                }
+
+                if root.text-combo-options.length == 0 : TextField {
+                    width: root.text-field-width;
                     text <=> root.text-value;
                     placeholder: "填写参数";
+                    show-start: true;
+                    edited(value) => { root.text-edited(value); }
                 }
             }
 
-            if root.number-label != "" : HorizontalLayout {
+            if root.number-label != "" && !root.number-below-select : HorizontalLayout {
                 height: 32px;
                 spacing: 12px;
 
@@ -163,7 +290,7 @@ export component GenericToolPage inherits Rectangle {
                 }
 
                 NumberField {
-                    width: 150px;
+                    width: 140px;
                     value <=> root.number-value;
                     minimum: 0;
                     maximum: 1000000;
@@ -183,10 +310,28 @@ export component GenericToolPage inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                TextField {
-                    width: 260px;
+                if root.text2-number : NumberField {
+                    width: 140px;
+                    value <=> root.number2-value;
+                    minimum: root.text2-number-minimum;
+                    maximum: root.text2-number-maximum;
+                    step: root.text2-number-step;
+                }
+
+                if !root.text2-number && root.text2-combo-options.length > 0 : EditableCombo {
+                    width: root.text2-field-width;
+                    text <=> root.text2-value;
+                    options: root.text2-combo-options;
+                    placeholder: "填写或选择";
+                    edited(value) => { root.text2-edited(value); }
+                }
+
+                if !root.text2-number && root.text2-combo-options.length == 0 : TextField {
+                    width: root.text2-field-width;
                     text <=> root.text2-value;
                     placeholder: "填写参数";
+                    show-start: true;
+                    edited(value) => { root.text2-edited(value); }
                 }
             }
 
@@ -206,6 +351,27 @@ export component GenericToolPage inherits Rectangle {
                     width: 260px;
                     options: root.select-options;
                     current-index <=> root.select-index;
+                }
+            }
+
+            if root.number-label != "" && root.number-below-select : HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: root.number-label;
+                    font-size: 15.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                NumberField {
+                    width: 140px;
+                    value <=> root.number-value;
+                    minimum: 0;
+                    maximum: 1000000;
+                    step: 1;
                 }
             }
 
@@ -255,10 +421,39 @@ export component GenericToolPage inherits Rectangle {
                 AppButton {
                     label: root.start-label;
                     kind: ButtonKind.primary;
-                    enabled: !root.running;
+                    enabled: !root.running && !root.video-loading;
                     clicked => {
                         root.start();
                     }
+                }
+            }
+
+            if root.show-progress : HorizontalLayout {
+                height: 24px;
+                spacing: 10px;
+                padding-left: Theme.label-column + 12px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.line-soft;
+
+                    Rectangle {
+                        width: parent.width * root.progress / 100;
+                        height: parent.height;
+                        border-radius: 4px;
+                        background: Theme.accent;
+                    }
+                }
+
+                Text {
+                    width: 90px;
+                    text: root.progress-text;
+                    font-size: 14px;
+                    color: Theme.muted;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
                 }
             }
         }
@@ -270,8 +465,13 @@ export component GenericToolPage inherits Rectangle {
 
         LogPanel {
             vertical-stretch: 1;
+            max-height: root.log-collapsible && !root.log-expanded ? 48px : 100000px;
             lines: root.logs;
+            clear => { root.log-clear(); }
+            copy => { root.log-copy(); }
             empty-text: "尚无日志。选择路径并设置参数后点击“开始”。";
+            collapsible: root.log-collapsible;
+            expanded <=> root.log-expanded;
         }
 
         Text {
@@ -282,5 +482,7 @@ export component GenericToolPage inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
+    }
+
     }
 }

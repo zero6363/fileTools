@@ -1,0 +1,191 @@
+import { Theme } from "../theme.slint";
+import { ImageItem, LogLine } from "../models.slint";
+import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { ImagePendingList } from "../components/image-pending-list.slint";
+import { LogPanel } from "../components/log-panel.slint";
+import { PageHeader } from "../components/page-header.slint";
+import { ImageCompressOptions } from "image-compress-options.slint";
+
+/// ⑬ 图片压缩：只通过列表工作，不再填“图片目录”。
+export component ImageCompressPage inherits Rectangle {
+    in-out property <[ImageItem]> items: [];
+    in-out property <string> summary: "共 0 张图片";
+    in-out property <bool> loading: false;
+    in-out property <string> loading-text: "正在读取图片信息…";
+    in-out property <[LogLine]> logs: [];
+    in-out property <string> status-note: "";
+    in-out property <bool> running: false;
+    in-out property <bool> log-expanded: false;
+    in-out property <string> stat-text: "全部 0 张 · 已处理 0 · 未处理 0";
+    in-out property <int> stat-all: 0;
+    in-out property <int> stat-success: 0;
+    in-out property <int> stat-bigger: 0;
+    in-out property <int> stat-passed: 0;
+    in-out property <int> stat-animated: 0;
+    in-out property <int> stat-readonly: 0;
+    in-out property <int> stat-failed: 0;
+    in-out property <int> stat-pending: 0;
+    property <int> filter-index: 0;
+    in-out property <int> progress: 0;
+    in-out property <string> progress-text: "0%";
+
+    // 操作选项
+    in-out property <bool> options-open: false;
+    in-out property <int> save-mode: 0;
+    in-out property <string> output-dir: "";
+    in-out property <bool> enable-compress: true;
+    in-out property <bool> keep-exif: true;
+    in-out property <int> encoder: 0;
+    in-out property <bool> collect-failed: false;
+    in-out property <string> fail-dir: "dist";
+    in-out property <int> out-format: 1;
+    in-out property <float> quality: 100.0;
+    in-out property <bool> multithread: true;
+    in-out property <bool> remember: true;
+    in-out property <bool> force: false;
+    in-out property <bool> enable-log: false;
+
+    callback add-files();
+    callback add-folder();
+    callback open-options();
+    callback close-options();
+    callback confirm-options();
+    callback clear-list();
+    callback remove(int);
+    callback start();
+    callback browse-output();
+    callback paste-output();
+    callback paste-fail-dir();
+    callback log-clear();
+    callback log-copy();
+
+    background: Theme.white;
+
+    VerticalLayout {
+        padding-top: Theme.page-pad-top;
+        padding-bottom: 12px;
+        padding-left: Theme.page-pad-x;
+        padding-right: Theme.page-pad-x;
+        spacing: 0;
+
+        PageHeader {
+            title: "图片压缩";
+            description: "把图片或文件夹拖进列表；文件夹会自动遍历子文件夹。";
+        }
+
+        Text {
+            height: 30px;
+            text: "支持 jpg / jpeg / png / webp / bmp / tif / tiff；动图（WebP、TIFF 等）会自动识别并跳过。参数在「操作选项」里设置。";
+            font-size: 14.5px;
+            color: Theme.muted;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+
+        Rectangle { height: 8px; background: transparent; }
+
+        HorizontalLayout {
+            height: 40px;
+            spacing: 8px;
+
+            AppButton { label: "添加图片"; kind: ButtonKind.secondary; enabled: !root.running && !root.loading; clicked => { root.add-files(); } }
+            AppButton { label: "添加文件夹"; kind: ButtonKind.secondary; enabled: !root.running && !root.loading; clicked => { root.add-folder(); } }
+            AppButton { label: "操作选项"; kind: ButtonKind.secondary; enabled: !root.running; clicked => { root.open-options(); } }
+            AppButton { label: "清空列表"; kind: ButtonKind.ghost; enabled: !root.running && !root.loading; clicked => { root.clear-list(); } }
+            AppButton { width: 100px; label: "一键压缩"; kind: ButtonKind.primary; enabled: !root.running && !root.loading && root.items.length > 0; clicked => { root.start(); } }
+
+            Rectangle {
+                width: 150px;
+                height: 8px;
+                y: 16px;
+                border-radius: 4px;
+                background: Theme.line-soft;
+                clip: true;
+
+                Rectangle {
+                    x: 0;
+                    width: parent.width * root.progress / 100;
+                    height: parent.height;
+                    border-radius: 4px;
+                    background: Theme.accent;
+                }
+            }
+            Text { width: 64px; text: root.progress-text; font-size: 13px; color: Theme.muted; horizontal-alignment: right; vertical-alignment: center; }
+
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+        }
+
+        Rectangle { height: 6px; background: transparent; }
+
+        ImagePendingList {
+            vertical-stretch: 1;
+            items: root.items;
+            summary: root.summary;
+            loading: root.loading;
+            loading-text: root.loading-text;
+            filter-index: root.filter-index;
+            remove(index) => { root.remove(index); }
+            clear => { root.clear-list(); }
+        }
+
+        HorizontalLayout {
+            height: 30px;
+            spacing: 12px;
+            padding-top: 4px;
+
+            Text { text: root.stat-text; font-size: 14.5px; color: Theme.text-2; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            Text { text: "已处理的图片不会再参与下一轮压缩；增删图片后统计会同步更新。"; font-size: 13px; color: Theme.faint; vertical-alignment: center; }
+        }
+
+        // 底部结果筛选：与 Python 版一致，全量列表压缩，筛选只改变显示。
+        HorizontalLayout {
+            height: 32px;
+            spacing: 6px;
+            padding-top: 2px;
+            alignment: LayoutAlignment.start;
+
+            Text { width: 44px; text: "筛选："; font-size: 14.5px; color: Theme.text-2; vertical-alignment: center; }
+            AppButton { label: "全部 \{root.stat-all}"; compact: true; kind: root.filter-index == 0 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 0; } }
+            AppButton { label: "压缩成功 \{root.stat-success}"; compact: true; kind: root.filter-index == 1 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 1; } }
+            AppButton { label: "变大 \{root.stat-bigger}"; compact: true; kind: root.filter-index == 2 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 2; } }
+            AppButton { label: "通过 \{root.stat-passed}"; compact: true; kind: root.filter-index == 3 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 3; } }
+            AppButton { label: "动图 \{root.stat-animated}"; compact: true; kind: root.filter-index == 4 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 4; } }
+            AppButton { label: "只读 \{root.stat-readonly}"; compact: true; kind: root.filter-index == 5 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 5; } }
+            AppButton { label: "失败 \{root.stat-failed}"; compact: true; kind: root.filter-index == 6 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 6; } }
+            AppButton { label: "未处理 \{root.stat-pending}"; compact: true; kind: root.filter-index == 7 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 7; } }
+        }
+
+        LogPanel {
+            height: root.log-expanded ? 190px : 48px;
+            lines: root.logs;
+            clear => { root.log-clear(); }
+            copy => { root.log-copy(); }
+            empty-text: "尚无日志。添加图片后点击「一键压缩」。";
+            collapsible: true;
+            expanded <=> root.log-expanded;
+        }
+    }
+
+    ImageCompressOptions {
+        open: root.options-open;
+        save-mode <=> root.save-mode;
+        output-dir <=> root.output-dir;
+        enable-compress <=> root.enable-compress;
+        keep-exif <=> root.keep-exif;
+        encoder <=> root.encoder;
+        collect-failed <=> root.collect-failed;
+        fail-dir <=> root.fail-dir;
+        out-format <=> root.out-format;
+        quality <=> root.quality;
+        multithread <=> root.multithread;
+        remember <=> root.remember;
+        force <=> root.force;
+        enable-log <=> root.enable-log;
+        close => { root.close-options(); }
+        confirm => { root.confirm-options(); }
+        browse-output => { root.browse-output(); }
+        paste-output => { root.paste-output(); }
+        paste-fail-dir => { root.paste-fail-dir(); }
+    }
+}

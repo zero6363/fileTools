@@ -12,9 +12,11 @@
 //! 说明：Rust 版暂不做字幕硬烧与杜比视界元数据写回（Python 版有），
 //! 其余参数与命名保持一致。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, mpsc};
+use std::thread;
 
 use crate::ffmpeg;
 use crate::fsops;
@@ -34,6 +36,16 @@ impl Mode {
             1 => Mode::P640,
             2 => Mode::Hd,
             _ => Mode::Custom,
+        }
+    }
+
+    /// ⑧ 新界面顺序：640p / 高清 / 自定义 / 极速转封装。
+    pub fn from_ui(index: i64) -> Self {
+        match index {
+            0 => Mode::P640,
+            1 => Mode::Hd,
+            2 => Mode::Custom,
+            _ => Mode::Remux,
         }
     }
 
@@ -57,11 +69,23 @@ pub struct Options {
     pub codec_index: i64,
     /// 自定义质量（CRF/CQ）
     pub quality: i64,
-    /// 完成后把源文件归档到 success/（默认 true）
-    pub archive_source: bool,
+    /// 自定义 preset（按编码器取 p1…/veryfast…/数字）
+    pub preset: String,
+    /// 并发任务数（1–16）
+    pub concurrency: usize,
+    /// 保留杜比视界 RPU（强制 libx265，较慢）
+    pub keep_dv: bool,
+    /// 完成后把成功源文件移到 success/
+    pub move_success: bool,
+    /// 完成后把失败源文件移到 error/
+    pub move_error: bool,
+    /// 成品比源大时把源与成品移到 oversize/
+    pub move_grown: bool,
     pub recursive: bool,
     /// 硬烧字幕（内嵌文字轨优先，没有再用同名外挂字幕）
     pub burn_subtitles: bool,
+    /// 显示 ffmpeg 控制台窗口
+    pub show_console: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -72,10 +96,35 @@ pub struct Summary {
     pub grown: usize,
 }
 
+/// ⑧ 单个文件的进度事件（总进度由调用方按文件平均）。
+#[derive(Debug, Clone)]
+pub struct ProgressUpdate {
+    pub path: PathBuf,
+    pub percent: u8,
+    pub status: String,
+    pub overall: u8,
+    pub done: usize,
+    pub total: usize,
+}
+
+enum WorkerEvent {
+    Log(String, u8),
+    Progress {
+        path: PathBuf,
+        percent: u8,
+        speed: String,
+    },
+    Final {
+        path: PathBuf,
+        status: String,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 struct MediaInfo {
     width: u32,
     height: u32,
+    duration: f64,
     rotation: i64,
     audio_codecs: Vec<String>,
     subs: Vec<SubTrack>,
@@ -84,6 +133,22 @@ struct MediaInfo {
     /// 位深（8 / 10 …）与色度（420 / 422 / 444）
     bit_depth: u32,
     chroma: u32,
+    /// HDR / 色彩标签（杜比视界源通常为 bt2020 + smpte2084）
+    hdr: bool,
+    color_primaries: String,
+    color_trc: String,
+    color_space: String,
+}
+
+/// ⑧ 列表里展示的视频信息（一次 ffprobe JSON 读取）。
+#[derive(Debug, Clone, Default)]
+pub struct VideoMeta {
+    pub duration: f64,
+    pub duration_text: String,
+    pub resolution: String,
+    pub fps_text: String,
+    pub codec_text: String,
+    pub subtitle_text: String,
 }
 
 fn even(value: f64) -> u32 {
@@ -167,6 +232,130 @@ fn detect_encoders(ffmpeg_path: &Path) -> HashMap<&'static str, String> {
     }
     result
 }
+
+/// ⑧ 界面需要的编码器信息（启动时后台探测一次）。
+#[derive(Debug, Clone, Default)]
+pub struct EncoderSet {
+    pub av1: Option<String>,
+    pub hevc: Option<String>,
+    /// libx265 是否支持 -dolbyvision（旧版 x265 不支持）
+    pub libx265_dolby: bool,
+}
+
+impl EncoderSet {
+    pub fn for_codec(&self, codec_index: i64) -> Option<String> {
+        if codec_index == 1 {
+            self.av1.clone()
+        } else {
+            self.hevc.clone()
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "编码器：AV1 → {}；H.265（HEVC）→ {}",
+            encoder_label(self.av1.as_deref()),
+            encoder_label(self.hevc.as_deref())
+        )
+    }
+}
+
+pub fn detect_for_ui(ffmpeg_path: &Path) -> EncoderSet {
+    let found = detect_encoders(ffmpeg_path);
+    let libx265_dolby = supports_libx265_dolby(ffmpeg_path);
+    EncoderSet {
+        av1: found.get("av1").cloned(),
+        hevc: found.get("hevc").cloned(),
+        libx265_dolby,
+    }
+}
+
+fn supports_libx265_dolby(ffmpeg_path: &Path) -> bool {
+    let args: Vec<String> = ["-hide_banner", "-h", "encoder=libx265"]
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+    matches!(ffmpeg::run(ffmpeg_path, &args), Ok((_, text)) if text.contains("-dolbyvision"))
+}
+
+pub fn encoder_label(encoder: Option<&str>) -> String {
+    let Some(encoder) = encoder else {
+        return "无".to_string();
+    };
+    if encoder.ends_with("_nvenc") {
+        format!("NVENC（{encoder}）")
+    } else if encoder.ends_with("_qsv") {
+        format!("QSV（{encoder}）")
+    } else {
+        format!("软件（{encoder}）")
+    }
+}
+
+pub fn is_hardware(encoder: &str) -> bool {
+    encoder.ends_with("_nvenc") || encoder.ends_with("_qsv")
+}
+
+/// 按编码器给 preset 下拉选项；与 Python 版一致。
+pub fn preset_values(encoder: Option<&str>) -> Vec<String> {
+    let Some(encoder) = encoder else {
+        return vec!["无".to_string()];
+    };
+    let values: Vec<String> = if encoder.ends_with("_nvenc") {
+        (1..=7).map(|index| format!("p{index}")).collect()
+    } else if encoder.ends_with("_qsv") {
+        ["veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect()
+    } else if encoder == "libsvtav1" {
+        (0..14).map(|index| index.to_string()).collect()
+    } else if encoder == "libaom-av1" {
+        (0..9).map(|index| index.to_string()).collect()
+    } else if encoder == "librav1e" {
+        (0..11).step_by(2).map(|index| index.to_string()).collect()
+    } else {
+        ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect()
+    };
+    values
+}
+
+pub fn default_preset(encoder: Option<&str>, codec_index: i64) -> String {
+    let Some(encoder) = encoder else {
+        return "无".to_string();
+    };
+    if encoder.ends_with("_nvenc") {
+        if codec_index == 1 { "p1".to_string() } else { "p4".to_string() }
+    } else if encoder.ends_with("_qsv") {
+        "medium".to_string()
+    } else if encoder == "libsvtav1" {
+        "8".to_string()
+    } else if encoder == "libaom-av1" {
+        "6".to_string()
+    } else if encoder == "librav1e" {
+        "8".to_string()
+    } else {
+        "medium".to_string()
+    }
+}
+
+pub fn best_preset(encoder: Option<&str>) -> String {
+    let Some(encoder) = encoder else {
+        return "无".to_string();
+    };
+    if encoder.ends_with("_nvenc") {
+        "p7".to_string()
+    } else if encoder.ends_with("_qsv") {
+        "veryslow".to_string()
+    } else if matches!(encoder, "libsvtav1" | "libaom-av1" | "librav1e") {
+        "0".to_string()
+    } else {
+        "veryslow".to_string()
+    }
+}
+
 
 const TEXT_SUB_CODECS: &[&str] = &[
     "subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text", "microdvd", "subviewer",
@@ -649,12 +838,20 @@ fn dv_vbv_kbps(width: u32, height: u32) -> i64 {
 
 fn probe_media(probe: &Path, path: &Path) -> MediaInfo {
     let mut info = MediaInfo::default();
-    if let Some(text) = ffmpeg::probe_fields(probe, path, "stream=width,height:stream_tags=rotate", Some("v:0")) {
+    if let Some(text) = ffmpeg::probe_fields(
+        probe,
+        path,
+        "format=duration:stream=width,height:stream_tags=rotate",
+        Some("v:0"),
+    ) {
         if let Some(value) = ffmpeg::field_value(&text, "width") {
             info.width = value.parse().unwrap_or(0);
         }
         if let Some(value) = ffmpeg::field_value(&text, "height") {
             info.height = value.parse().unwrap_or(0);
+        }
+        if let Some(value) = ffmpeg::field_value(&text, "duration") {
+            info.duration = value.parse().unwrap_or(0.0);
         }
         if let Some(value) = ffmpeg::field_value(&text, "rotate") {
             info.rotation = value.parse::<f64>().unwrap_or(0.0).round() as i64;
@@ -687,12 +884,168 @@ fn probe_media(probe: &Path, path: &Path) -> MediaInfo {
             info.bit_depth = depth;
         }
     }
+    if let Some(text) = ffmpeg::probe_fields(
+        probe,
+        path,
+        "stream=color_primaries,color_transfer,color_space",
+        Some("v:0"),
+    ) {
+        info.color_primaries = ffmpeg::field_value(&text, "color_primaries")
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        info.color_trc = ffmpeg::field_value(&text, "color_transfer")
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        info.color_space = ffmpeg::field_value(&text, "color_space")
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        info.hdr = info.color_primaries == "bt2020"
+            || matches!(info.color_trc.as_str(), "smpte2084" | "arib-std-b67");
+    }
     info
+}
+
+fn duration_label(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+fn fps_label(value: f64) -> String {
+    if value <= 0.0 {
+        return "—".to_string();
+    }
+    if (value - value.round()).abs() < 0.05 {
+        format!("{:.0}", value)
+    } else {
+        format!("{:.2}", value)
+    }
+}
+
+fn parse_fps(value: Option<&serde_json::Value>) -> f64 {
+    let Some(text) = value.and_then(|item| item.as_str()) else {
+        return 0.0;
+    };
+    let mut parts = text.split('/');
+    let numerator = parts.next().and_then(|item| item.parse::<f64>().ok()).unwrap_or(0.0);
+    let denominator = parts.next().and_then(|item| item.parse::<f64>().ok()).unwrap_or(1.0);
+    if denominator <= 0.0 {
+        0.0
+    } else {
+        numerator / denominator
+    }
+}
+
+/// ⑧ 一次 ffprobe JSON 读取列表所需的时长 / 分辨率 / 帧率 / 编码 / 字幕。
+pub fn probe_video_meta(probe: &Path, path: &Path) -> Option<VideoMeta> {
+    let args: Vec<String> = [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,pix_fmt:stream_tags=language",
+        "-of",
+        "json",
+    ]
+    .iter()
+    .map(|item| item.to_string())
+    .chain([path.to_string_lossy().to_string()])
+    .collect();
+    let (code, text) = ffmpeg::run(probe, &args).ok()?;
+    if code != 0 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let duration = value
+        .get("format")
+        .and_then(|format| format.get("duration"))
+        .and_then(|item| item.as_str())
+        .and_then(|item| item.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let streams = value.get("streams")?.as_array()?;
+    let video = streams
+        .iter()
+        .find(|stream| stream.get("codec_type").and_then(|item| item.as_str()) == Some("video"))?;
+    let width = video.get("width").and_then(|item| item.as_u64()).unwrap_or(0);
+    let height = video.get("height").and_then(|item| item.as_u64()).unwrap_or(0);
+    let codec = video
+        .get("codec_name")
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_string();
+    let pix_fmt = video.get("pix_fmt").and_then(|item| item.as_str()).unwrap_or("");
+    let (chroma, depth) = parse_pix_fmt(pix_fmt);
+    let codec_text = if codec.is_empty() {
+        "—".to_string()
+    } else if depth > 0 && chroma > 0 {
+        format!("{codec} {depth}bit {chroma}")
+    } else {
+        codec
+    };
+    let fps = {
+        let avg = parse_fps(video.get("avg_frame_rate"));
+        if avg > 0.0 { avg } else { parse_fps(video.get("r_frame_rate")) }
+    };
+    let subs: Vec<&serde_json::Value> = streams
+        .iter()
+        .filter(|stream| {
+            let kind = stream.get("codec_type").and_then(|item| item.as_str());
+            let codec = stream
+                .get("codec_name")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
+            kind == Some("subtitle") && TEXT_SUB_CODECS.contains(&codec)
+        })
+        .collect();
+    let subtitle_text = if !subs.is_empty() {
+        let langs = subs
+            .iter()
+            .take(2)
+            .map(|stream| {
+                stream
+                    .get("tags")
+                    .and_then(|tags| tags.get("language"))
+                    .and_then(|item| item.as_str())
+                    .unwrap_or("?")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{}条 {langs}", subs.len())
+    } else if let Some(ext) = find_external_subtitle(path) {
+        format!(
+            "外挂 {}",
+            ext.extension()
+                .map(|value| value.to_string_lossy().to_uppercase())
+                .unwrap_or_default()
+        )
+    } else {
+        "无".to_string()
+    };
+    Some(VideoMeta {
+        duration,
+        duration_text: duration_label(duration),
+        resolution: if width == 0 || height == 0 {
+            "—".to_string()
+        } else {
+            format!("{width}x{height}")
+        },
+        fps_text: fps_label(fps),
+        codec_text,
+        subtitle_text,
+    })
 }
 
 /// 与 Python 版 default_quality 一致：AV1 QSV=34/其余=36；HEVC QSV=24/其余=29。
 /// 软件编码器沿用同一编码格式的质量值（libx265 属 HEVC，svt/aom/rav1e 属 AV1）。
-fn default_quality(encoder: &str, codec: &str) -> i64 {
+pub fn default_quality(encoder: &str, codec: &str) -> i64 {
     let av1 = codec == "av1"
         || encoder.starts_with("av1_")
         || matches!(encoder, "libsvtav1" | "libaom-av1" | "librav1e");
@@ -705,77 +1058,116 @@ fn default_quality(encoder: &str, codec: &str) -> i64 {
     }
 }
 
-fn preset_for(encoder: &str) -> &'static str {
-    match encoder {
-        "hevc_nvenc" | "av1_nvenc" => "p5",
-        "hevc_qsv" | "av1_qsv" => "medium",
-        "libx265" => "medium",
-        "libsvtav1" => "6",
-        "libaom-av1" => "6",
-        "librav1e" => "6",
-        _ => "medium",
+/// 按编码器决定输出像素格式：640p 一律 8bit 4:2:0；高清/自定义保留位深，
+/// 硬件编码器只用 4:2:0；保留杜比视界时固定 10bit 4:2:0。
+fn select_pix_fmt(info: &MediaInfo, mode: Mode, encoder: &str, keep_dv: bool) -> String {
+    if keep_dv && info.dovi {
+        return "yuv420p10le".to_string();
     }
+    if mode == Mode::P640 {
+        return if encoder.ends_with("_qsv") { "nv12" } else { "yuv420p" }.to_string();
+    }
+    let ten_bit = info.bit_depth > 8;
+    if encoder.ends_with("_qsv") {
+        return if ten_bit { "p010le" } else { "nv12" }.to_string();
+    }
+    if encoder.ends_with("_nvenc") {
+        return if ten_bit { "p010le" } else { "yuv420p" }.to_string();
+    }
+    let chroma = if info.chroma == 0 { 420 } else { info.chroma };
+    let mut value = format!("yuv{chroma}p");
+    if ten_bit {
+        value.push_str("10le");
+    }
+    value
 }
 
-fn video_args(encoder: &str, quality: i64) -> Vec<String> {
+fn video_args(
+    encoder: &str,
+    codec_index: i64,
+    quality: i64,
+    preset: &str,
+    pix_fmt: &str,
+    emit_pix_fmt: bool,
+) -> Vec<String> {
     let quality = quality.clamp(0, 63);
-    match encoder {
-        "hevc_nvenc" | "av1_nvenc" => vec![
-            "-c:v".into(),
-            encoder.into(),
-            "-preset".into(),
-            "p5".into(),
-            "-rc".into(),
-            "vbr".into(),
-            "-cq".into(),
+    let preset = preset.to_string();
+    let ten_bit = pix_fmt.contains("10");
+    let mut args = vec!["-c:v".to_string(), encoder.to_string()];
+    if encoder.ends_with("_nvenc") {
+        args.extend([
+            "-preset".to_string(),
+            preset.to_string(),
+            "-rc".to_string(),
+            "vbr".to_string(),
+            "-cq".to_string(),
             quality.to_string(),
-            "-b:v".into(),
-            "0".into(),
-        ],
-        "hevc_qsv" | "av1_qsv" => vec![
-            "-c:v".into(),
-            encoder.into(),
-            "-global_quality".into(),
+            "-b:v".to_string(),
+            "0".to_string(),
+        ]);
+        if codec_index != 1 {
+            args.extend([
+                "-profile:v".to_string(),
+                if ten_bit { "main10" } else { "main" }.to_string(),
+            ]);
+        }
+        if emit_pix_fmt {
+            args.extend(["-pix_fmt".to_string(), pix_fmt.to_string()]);
+        }
+    } else if encoder.ends_with("_qsv") {
+        args.extend([
+            "-preset".to_string(),
+            preset.to_string(),
+            "-global_quality".to_string(),
             quality.to_string(),
-            "-preset".into(),
-            "medium".into(),
-        ],
-        "libx265" => vec![
-            "-c:v".into(),
-            "libx265".into(),
-            "-crf".into(),
+        ]);
+        if codec_index != 1 {
+            args.extend([
+                "-profile:v".to_string(),
+                if ten_bit { "main10" } else { "main" }.to_string(),
+            ]);
+        }
+        args.extend(["-pix_fmt".to_string(), pix_fmt.to_string()]);
+    } else if encoder == "libsvtav1" {
+        args.extend([
+            "-preset".to_string(),
+            preset.to_string(),
+            "-crf".to_string(),
             quality.to_string(),
-            "-preset".into(),
-            preset_for("libx265").into(),
-        ],
-        "libsvtav1" => vec![
-            "-c:v".into(),
-            "libsvtav1".into(),
-            "-crf".into(),
+            "-pix_fmt".to_string(),
+            pix_fmt.to_string(),
+        ]);
+    } else if encoder == "libaom-av1" {
+        args.extend([
+            "-cpu-used".to_string(),
+            preset.to_string(),
+            "-crf".to_string(),
             quality.to_string(),
-            "-preset".into(),
-            preset_for("libsvtav1").into(),
-        ],
-        "libaom-av1" => vec![
-            "-c:v".into(),
-            "libaom-av1".into(),
-            "-crf".into(),
+            "-b:v".to_string(),
+            "0".to_string(),
+            "-pix_fmt".to_string(),
+            pix_fmt.to_string(),
+        ]);
+    } else if encoder == "librav1e" {
+        args.extend([
+            "-speed".to_string(),
+            preset.to_string(),
+            "-qp".to_string(),
             quality.to_string(),
-            "-b:v".into(),
-            "0".into(),
-            "-cpu-used".into(),
-            preset_for("libaom-av1").into(),
-        ],
-        "librav1e" => vec![
-            "-c:v".into(),
-            "librav1e".into(),
-            "-qp".into(),
+            "-pix_fmt".to_string(),
+            pix_fmt.to_string(),
+        ]);
+    } else {
+        args.extend([
+            "-preset".to_string(),
+            preset.to_string(),
+            "-crf".to_string(),
             quality.to_string(),
-            "-speed".into(),
-            preset_for("librav1e").into(),
-        ],
-        other => vec!["-c:v".into(), other.into()],
+            "-pix_fmt".to_string(),
+            pix_fmt.to_string(),
+        ]);
     }
+    args
 }
 
 const MP4_AUDIO_OK: &[&str] = &["aac", "mp3", "ac3", "eac3", "alac", "mp2"];
@@ -870,34 +1262,58 @@ fn build_command(
     info: &MediaInfo,
     encoder: Option<&str>,
     quality: i64,
+    preset: &str,
     dest: &Path,
     subtitle: Option<&Subtitle>,
     keep_dv: bool,
+    no_hwaccel: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-y".into(),
         "-nostdin".into(),
         "-loglevel".into(),
-        "error".into(),
-        "-i".into(),
-        options.source.to_string_lossy().to_string(),
+        if options.show_console { "warning".into() } else { "error".into() },
     ];
+    if options.show_console {
+        args.push("-stats".into());
+    }
     if options.mode == Mode::Remux {
+        args.extend(["-i".to_string(), options.source.to_string_lossy().to_string()]);
         args.extend(["-map", "0", "-c", "copy", "-movflags", "+faststart", "-f", "mp4"]
             .iter()
             .map(|item| item.to_string()));
+        if info.dovi {
+            args.extend(["-strict", "unofficial", "-tag:v", "hvc1"].iter().map(|item| item.to_string()));
+        }
         args.push(dest.to_string_lossy().to_string());
         return args;
     }
     let encoder = encoder.unwrap_or("libx265");
-    args.extend(["-map", "0:v:0"].iter().map(|item| item.to_string()));
-    if !info.audio_codecs.is_empty() {
-        args.extend(["-map", "0:a?"].iter().map(|item| item.to_string()));
+    let mut pix_fmt = select_pix_fmt(info, options.mode, encoder, keep_dv);
+    // NVENC 链路统一用 NV12：解码加速时 NVDEC 输出就是 nv12，可省一次 CPU 格式拷贝。
+    if encoder.ends_with("_nvenc") && pix_fmt == "yuv420p" {
+        pix_fmt = "nv12".to_string();
     }
     let mut filters: Vec<String> = Vec::new();
     if let Some(filter) = rotation_filter(info.rotation) {
         filters.push(filter.to_string());
+    }
+    // NVENC 无 CPU 滤镜时走显存直通（解码帧直接留在显卡里）。
+    if encoder.ends_with("_nvenc") && !no_hwaccel {
+        args.extend(["-hwaccel", "cuda"].iter().map(|item| item.to_string()));
+        if filters.is_empty() {
+            args.extend(["-hwaccel_output_format", "cuda"].iter().map(|item| item.to_string()));
+        }
+    }
+    if info.rotation != 0 {
+        args.extend(["-display_rotation", "0"].iter().map(|item| item.to_string()));
+    }
+    args.push("-i".into());
+    args.push(options.source.to_string_lossy().to_string());
+    args.extend(["-map", "0:v:0"].iter().map(|item| item.to_string()));
+    if !info.audio_codecs.is_empty() {
+        args.extend(["-map", "0:a?"].iter().map(|item| item.to_string()));
     }
     // 字幕按「旋转 + 缩放之后」的最终画幅排版
     let mut out_width = info.width;
@@ -920,19 +1336,43 @@ fn build_command(
         args.push("-vf".into());
         args.push(filters.join(","));
     }
-    args.extend(video_args(encoder, quality));
+    // 显存直通时不要再让 ffmpeg 转回内存像素格式。
+    let passthrough_gpu = !no_hwaccel && encoder.ends_with("_nvenc") && filters.is_empty();
+    let emit_pix_fmt = !passthrough_gpu && (!encoder.ends_with("_nvenc") || pix_fmt.contains("10"));
+    args.extend(video_args(encoder, options.codec_index, quality, preset, &pix_fmt, emit_pix_fmt));
     if keep_dv && encoder == "libx265" {
         let vbv = dv_vbv_kbps(out_width, out_height);
         args.extend(
             [
-                "-pix_fmt".to_string(),
-                "yuv420p10le".to_string(),
                 "-dolbyvision".to_string(),
                 "1".to_string(),
                 "-x265-params".to_string(),
                 format!("hrd=1:vbv-maxrate={vbv}:vbv-bufsize={}", vbv * 2),
             ],
         );
+    }
+    // 只有真正输出 10bit 时才写 HDR 色彩标签，避免 SDR 被误标。
+    if info.hdr && pix_fmt.contains("10") {
+        args.extend([
+            "-color_primaries".to_string(),
+            if info.color_primaries.is_empty() || info.color_primaries == "unknown" {
+                "bt2020".to_string()
+            } else {
+                info.color_primaries.clone()
+            },
+            "-color_trc".to_string(),
+            if info.color_trc.is_empty() || info.color_trc == "unknown" {
+                "smpte2084".to_string()
+            } else {
+                info.color_trc.clone()
+            },
+            "-colorspace".to_string(),
+            if info.color_space.is_empty() || info.color_space == "unknown" {
+                "bt2020nc".to_string()
+            } else {
+                info.color_space.clone()
+            },
+        ]);
     }
     if info.audio_codecs.is_empty() {
         args.push("-an".into());
@@ -956,6 +1396,9 @@ fn build_command(
             .map(|item| item.to_string()),
     );
     if encoder.contains("hevc") || encoder == "libx265" {
+        if keep_dv && info.dovi {
+            args.extend(["-strict", "unofficial"].iter().map(|item| item.to_string()));
+        }
         args.extend(["-tag:v", "hvc1"].iter().map(|item| item.to_string()));
     }
     args.extend(["-movflags", "+faststart", "-f", "mp4"].iter().map(|item| item.to_string()));
@@ -964,13 +1407,37 @@ fn build_command(
     args
 }
 
+/// ⑧ 待处理列表使用：判断是否为本页支持的视频文件。
+pub fn is_video_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .map(|value| value.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "mp4" | "mkv" | "mov" | "avi" | "ts" | "flv" | "wmv" | "webm" | "m4v" | "mpg"
+            | "mpeg" | "m2ts" | "mts" | "3gp" | "rmvb" | "rm" | "vob" | "f4v"
+            | "asf" | "ogv"
+    )
+}
+
 fn collect_videos(source: &Path, recursive: bool) -> Result<Vec<PathBuf>, String> {
+    collect_videos_with_progress(source, recursive, |_| {})
+}
+
+/// 与 `collect_videos` 相同，但每访问一个目录项回调累计数，便于界面显示读取进度。
+pub fn collect_videos_with_progress(
+    source: &Path,
+    recursive: bool,
+    mut on_progress: impl FnMut(usize),
+) -> Result<Vec<PathBuf>, String> {
     if source.is_file() {
         return Ok(vec![source.to_path_buf()]);
     }
     if !source.is_dir() {
         return Err(format!("路径不存在：{}", source.display()));
     }
+    let mut scanned = 0usize;
     let mut result = Vec::new();
     let mut stack = vec![source.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -978,6 +1445,8 @@ fn collect_videos(source: &Path, recursive: bool) -> Result<Vec<PathBuf>, String
             continue;
         };
         for entry in entries.flatten() {
+            scanned += 1;
+            on_progress(scanned);
             let path = entry.path();
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;
@@ -992,16 +1461,7 @@ fn collect_videos(source: &Path, recursive: bool) -> Result<Vec<PathBuf>, String
                     stack.push(path);
                 }
             } else if metadata.is_file() {
-                let ext = path
-                    .extension()
-                    .map(|value| value.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                if matches!(
-                    ext.as_str(),
-                    "mp4" | "mkv" | "mov" | "avi" | "ts" | "flv" | "wmv" | "webm" | "m4v" | "mpg"
-                        | "mpeg" | "m2ts" | "mts" | "3gp" | "rmvb" | "rm" | "vob" | "f4v"
-                        | "asf" | "ogv"
-                ) {
+                if is_video_file(&path) {
                     // 过滤自己生成的旧成品（*.crf24.mp4 / *.640p_crf24.mp4），避免重复压制。
                     let stem = path
                         .file_stem()
@@ -1022,6 +1482,35 @@ fn collect_videos(source: &Path, recursive: bool) -> Result<Vec<PathBuf>, String
 
 pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary, String> {
     let files = collect_videos(&options.source, options.recursive)?;
+    run_inner(options, files, false, log, None)
+}
+
+/// ⑧ 待处理列表：显式给出的视频文件；输出留空时成品写在各自源文件旁边。
+pub fn run_explicit(
+    options: Options,
+    files: &[PathBuf],
+    log: &mut impl FnMut(String, u8),
+) -> Result<Summary, String> {
+    run_inner(options, files.to_vec(), true, log, None)
+}
+
+/// 同 `run_explicit`，额外回调每个文件的 ffmpeg 进度。
+pub fn run_explicit_with_progress(
+    options: Options,
+    files: &[PathBuf],
+    log: &mut impl FnMut(String, u8),
+    progress: &mut impl FnMut(ProgressUpdate),
+) -> Result<Summary, String> {
+    run_inner(options, files.to_vec(), true, log, Some(progress))
+}
+
+fn run_inner(
+    options: Options,
+    files: Vec<PathBuf>,
+    per_file_output: bool,
+    log: &mut impl FnMut(String, u8),
+    mut progress: Option<&mut dyn FnMut(ProgressUpdate)>,
+) -> Result<Summary, String> {
     if files.is_empty() {
         log("未找到可压制的视频文件。".into(), 0);
         return Ok(Summary::default());
@@ -1042,25 +1531,34 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
         )
     };
     let encoder_name = encoder.clone();
-    let quality = match options.mode {
-        Mode::Hd => 18,
-        Mode::Custom => options.quality.clamp(0, 63),
-        _ => default_quality(encoder_name.as_deref().unwrap_or(""), codec_key),
-    };
-    let out_dir = if options.output.as_os_str().is_empty() {
-        if options.source.is_file() {
-            options.source.parent().unwrap_or(Path::new(".")).to_path_buf()
-        } else {
-            options.source.clone()
-        }
+    let libx265_dolby = if options.keep_dv && options.mode != Mode::Remux {
+        supports_libx265_dolby(&ffmpeg_path)
     } else {
-        options.output.clone()
+        false
     };
-    fs::create_dir_all(&out_dir).map_err(|error| format!("创建输出目录失败：{error}"))?;
+    // 固定输出目录：显式输出优先；列表模式未指定输出时逐文件写在源文件旁。
+    let fixed_out = if !options.output.as_os_str().is_empty() {
+        Some(options.output.clone())
+    } else if per_file_output {
+        None
+    } else if options.source.is_file() {
+        Some(options.source.parent().unwrap_or(Path::new(".")).to_path_buf())
+    } else {
+        Some(options.source.clone())
+    };
+    if let Some(dir) = &fixed_out {
+        fs::create_dir_all(dir).map_err(|error| format!("创建输出目录失败：{error}"))?;
+    }
 
+    let workers = options.concurrency.clamp(1, 16).min(files.len().max(1));
+    let preset = if options.mode == Mode::Remux {
+        "-".to_string()
+    } else {
+        options.preset.clone()
+    };
     log(
         format!(
-            "模式：{}，编码：{}，编码器：{}，质量：{}，输出：{}",
+            "模式：{}，编码：{}，编码器：{}，质量：{}，preset：{}，并发：{}，输出：{}",
             match options.mode {
                 Mode::Remux => "极速转封装",
                 Mode::P640 => "640p",
@@ -1072,155 +1570,420 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
             if options.mode == Mode::Remux {
                 "-".to_string()
             } else {
-                quality.to_string()
+                match options.mode {
+                    Mode::Hd => "18".to_string(),
+                    Mode::Custom => options.quality.clamp(0, 63).to_string(),
+                    _ => default_quality(encoder_name.as_deref().unwrap_or(""), codec_key).to_string(),
+                }
             },
-            out_dir.display()
+            preset,
+            workers,
+            fixed_out
+                .as_ref()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|| "各源文件所在目录".to_string())
         ),
         0,
     );
+    if options.keep_dv {
+        if libx265_dolby {
+            log("杜比视界：检测到支持 -dolbyvision 的 libx265，遇到 DV 片源会强制软件保留 RPU。".into(), 0);
+        } else {
+            log("杜比视界：当前 ffmpeg 的 libx265 不支持 -dolbyvision，保持硬件/普通编码。".into(), 2);
+        }
+    }
+    if options.move_success || options.move_error || options.move_grown {
+        log(
+            format!(
+                "归档：成功→{}，失败→{}，变大→{}",
+                if options.move_success { "success/" } else { "-" },
+                if options.move_error { "error/" } else { "-" },
+                if options.move_grown { "oversize/" } else { "-" }
+            ),
+            0,
+        );
+    }
 
-    let mut summary = Summary::default();
-    for source in files {
-        let label = source
-            .file_name()
-            .map(|value| value.to_string_lossy().to_string())
-            .unwrap_or_default();
-        // 与 Python 一致：同名成品不覆盖，自动加 _1/_2 后缀继续压制。
-        let wanted = out_dir.join(output_name(&source, quality, options.mode));
-        let dest = fsops::unique_path(&wanted);
-        if dest != wanted {
-            log(format!("成品同名，改用 {} 继续压制", dest.file_name().unwrap_or_default().to_string_lossy()), 0);
-        }
-        let info = probe_media(&probe, &source);
-        if options.mode != Mode::Remux && (info.width == 0 || info.height == 0) {
-            summary.failed += 1;
-            log(format!("✘ 读不出视频尺寸，跳过　{label}"), 2);
-            continue;
-        }
-        // 与 Python 一致：640p 模式下最长边已 ≤640 的直接跳过，不做无谓重编码。
-        if options.mode == Mode::P640 && info.width > 0 && info.width.max(info.height) <= 640 {
-            summary.skipped += 1;
-            log(format!("跳过·已 ≤640p　{label}"), 0);
-            continue;
-        }
-        let work = std::env::temp_dir().join(format!(
-            "ftenc_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|value| value.as_nanos() as u64)
-                .unwrap_or(0)
-        ));
-        let _ = fs::create_dir_all(&work);
-        let subtitle = if options.burn_subtitles && options.mode != Mode::Remux {
-            let prepared = prepare_subtitle(&ffmpeg_path, &source, &info, &work);
-            match &prepared {
-                Some(sub) => {
-                    log(format!("  硬烧字幕：{}", sub.label), 0);
-                    Some(sub.clone())
+    let summary = Mutex::new(Summary::default());
+    let total = files.len();
+    let queue = Mutex::new(VecDeque::from(files));
+    thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel::<WorkerEvent>();
+        for _ in 0..workers {
+            let sender = sender.clone();
+            let queue = &queue;
+            let summary = &summary;
+            let options = &options;
+            let ffmpeg_path = &ffmpeg_path;
+            let probe = &probe;
+            let fixed_out = fixed_out.as_deref();
+            let encoder = encoder_name.as_deref();
+            scope.spawn(move || {
+                loop {
+                    let source = {
+                        let mut pending = queue.lock().unwrap();
+                        pending.pop_front()
+                    };
+                    let Some(source) = source else { break };
+                    let path = source.clone();
+                    let (outcome, status_text) = process_one(
+                        options,
+                        ffmpeg_path,
+                        probe,
+                        fixed_out,
+                        encoder,
+                        libx265_dolby,
+                        source,
+                        &sender,
+                    );
+                    let mut totals = summary.lock().unwrap();
+                    match outcome {
+                        JobOutcome::Success => totals.ok += 1,
+                        JobOutcome::Skipped => totals.skipped += 1,
+                        JobOutcome::Failed => totals.failed += 1,
+                        JobOutcome::Grown => totals.grown += 1,
+                    }
+                    drop(totals);
+                    let _ = sender.send(WorkerEvent::Final {
+                        path,
+                        status: status_text,
+                    });
                 }
-                None => {
-                    log("  未找到可硬烧的字幕（内嵌文字轨 / 同名外挂），已跳过".to_string(), 0);
-                    None
+            });
+        }
+        drop(sender);
+        // 当前线程直接消费事件，直到所有 worker 结束（sender 全部释放）。
+        let mut percents: std::collections::HashMap<PathBuf, u8> = std::collections::HashMap::new();
+        let mut completed = 0usize;
+        while let Ok(event) = receiver.recv() {
+            match event {
+                WorkerEvent::Log(message, level) => log(message, level),
+                WorkerEvent::Progress {
+                    path,
+                    percent,
+                    speed,
+                } => {
+                    percents.insert(path.clone(), percent);
+                    let overall = if total == 0 {
+                        0
+                    } else {
+                        (percents.values().map(|value| *value as usize).sum::<usize>() / total)
+                            .min(100) as u8
+                    };
+                    let status = if speed.is_empty() {
+                        format!("压制中 {percent}%")
+                    } else {
+                        format!("压制中 {percent}% · {speed}")
+                    };
+                    if let Some(callback) = progress.as_deref_mut() {
+                        callback(ProgressUpdate {
+                            path,
+                            percent,
+                            status,
+                            overall,
+                            done: completed,
+                            total,
+                        });
+                    }
+                }
+                WorkerEvent::Final { path, status } => {
+                    completed += 1;
+                    percents.insert(path.clone(), 100);
+                    let overall = if total == 0 {
+                        0
+                    } else {
+                        (percents.values().map(|value| *value as usize).sum::<usize>() / total)
+                            .min(100) as u8
+                    };
+                    if let Some(callback) = progress.as_deref_mut() {
+                        callback(ProgressUpdate {
+                            path,
+                            percent: 100,
+                            status,
+                            overall,
+                            done: completed,
+                            total,
+                        });
+                    }
                 }
             }
-        } else {
-            None
-        };
-        let keep_dv = info.dovi && encoder_name.as_deref() == Some("libx265");
-        if keep_dv {
-            log("  检测到杜比视界，写回 DV 元数据（libx265 -dolbyvision 1）".to_string(), 0);
         }
-        let args = build_command(
-            &ffmpeg_path,
+    });
+    Ok(summary.into_inner().unwrap())
+}
+
+enum JobOutcome {
+    Success,
+    Skipped,
+    Failed,
+    Grown,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_one(
+    options: &Options,
+    ffmpeg_path: &Path,
+    probe: &Path,
+    fixed_out: Option<&Path>,
+    encoder_name: Option<&str>,
+    libx265_dolby: bool,
+    source: PathBuf,
+    sender: &mpsc::Sender<WorkerEvent>,
+) -> (JobOutcome, String) {
+    let log = |message: String, level: u8| {
+        let _ = sender.send(WorkerEvent::Log(message, level));
+    };
+    let out_dir = match fixed_out {
+        Some(dir) => dir.to_path_buf(),
+        None => source.parent().unwrap_or(Path::new(".")).to_path_buf(),
+    };
+    if let Err(error) = fs::create_dir_all(&out_dir) {
+        log(format!("✘ 创建输出目录失败：{error}"), 2);
+        return (JobOutcome::Failed, "创建输出目录失败".to_string());
+    }
+    let label = source.display().to_string();
+    let codec_key = if options.codec_index == 1 { "av1" } else { "hevc" };
+    let quality = match options.mode {
+        Mode::Hd => 18,
+        Mode::Custom => options.quality.clamp(0, 63),
+        _ => default_quality(encoder_name.unwrap_or(""), codec_key),
+    };
+    let keep_dv = options.keep_dv
+        && libx265_dolby
+        && options.codec_index == 0
+        && options.mode != Mode::Remux
+        && encoder_name.is_some();
+    // 与 Python 一致：同名成品不覆盖，自动加 _1/_2 后缀继续压制。
+    let wanted = out_dir.join(output_name(&source, quality, options.mode));
+    let dest = fsops::unique_path(&wanted);
+    if dest != wanted {
+        log(
+            format!("成品同名，改用 {} 继续压制", dest.file_name().unwrap_or_default().to_string_lossy()),
+            0,
+        );
+    }
+    let info = probe_media(probe, &source);
+    if options.mode != Mode::Remux && (info.width == 0 || info.height == 0) {
+        log(format!("✘ 读不出视频尺寸，跳过　{label}"), 2);
+        return (JobOutcome::Failed, "无法读取视频信息".to_string());
+    }
+    if options.mode == Mode::P640 && info.width > 0 && info.width.max(info.height) <= 640 {
+        log(format!("跳过·已 ≤640p　{label}"), 0);
+        return (JobOutcome::Skipped, "跳过（已 ≤640p）".to_string());
+    }
+    // 杜比视界只能由 libx265 写回 RPU；其它编码器会丢元数据，此时退回普通编码。
+    let use_dv = keep_dv && info.dovi;
+    let encoder = if use_dv { Some("libx265") } else { encoder_name };
+    if keep_dv && info.dovi && !use_dv {
+        log("  片源是杜比视界，但当前编码器无法保留 RPU，按普通 HDR 压制".to_string(), 2);
+    }
+    if use_dv {
+        log("  检测到杜比视界，强制 libx265 写回 DV 元数据（会明显变慢）".to_string(), 0);
+    }
+    let work = std::env::temp_dir().join(format!(
+        "ftenc_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos() as u64)
+            .unwrap_or(0)
+    ));
+    let _ = fs::create_dir_all(&work);
+    let subtitle = if options.burn_subtitles && options.mode != Mode::Remux {
+        let prepared = prepare_subtitle(ffmpeg_path, &source, &info, &work);
+        match &prepared {
+            Some(sub) => {
+                log(format!("  硬烧字幕：{}", sub.label), 0);
+                Some(sub.clone())
+            }
+            None => {
+                log("  未找到可硬烧的字幕（内嵌文字轨 / 同名外挂），已跳过".to_string(), 0);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let _ = sender.send(WorkerEvent::Progress {
+        path: source.clone(),
+        percent: 0,
+        speed: String::new(),
+    });
+    let args = build_command(
+        ffmpeg_path,
+        &Options {
+            source: source.clone(),
+            ..options.clone()
+        },
+        &info,
+        encoder,
+        quality,
+        &options.preset,
+        &dest,
+        subtitle.as_ref(),
+        use_dv,
+        false,
+    );
+    log(
+        format!("开始：{label} → {}", dest.file_name().unwrap_or_default().to_string_lossy()),
+        0,
+    );
+    let cwd = if subtitle.is_some() { Some(work.as_path()) } else { None };
+    let mut report = |percent: Option<u8>, speed: String| {
+        let _ = sender.send(WorkerEvent::Progress {
+            path: source.clone(),
+            percent: percent.unwrap_or(0),
+            speed,
+        });
+    };
+    let duration = info.duration.max(0.0);
+    let run_result = if options.show_console {
+        ffmpeg::run_console_with_progress(ffmpeg_path, &args, cwd, duration, &mut report)
+    } else {
+        ffmpeg::run_with_progress(ffmpeg_path, &args, cwd, duration, &mut report)
+    };
+    let (code, text) = match run_result {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&work);
+            log(format!("✘ {label}：{error}"), 2);
+            archive_error(options, &source, &out_dir, &log);
+            return (JobOutcome::Failed, "失败".to_string());
+        }
+    };
+    // 与 Python 版一致：NVENC 显存直通协商失败时，退到纯 CPU 解码重试一次。
+    let (code, text) = if code != 0
+        && !options.show_console
+        && encoder.is_some_and(|name| name.ends_with("_nvenc"))
+    {
+        let _ = fs::remove_file(&dest);
+        log(format!("  硬件解码/显存直通失败，改用 CPU 解码重试：{label}"), 2);
+        let _ = sender.send(WorkerEvent::Progress {
+            path: source.clone(),
+            percent: 0,
+            speed: String::new(),
+        });
+        let retry_args = build_command(
+            ffmpeg_path,
             &Options {
                 source: source.clone(),
                 ..options.clone()
             },
             &info,
-            encoder_name.as_deref(),
+            encoder,
             quality,
+            &options.preset,
             &dest,
             subtitle.as_ref(),
-            keep_dv,
+            use_dv,
+            true,
         );
-        log(
-            format!("开始：{label} → {}", dest.file_name().unwrap_or_default().to_string_lossy()),
-            0,
-        );
-        let cwd = if subtitle.is_some() { Some(work.as_path()) } else { None };
-        let (code, text) = match ffmpeg::run_in(&ffmpeg_path, &args, cwd) {
+        match ffmpeg::run_with_progress(ffmpeg_path, &retry_args, cwd, duration, &mut report) {
             Ok(result) => result,
             Err(error) => {
                 let _ = fs::remove_dir_all(&work);
-                summary.failed += 1;
                 log(format!("✘ {label}：{error}"), 2);
-                continue;
+                archive_error(options, &source, &out_dir, &log);
+                return (JobOutcome::Failed, "失败".to_string());
             }
-        };
-        let _ = fs::remove_dir_all(&work);
-        if code != 0 || !dest.is_file() {
-            let _ = fs::remove_file(&dest);
-            summary.failed += 1;
-            let detail = text.lines().last().unwrap_or("未知错误").to_string();
-            log(format!("✘ {label}：{detail}"), 2);
-            if options.archive_source {
-                if let Ok(path) = move_into(&source, &out_dir.join("error")) {
-                    log(
-                        format!("  源文件已移到 {}", path.file_name().unwrap_or_default().to_string_lossy()),
-                        0,
-                    );
-                }
-            }
-            continue;
         }
-        let before = fs::metadata(&source).map(|meta| meta.len()).unwrap_or(0);
-        let after = fs::metadata(&dest).map(|meta| meta.len()).unwrap_or(0);
-        if after > before && before > 0 {
-            summary.grown += 1;
+    } else {
+        (code, text)
+    };
+    let _ = fs::remove_dir_all(&work);
+    if code != 0 || !dest.is_file() {
+        let _ = fs::remove_file(&dest);
+        let detail = text.lines().last().unwrap_or("未知错误").to_string();
+        log(format!("✘ {label}：{detail}"), 2);
+        archive_error(options, &source, &out_dir, &log);
+        return (JobOutcome::Failed, "失败".to_string());
+    }
+    let before = fs::metadata(&source).map(|meta| meta.len()).unwrap_or(0);
+    let after = fs::metadata(&dest).map(|meta| meta.len()).unwrap_or(0);
+    if after > before && before > 0 {
+        if options.move_grown {
             let oversize = out_dir.join("oversize");
             let _ = move_into(&dest, &oversize);
-            if options.archive_source {
-                let _ = move_into(&source, &oversize);
-            }
+            let _ = move_into(&source, &oversize);
             log(
                 format!(
-                    "变大：{label}（{} → {}），已移入 oversize/",
+                    "变大：{label}（{} → {}），源文件与成品已移入 oversize/",
                     human_size(before),
                     human_size(after)
                 ),
                 2,
             );
-            continue;
+        } else {
+            log(
+                format!(
+                    "变大：{label}（{} → {}），保留源文件与成品",
+                    human_size(before),
+                    human_size(after)
+                ),
+                2,
+            );
         }
-        summary.ok += 1;
-        let ratio = if before > 0 {
-            (1.0 - after as f64 / before as f64) * 100.0
+        let grew = if before > 0 {
+            (after as f64 / before as f64 - 1.0) * 100.0
         } else {
             0.0
         };
-        log(
-            format!(
-                "✔ {label} → {}（{} → {}，省 {ratio:.1}%）",
-                dest.file_name().unwrap_or_default().to_string_lossy(),
-                human_size(before),
-                human_size(after)
-            ),
-            0,
-        );
-        if options.archive_source {
-            if let Ok(path) = move_into(&source, &out_dir.join("success")) {
-                log(
-                    format!(
-                        "  源文件已移到 {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ),
-                    0,
-                );
-            }
+        return (JobOutcome::Grown, format!("变大 ↑{grew:.0}%"));
+    }
+    let ratio = if before > 0 {
+        (1.0 - after as f64 / before as f64) * 100.0
+    } else {
+        0.0
+    };
+    log(
+        format!(
+            "✔ {label} → {}（{} → {}，省 {ratio:.1}%）",
+            dest.file_name().unwrap_or_default().to_string_lossy(),
+            human_size(before),
+            human_size(after)
+        ),
+        0,
+    );
+    if options.move_success {
+        if let Ok(path) = move_into(&source, &out_dir.join("success")) {
+            log(
+                format!(
+                    "  源文件已移到 {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                0,
+            );
         }
     }
-    Ok(summary)
+    (JobOutcome::Success, format!("完成 ✓ 省 {ratio:.0}%"))
+}
+
+fn archive_error(
+    options: &Options,
+    source: &Path,
+    out_dir: &Path,
+    log: &impl Fn(String, u8),
+) {
+    if !options.move_error {
+        return;
+    }
+    // Python 版规则：error/ 里压成功则升级到 error/success，避免重复套目录。
+    let already_archived = source
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .map(|name| name.to_string_lossy().eq_ignore_ascii_case("error"))
+        .unwrap_or(false);
+    let target_dir = if already_archived {
+        out_dir.join("error").join("success")
+    } else {
+        out_dir.join("error")
+    };
+    if let Ok(path) = move_into(source, &target_dir) {
+        log(
+            format!("  失败源文件已移到 {}", path.display()),
+            0,
+        );
+    }
 }
 
 fn human_size(bytes: u64) -> String {
@@ -1299,6 +2062,21 @@ mod tests {
     }
 
     #[test]
+    fn av1_software_preset_uses_actual_svt_range() {
+        // AV1 硬件不可用时，界面直接给 libsvtav1 的 0…13，不做任何名称映射。
+        let values = preset_values(Some("libsvtav1"));
+        assert_eq!(values.len(), 14);
+        assert_eq!(values.first().map(String::as_str), Some("0"));
+        assert_eq!(values.last().map(String::as_str), Some("13"));
+        assert_eq!(default_preset(Some("libsvtav1"), 1), "8");
+        // NVENC 只接受 p1…p7，界面也只给这 7 个。
+        assert_eq!(
+            preset_values(Some("av1_nvenc")).join(","),
+            "p1,p2,p3,p4,p5,p6,p7"
+        );
+    }
+
+    #[test]
     fn parses_pixel_format() {
         assert_eq!(parse_pix_fmt("yuv420p10le"), (420, 10));
         assert_eq!(parse_pix_fmt("yuv422p"), (422, 8));
@@ -1337,9 +2115,15 @@ mod tests {
             mode: Mode::Remux,
             codec_index: 0,
             quality: 0,
-            archive_source: false,
+            preset: "medium".into(),
+            concurrency: 4,
+            keep_dv: false,
+            move_success: false,
+            move_error: false,
+            move_grown: false,
             recursive: false,
             burn_subtitles: false,
+            show_console: false,
         };
         let args = build_command(
             Path::new("ffmpeg.exe"),
@@ -1347,8 +2131,10 @@ mod tests {
             &MediaInfo::default(),
             None,
             0,
+            "medium",
             Path::new("D:/x/a.mp4"),
             None,
+            false,
             false,
         );
         assert!(args
@@ -1356,6 +2142,286 @@ mod tests {
             .any(|pair| pair[0] == "-c" && pair[1] == "copy"));
         assert!(!args.contains(&"-c:v".to_string()));
     }
+    #[test]
+    fn nvenc_uses_gpu_decode_and_preset() {
+        let mut info = MediaInfo::default();
+        info.width = 1920;
+        info.height = 1080;
+        info.bit_depth = 8;
+        info.chroma = 420;
+        let options = Options {
+            source: PathBuf::from("D:/x/a.mkv"),
+            output: PathBuf::new(),
+            mode: Mode::Custom,
+            codec_index: 0,
+            quality: 24,
+            preset: "p4".into(),
+            concurrency: 4,
+            keep_dv: false,
+            move_success: false,
+            move_error: false,
+            move_grown: false,
+            recursive: false,
+            burn_subtitles: false,
+            show_console: false,
+        };
+        let args = build_command(
+            Path::new("ffmpeg.exe"),
+            &options,
+            &info,
+            Some("hevc_nvenc"),
+            24,
+            "p4",
+            Path::new("D:/x/a.mp4"),
+            None,
+            false,
+            false,
+        );
+        assert!(args.windows(2).any(|pair| pair[0] == "-hwaccel" && pair[1] == "cuda"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-hwaccel_output_format" && pair[1] == "cuda"));
+        assert!(args.windows(2).any(|pair| pair[0] == "-preset" && pair[1] == "p4"));
+        assert!(args.windows(2).any(|pair| pair[0] == "-cq" && pair[1] == "24"));
+        // 显存直通时不再设置 -pix_fmt，交给 CUDA 帧。
+        assert!(!args.contains(&"-pix_fmt".to_string()));
+    }
+
+    #[test]
+    fn software_av1_passes_selected_numeric_preset() {
+        let mut info = MediaInfo::default();
+        info.width = 640;
+        info.height = 480;
+        info.bit_depth = 8;
+        info.chroma = 420;
+        let options = Options {
+            source: PathBuf::from("D:/x/a.mkv"),
+            output: PathBuf::new(),
+            mode: Mode::Custom,
+            codec_index: 0,
+            quality: 30,
+            preset: "13".into(),
+            concurrency: 4,
+            keep_dv: false,
+            move_success: false,
+            move_error: false,
+            move_grown: false,
+            recursive: false,
+            burn_subtitles: false,
+            show_console: false,
+        };
+        let args = build_command(
+            Path::new("ffmpeg.exe"),
+            &options,
+            &info,
+            Some("libsvtav1"),
+            30,
+            "13",
+            Path::new("D:/x/a.mp4"),
+            None,
+            false,
+            false,
+        );
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-preset" && pair[1] == "13"));
+        assert!(!args.windows(2).any(|pair| pair[0] == "-preset" && pair[1] == "p1"));
+    }
+
+    #[test]
+    fn qsv_keeps_10bit_p010_and_preset() {
+        let mut info = MediaInfo::default();
+        info.width = 1920;
+        info.height = 1080;
+        info.bit_depth = 10;
+        info.chroma = 420;
+        let options = Options {
+            source: PathBuf::from("D:/x/a.mkv"),
+            output: PathBuf::new(),
+            mode: Mode::Custom,
+            codec_index: 1,
+            quality: 34,
+            preset: "fast".into(),
+            concurrency: 2,
+            keep_dv: false,
+            move_success: false,
+            move_error: false,
+            move_grown: false,
+            recursive: false,
+            burn_subtitles: false,
+            show_console: false,
+        };
+        let args = build_command(
+            Path::new("ffmpeg.exe"),
+            &options,
+            &info,
+            Some("av1_qsv"),
+            34,
+            "fast",
+            Path::new("D:/x/a.mp4"),
+            None,
+            false,
+            false,
+        );
+        assert!(args.windows(2).any(|pair| pair[0] == "-preset" && pair[1] == "fast"));
+        assert!(args.windows(2).any(|pair| pair[0] == "-pix_fmt" && pair[1] == "p010le"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-global_quality" && pair[1] == "34"));
+    }
+
+    #[test]
+    fn dolby_vision_keeps_rpu_with_libx265() {
+        let mut info = MediaInfo::default();
+        info.width = 3840;
+        info.height = 2160;
+        info.bit_depth = 10;
+        info.chroma = 420;
+        info.dovi = true;
+        let options = Options {
+            source: PathBuf::from("D:/x/dv.mkv"),
+            output: PathBuf::new(),
+            mode: Mode::Hd,
+            codec_index: 0,
+            quality: 18,
+            preset: "medium".into(),
+            concurrency: 1,
+            keep_dv: true,
+            move_success: false,
+            move_error: false,
+            move_grown: false,
+            recursive: false,
+            burn_subtitles: false,
+            show_console: false,
+        };
+        let args = build_command(
+            Path::new("ffmpeg.exe"),
+            &options,
+            &info,
+            Some("libx265"),
+            18,
+            "medium",
+            Path::new("D:/x/dv.mp4"),
+            None,
+            true,
+            false,
+        );
+        assert!(args.contains(&"-dolbyvision".to_string()));
+        assert!(args.windows(2).any(|pair| pair[0] == "-pix_fmt" && pair[1] == "yuv420p10le"));
+        assert!(args.windows(2).any(|pair| pair[0] == "-strict" && pair[1] == "unofficial"));
+        assert!(args.windows(2).any(|pair| pair[0] == "-tag:v" && pair[1] == "hvc1"));
+        assert!(args.iter().any(|arg| arg.contains("dolbyvision")) || args.iter().any(|arg| arg == "-dolbyvision"));
+    }
+
+    #[test]
+    fn explicit_batch_reencodes_with_concurrency() {
+        let Some((ffmpeg, probe)) = ffmpeg::locate() else {
+            return;
+        };
+        if probe.is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "ft-encode-batch-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&root);
+        let mut clips = Vec::new();
+        for index in 0..2 {
+            let sample = root.join(format!("clip{index}.mkv"));
+            let args: Vec<String> = [
+                "-hide_banner", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=size=160x120:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=440",
+                "-t", "0.4", "-c:v", "mpeg4", "-c:a", "aac", "-shortest",
+            ]
+            .iter()
+            .map(|item| item.to_string())
+            .chain([sample.to_string_lossy().to_string()])
+            .collect();
+            if !matches!(ffmpeg::run(&ffmpeg, &args), Ok((0, _))) {
+                let _ = fs::remove_dir_all(&root);
+                return;
+            }
+            clips.push(sample);
+        }
+        let out = root.join("out");
+        let mut lines = Vec::new();
+        let summary = run_explicit(
+            Options {
+                source: clips[0].clone(),
+                output: out.clone(),
+                mode: Mode::Custom,
+                codec_index: 0,
+                quality: 30,
+                preset: "medium".into(),
+                concurrency: 2,
+                keep_dv: false,
+                move_success: false,
+                move_error: false,
+                move_grown: false,
+                recursive: false,
+                burn_subtitles: false,
+                show_console: false,
+            },
+            &clips,
+            &mut |message, _| lines.push(message),
+        )
+        .unwrap();
+        assert_eq!(summary.ok + summary.grown, 2, "lines: {lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("✘")), "lines: {lines:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_files_move_into_error_when_enabled() {
+        let Some((_ffmpeg, probe)) = ffmpeg::locate() else {
+            return;
+        };
+        if probe.is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ft-encode-error-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let bad = dir.join("bad.mp4");
+        fs::write(&bad, b"not a video").unwrap();
+        let mut lines = Vec::new();
+        let summary = run_explicit(
+            Options {
+                source: bad.clone(),
+                output: dir.join("out"),
+                mode: Mode::Remux,
+                codec_index: 0,
+                quality: 0,
+                preset: "medium".into(),
+                concurrency: 2,
+                keep_dv: false,
+                move_success: false,
+                move_error: true,
+                move_grown: false,
+                recursive: false,
+                burn_subtitles: false,
+                show_console: false,
+            },
+            &[bad.clone()],
+            &mut |message, _| lines.push(message),
+        )
+        .unwrap();
+        assert_eq!(summary.failed, 1, "lines: {lines:?}");
+        assert!(!bad.exists(), "source should be moved, lines: {lines:?}");
+        assert!(dir.join("out").join("error").join("bad.mp4").is_file(), "lines: {lines:?}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn remuxes_with_real_ffmpeg() {
         let Some((ffmpeg, probe)) = ffmpeg::locate() else {
@@ -1396,9 +2462,15 @@ mod tests {
                 mode: Mode::Remux,
                 codec_index: 0,
                 quality: 0,
-                archive_source: false,
+                preset: "medium".into(),
+                concurrency: 4,
+                keep_dv: false,
+                move_success: false,
+                move_error: false,
+                move_grown: false,
                 recursive: false,
                 burn_subtitles: false,
+                show_console: false,
             },
             &mut |message, _| lines.push(message),
         )
@@ -1411,6 +2483,78 @@ mod tests {
             "lines: {lines:?}"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explicit_files_write_beside_each_source() {
+        let Some((ffmpeg, probe)) = ffmpeg::locate() else {
+            return;
+        };
+        if probe.is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "ft-encode-explicit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir1 = root.join("one");
+        let dir2 = root.join("two");
+        let _ = fs::create_dir_all(&dir1);
+        let _ = fs::create_dir_all(&dir2);
+        let mut clips = Vec::new();
+        for dir in [&dir1, &dir2] {
+            let sample = dir.join("clip.mkv");
+            let args: Vec<String> = [
+                "-hide_banner", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=size=160x120:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=440",
+                "-t", "0.4", "-c:v", "mpeg4", "-c:a", "aac", "-shortest",
+            ]
+            .iter()
+            .map(|item| item.to_string())
+            .chain([sample.to_string_lossy().to_string()])
+            .collect();
+            if !matches!(ffmpeg::run(&ffmpeg, &args), Ok((0, _))) {
+                let _ = fs::remove_dir_all(&root);
+                return;
+            }
+            clips.push(sample);
+        }
+        let mut lines = Vec::new();
+        let summary = run_explicit(
+            Options {
+                source: dir1.clone(),
+                output: PathBuf::new(),
+                mode: Mode::Remux,
+                codec_index: 0,
+                quality: 0,
+                preset: "medium".into(),
+                concurrency: 4,
+                keep_dv: false,
+                move_success: false,
+                move_error: false,
+                move_grown: false,
+                recursive: false,
+                burn_subtitles: false,
+                show_console: false,
+            },
+            &clips,
+            &mut |message, _| lines.push(message),
+        )
+        .unwrap();
+        assert_eq!(summary.ok + summary.grown, 2, "lines: {lines:?}");
+        for dir in [&dir1, &dir2] {
+            assert!(
+                dir.join("clip.mp4").is_file() || dir.join("oversize").join("clip.mp4").is_file(),
+                "{} missing output, lines: {lines:?}",
+                dir.display()
+            );
+        }
+        assert!(lines.iter().any(|line| line.contains("各源文件所在目录")));
+        let _ = fs::remove_dir_all(root);
     }
 
 }

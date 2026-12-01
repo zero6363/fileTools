@@ -5,6 +5,7 @@ export component NumberField inherits Rectangle {
     in property <int> minimum: 1;
     in property <int> maximum: 999;
     in property <int> step: 1;
+    in property <bool> enabled: true;
     callback changed(int);
 
     height: Theme.control-height;
@@ -12,6 +13,7 @@ export component NumberField inherits Rectangle {
     border-width: 1px;
     border-color: Theme.field-border;
     background: Theme.white;
+    opacity: root.enabled ? 1.0 : 0.5;
 
     Text {
         x: 0px;
@@ -30,6 +32,7 @@ export component NumberField inherits Rectangle {
         y: 1px;
         width: 27px;
         height: parent.height - 2px;
+        enabled: root.enabled;
         clicked => {
             if root.value > root.minimum {
                 root.value = max(root.minimum, root.value - root.step);
@@ -53,6 +56,8 @@ export component NumberField inherits Rectangle {
         height: parent.height;
         text: "\{root.value}";
         input-type: number;
+        enabled: root.enabled;
+        read-only: !root.enabled;
         font-size: 15.5px;
         color: Theme.ink;
         horizontal-alignment: center;
@@ -97,6 +102,7 @@ export component NumberField inherits Rectangle {
         y: 1px;
         width: 27px;
         height: parent.height - 2px;
+        enabled: root.enabled;
         clicked => {
             if root.value < root.maximum {
                 root.value = min(root.maximum, root.value + root.step);

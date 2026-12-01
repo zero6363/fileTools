@@ -1,0 +1,217 @@
+import { Theme } from "../theme.slint";
+import { MergeRow } from "../models.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// ⑨ 视频合并：待处理表格（勾选 / 组别 / 文件 / 时长 / 分辨率 / 帧率 / 编码 / 音频 / 大小 / 状态）。
+export component MergePendingList inherits Rectangle {
+    in property <[MergeRow]> rows: [];
+    in property <bool> loading: false;
+    in property <string> loading-text: "正在读取视频信息…";
+
+    callback toggle(int);
+
+    min-height: 380px;
+    border-radius: Theme.radius-panel;
+    border-width: 1px;
+    border-color: Theme.line-soft;
+    background: Theme.surface-subtle;
+    clip: true;
+
+    VerticalLayout {
+        padding-top: 4px;
+        padding-bottom: 4px;
+        padding-left: 8px;
+        padding-right: 24px;
+        spacing: 2px;
+
+        // 表头
+        HorizontalLayout {
+            height: 32px;
+            spacing: 6px;
+            padding-left: 4px;
+            padding-right: 4px;
+
+            Text { width: 20px; text: ""; }
+            Text { width: 36px; text: "组别"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { horizontal-stretch: 1; text: "文件 / 分组"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+            Text { width: 58px; text: "总时长"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 82px; text: "分辨率"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 50px; text: "帧率"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 76px; text: "编码"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 84px; text: "音频"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 68px; text: "大小"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 112px; text: "兼容性/状态"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+        }
+
+        Rectangle { height: 1px; background: Theme.line-soft; }
+
+        if root.loading : HorizontalLayout {
+            height: 30px;
+            spacing: 8px;
+            padding-left: 4px;
+
+            Rectangle { width: 3px; height: 16px; border-radius: 1.5px; background: Theme.accent; }
+            Text {
+                horizontal-stretch: 1;
+                text: root.loading-text;
+                font-size: 14px;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        if !root.loading && root.rows.length == 0 : Text {
+            horizontal-stretch: 1;
+            text: "把视频文件或文件夹拖到这里；只收 mp4 / mkv / ts / flv 等视频格式。\n默认不含子文件夹，可在上方勾选后重新添加文件夹。";
+            font-size: 14px;
+            color: Theme.faint;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+
+        if root.rows.length > 0 : ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: max(self.height, root.rows.length * 40px);
+            vertical-scrollbar-policy: as-needed;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+            VerticalLayout {
+                width: parent.width;
+                spacing: 0px;
+
+                for row[index] in root.rows : Rectangle {
+                    height: row.kind == 0 ? 34px : 40px;
+                    background: row.kind == 0
+                        ? Theme.surface-subtle
+                        : (Math.mod(index, 2) == 0 ? Theme.white : transparent);
+
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        spacing: 6px;
+
+                        Rectangle {
+                            width: 18px;
+                            height: parent.height;
+
+                            Rectangle {
+                                y: (parent.height - 18px) / 2;
+                                width: 18px;
+                                height: 18px;
+                                border-radius: 3px;
+                                border-width: 1px;
+                                border-color: row.muted ? Theme.line : (row.checked ? Theme.accent : Theme.field-border);
+                                background: row.checked ? Theme.accent : Theme.white;
+                                opacity: row.muted ? 0.45 : 1.0;
+
+                                Path {
+                                    visible: row.checked;
+                                    x: 4px;
+                                    y: 5px;
+                                    width: 10px;
+                                    height: 8px;
+                                    viewbox-width: 10;
+                                    viewbox-height: 8;
+                                    commands: "M 0 4 L 3.2 7.2 L 10 0";
+                                    stroke: Theme.white;
+                                    stroke-width: 2px;
+                                    fill: transparent;
+                                }
+                            }
+                        }
+
+                        Text {
+                            width: 36px;
+                            text: row.group;
+                            font-size: 14px;
+                            font-weight: row.kind == 0 ? 600 : 400;
+                            color: row.muted ? Theme.faint : Theme.muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: row.title;
+                            font-size: row.kind == 0 ? 14.5px : 14px;
+                            font-weight: row.kind == 0 ? 600 : 400;
+                            color: row.muted ? Theme.faint : Theme.text-2;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text { width: 58px; text: row.duration; font-size: 14px; color: row.muted ? Theme.faint : Theme.text-2; vertical-alignment: center; overflow: elide; }
+                        Text { width: 82px; text: row.resolution; font-size: 14px; color: row.muted ? Theme.faint : Theme.text-2; vertical-alignment: center; overflow: elide; }
+                        Text { width: 50px; text: row.fps; font-size: 14px; color: row.muted ? Theme.faint : Theme.text-2; vertical-alignment: center; overflow: elide; }
+                        Text { width: 76px; text: row.codec; font-size: 14px; color: row.muted ? Theme.faint : Theme.text-2; vertical-alignment: center; overflow: elide; }
+                        Text { width: 84px; text: row.audio; font-size: 14px; color: row.muted ? Theme.faint : Theme.text-2; vertical-alignment: center; overflow: elide; }
+                        Text { width: 68px; text: row.size; font-size: 14px; color: row.muted ? Theme.faint : Theme.text-2; vertical-alignment: center; overflow: elide; }
+
+                        Rectangle {
+                            width: 112px;
+                            height: parent.height;
+
+                            VerticalLayout {
+                                padding-top: 5px;
+                                padding-bottom: 4px;
+                                spacing: 3px;
+
+                                HorizontalLayout {
+                                    height: 18px;
+                                    spacing: 4px;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: row.status;
+                                        font-size: 13.5px;
+                                        color: row.muted ? Theme.faint : Theme.text-2;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        width: row.speed == "" ? 0px : 34px;
+                                        text: row.speed;
+                                        font-size: 12.5px;
+                                        color: Theme.faint;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 4px;
+                                    width: parent.width;
+                                    border-radius: 2px;
+                                    background: Theme.line-soft;
+                                    clip: true;
+                                    visible: row.progress > 0;
+
+                                    Rectangle {
+                                        height: 4px;
+                                        x: 0px;
+                                        width: parent.width * row.progress / 100;
+                                        border-radius: 2px;
+                                        background: Theme.accent;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    TouchArea {
+                        enabled: !root.loading && !row.muted;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.toggle(index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

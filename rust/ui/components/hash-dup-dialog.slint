@@ -1,0 +1,163 @@
+import { Theme } from "../theme.slint";
+import { HashDupRow } from "../models.slint";
+import { AppButton, ButtonKind } from "./app-button.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// ⑳ 检查重复：按 SHA256 分组列出重复文件，可直接复制路径或定位。
+export component HashDupDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> root-path: "";
+    in property <string> summary-text: "";
+    in property <[HashDupRow]> rows: [];
+
+    callback close();
+    callback copy-path(int);
+    callback reveal(int);
+
+    visible: root.open;
+    z: 190;
+    background: #00000055;
+
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => {}
+    }
+
+    card := Rectangle {
+        width: min(860px, parent.width - 28px);
+        height: min(600px, parent.height - 28px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-modal + 4px;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.white;
+        clip: true;
+        drop-shadow-blur: 32px;
+        drop-shadow-color: #00000044;
+        drop-shadow-offset-y: 10px;
+
+        VerticalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                height: 34px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "检查重复文件";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                AppButton { label: "关闭"; compact: true; kind: ButtonKind.ghost; clicked => { root.close(); } }
+            }
+
+            Text {
+                text: "扫描目录：\{root.root-path}";
+                font-size: 13px;
+                color: Theme.text-2;
+                overflow: elide;
+            }
+            Text {
+                text: root.summary-text;
+                font-size: 12.5px;
+                color: Theme.muted;
+                overflow: elide;
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 180px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: Theme.line-soft;
+                background: Theme.white;
+                clip: true;
+
+                ScrollView {
+                    content-width: self.width;
+                    content-height: max(list.preferred-height, self.height);
+                    vertical-scrollbar-policy: as-needed;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                    list := VerticalLayout {
+                        width: parent.width;
+                        spacing: 1px;
+
+                        for row[index] in root.rows : Rectangle {
+                            height: row.header ? 30px : 30px;
+                            background: row.header ? Theme.surface-subtle : Theme.white;
+
+                            if row.header : HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: row.title;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: row.detail;
+                                    font-size: 12px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            if !row.header : HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 8px;
+                                spacing: 6px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: row.path;
+                                    font-size: 12.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                AppButton {
+                                    label: "复制";
+                                    compact: true;
+                                    kind: ButtonKind.ghost;
+                                    clicked => { root.copy-path(index); }
+                                }
+                                AppButton {
+                                    label: "定位";
+                                    compact: true;
+                                    kind: ButtonKind.ghost;
+                                    clicked => { root.reveal(index); }
+                                }
+                            }
+                        }
+
+                        if root.rows.length == 0 : Text {
+                            height: 70px;
+                            text: "没有发现重复文件。";
+                            font-size: 13px;
+                            color: Theme.faint;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                AppButton { label: "关闭"; compact: true; kind: ButtonKind.primary; clicked => { root.close(); } }
+            }
+        }
+    }
+}

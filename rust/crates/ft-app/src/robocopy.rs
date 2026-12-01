@@ -104,6 +104,13 @@ pub fn run(
     let args = build_args(src, dst, options);
     log(
         format!(
+            "线程数 {}（建议 8–16；机械硬盘/网络共享可从 4–8 起，SSD 可试 16–32；/MT 上限 128，超过后受磁盘或网络带宽限制，未必更快）",
+            options.threads.clamp(1, 128)
+        ),
+        0,
+    );
+    log(
+        format!(
             "Robocopy：{} {}",
             exe.display(),
             args.iter().map(|arg| format!("\"{arg}\"")).collect::<Vec<_>>().join(" ")

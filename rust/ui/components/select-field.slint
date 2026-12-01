@@ -4,6 +4,7 @@ import { ComboBox } from "std-widgets.slint";
 export component SelectField inherits Rectangle {
     in property <[string]> options: [];
     in-out property <int> current-index: 0;
+    in property <bool> enabled: true;
     callback selection-changed(int);
 
     changed current-index => {
@@ -15,12 +16,14 @@ export component SelectField inherits Rectangle {
     border-width: 1px;
     border-color: Theme.field-border;
     background: Theme.white;
+    opacity: root.enabled ? 1.0 : 0.5;
 
     ComboBox {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
+        enabled: root.enabled;
         model: root.options;
         current-index <=> root.current-index;
     }

@@ -42,6 +42,17 @@ pub struct Summary {
     pub folders: usize,
 }
 
+/// 扫描到的一个待分组文件。
+#[derive(Clone, Debug)]
+struct FileEntry {
+    /// 相对源目录的路径（统一用 / 分隔），用于定位源文件、写日志
+    rel: String,
+    /// 纯文件名：移入分组文件夹时只保留文件名，不带原来的子目录层级
+    name: String,
+    /// 文件字节数，按大小排序时使用
+    size: u64,
+}
+
 pub type LogFn<'a> = &'a mut dyn FnMut(String, u8);
 
 pub fn clean_value(value: &str) -> String {
@@ -140,6 +151,24 @@ fn empty_message(suffix: &str) -> String {
     }
 }
 
+fn scope_desc(recursive: bool) -> &'static str {
+    if recursive {
+        "遍历所有子文件夹"
+    } else {
+        "仅根目录"
+    }
+}
+
+fn flatten_note(recursive: bool, target: &str) -> Option<String> {
+    if recursive {
+        Some(format!(
+            "子目录里的文件会直接移入{target}（平铺，不保留原来的文件夹层级）。"
+        ))
+    } else {
+        None
+    }
+}
+
 fn sort_desc(sort: SortKey, descending: bool) -> String {
     let key = match sort {
         SortKey::Name => "文件名",
@@ -154,19 +183,26 @@ fn list_files(
     sort: SortKey,
     descending: bool,
     recursive: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<FileEntry>, String> {
     let match_all = suffix.is_empty() || suffix == ALL_FILES;
     let suffix_lower = suffix.to_lowercase();
-    let mut names = Vec::new();
+    let mut files = Vec::new();
 
-    fn visit_dir(dir: &Path, source: &Path, recursive: bool, match_all: bool, suffix_lower: &str, names: &mut Vec<String>) {
+    fn visit_dir(
+        dir: &Path,
+        source: &Path,
+        recursive: bool,
+        match_all: bool,
+        suffix_lower: &str,
+        files: &mut Vec<FileEntry>,
+    ) {
         let Ok(read_dir) = fs::read_dir(dir) else { return };
         for entry in read_dir.flatten() {
             let path = entry.path();
             let Ok(metadata) = fs::metadata(&path) else { continue };
             if metadata.is_dir() {
                 if recursive {
-                    visit_dir(&path, source, recursive, match_all, suffix_lower, names);
+                    visit_dir(&path, source, recursive, match_all, suffix_lower, files);
                 }
                 continue;
             }
@@ -174,7 +210,7 @@ fn list_files(
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if !match_all && !name.to_lowercase().ends_with(&suffix_lower) {
+            if !match_all && !name.to_lowercase().ends_with(suffix_lower) {
                 continue;
             }
             let rel = path
@@ -182,37 +218,44 @@ fn list_files(
                 .unwrap_or(Path::new(&name))
                 .to_string_lossy()
                 .replace('\\', "/");
-            names.push(rel);
+            files.push(FileEntry {
+                rel,
+                name,
+                size: metadata.len(),
+            });
         }
     }
 
-    visit_dir(source, source, recursive, match_all, &suffix_lower, &mut names);
+    visit_dir(source, source, recursive, match_all, &suffix_lower, &mut files);
 
-    names.sort();
+    // 先按文件名、再按相对路径排序，保证同名文件来自不同子目录时顺序也固定。
+    files.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.rel.cmp(&b.rel)));
     match sort {
         SortKey::Name => {
             if descending {
-                names.sort_by(|a, b| b.cmp(a));
+                files.reverse();
             }
         }
         SortKey::Size => {
-            let mut records: Vec<(String, u64)> = names
-                .into_iter()
-                .map(|name| {
-                    let size = fs::metadata(source.join(&name))
-                        .map(|meta| meta.len())
-                        .unwrap_or(0);
-                    (name, size)
-                })
-                .collect();
-            records.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            // 按大小升序；大小相同按文件名升序，结果可复现（与旧版一致）。
+            files.sort_by(|a, b| {
+                a.size
+                    .cmp(&b.size)
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.rel.cmp(&b.rel))
+            });
             if descending {
-                records.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                // 体积降序；体积相同仍按文件名升序。
+                files.sort_by(|a, b| {
+                    b.size
+                        .cmp(&a.size)
+                        .then_with(|| a.name.cmp(&b.name))
+                        .then_with(|| a.rel.cmp(&b.rel))
+                });
             }
-            names = records.into_iter().map(|item| item.0).collect();
         }
     }
-    Ok(names)
+    Ok(files)
 }
 
 fn log_summary(log: &mut dyn FnMut(String, u8), mode: GroupMode, summary: &Summary) {
@@ -277,9 +320,10 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
     let total_groups = files.len().div_ceil(per_group);
     log(
         format!(
-            "共找到 {} 个文件（{}），按{}排序后，每组 {} 个分为 {} 组（文件夹名前缀 {}_）...",
+            "共找到 {} 个文件（{}，{}），按{}排序后，每组 {} 个分为 {} 组（文件夹名前缀 {}_）...",
             files.len(),
             suffix_desc(&suffix),
+            scope_desc(options.recursive),
             sort_desc(options.sort, options.descending),
             per_group,
             total_groups,
@@ -287,6 +331,9 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
         ),
         0,
     );
+    if let Some(note) = flatten_note(options.recursive, "分组文件夹") {
+        log(note, 0);
+    }
 
     for group_index in 1..=total_groups {
         let group_dir = options.source.join(format!("{prefix}_{group_index}"));
@@ -320,20 +367,17 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
             }
         }
 
-        for name in chunk {
-            let source_path = options.source.join(name);
-            let target_path = group_dir.join(name);
-            if let Some(parent) = target_path.parent() {
-                if let Err(err) = fs::create_dir_all(parent) {
-                    summary.failed += 1;
-                    log(format!("  创建目标目录失败：{}（{err}）", parent.display()), 2);
-                    continue;
-                }
-            }
+        for entry in chunk {
+            let source_path = options.source.join(&entry.rel);
+            // 只取文件名：子目录里的文件也直接放进分组文件夹，不重建原来的层级
+            let target_path = group_dir.join(&entry.name);
             if fsops::path_exists(&target_path) {
                 summary.skipped += 1;
                 log(
-                    format!("  跳过（分组文件夹内已存在同名文件，防止覆盖）：{name}"),
+                    format!(
+                        "  跳过（分组文件夹内已存在同名文件，防止覆盖）：{}",
+                        entry.rel
+                    ),
                     2,
                 );
                 continue;
@@ -342,7 +386,7 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
                 Ok(()) => summary.moved += 1,
                 Err(err) => {
                     summary.failed += 1;
-                    log(format!("  移动失败：{name} -> {err}"), 2);
+                    log(format!("  移动失败：{} -> {err}", entry.rel), 2);
                 }
             }
         }
@@ -374,12 +418,16 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
 
     log(
         format!(
-            "共找到 {} 个文件（{}），按修改时间归入 年-月 文件夹...",
+            "共找到 {} 个文件（{}，{}），按修改时间归入 年-月 文件夹...",
             files.len(),
-            suffix_desc(&suffix)
+            suffix_desc(&suffix),
+            scope_desc(options.recursive)
         ),
         0,
     );
+    if let Some(note) = flatten_note(options.recursive, "月份文件夹") {
+        log(note, 0);
+    }
 
     let mut summary = Summary {
         files: files.len(),
@@ -387,13 +435,13 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
     };
     let mut folders = HashSet::new();
 
-    for name in &files {
-        let source_path = options.source.join(name);
+    for entry in &files {
+        let source_path = options.source.join(&entry.rel);
         let modified = match fs::metadata(&source_path).and_then(|meta| meta.modified()) {
             Ok(time) => time,
             Err(err) => {
                 summary.failed += 1;
-                log(format!("  读取修改时间失败：{name} -> {err}"), 2);
+                log(format!("  读取修改时间失败：{} -> {err}", entry.rel), 2);
                 continue;
             }
         };
@@ -404,7 +452,10 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
             if fsops::path_exists(&folder_path) && !folder_path.is_dir() {
                 summary.failed += 1;
                 log(
-                    format!("目标路径已被同名文件占用，跳过：{name} -> {folder_name}"),
+                    format!(
+                        "目标路径已被同名文件占用，跳过：{} -> {folder_name}",
+                        entry.rel
+                    ),
                     2,
                 );
                 continue;
@@ -423,18 +474,15 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
             }
         }
 
-        let target_path = folder_path.join(name);
-        if let Some(parent) = target_path.parent() {
-            if let Err(err) = fs::create_dir_all(parent) {
-                summary.failed += 1;
-                log(format!("  创建目标目录失败：{}（{err}）", parent.display()), 2);
-                continue;
-            }
-        }
+        // 只取文件名：子目录里的文件也直接放进月份文件夹，不重建原来的层级
+        let target_path = folder_path.join(&entry.name);
         if fsops::path_exists(&target_path) {
             summary.skipped += 1;
             log(
-                format!("  跳过（{folder_name} 内已存在同名文件，防止覆盖）：{name}"),
+                format!(
+                    "  跳过（{folder_name} 内已存在同名文件，防止覆盖）：{}",
+                    entry.rel
+                ),
                 2,
             );
             continue;
@@ -451,7 +499,7 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
             }
             Err(err) => {
                 summary.failed += 1;
-                log(format!("  移动失败：{name} -> {err}"), 2);
+                log(format!("  移动失败：{} -> {err}", entry.rel), 2);
             }
         }
     }
@@ -491,6 +539,14 @@ mod tests {
 
         fn file(&self, name: &str, bytes: &[u8]) {
             let mut file = fs::File::create(self.path.join(name)).unwrap();
+            file.write_all(bytes).unwrap();
+        }
+
+        /// 在子目录里建文件（相对路径用 / 分隔），用于递归相关用例
+        fn sub_file(&self, rel: &str, bytes: &[u8]) {
+            let path = self.path.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = fs::File::create(path).unwrap();
             file.write_all(bytes).unwrap();
         }
     }
@@ -619,5 +675,95 @@ mod tests {
         let (summary, _) = capture(options);
         assert_eq!(summary.moved, 2);
         assert_eq!(summary.folders, 2);
+    }
+
+    #[test]
+    fn recursive_grouping_flattens_subfolders_into_group_folder() {
+        let dir = TempDir::new("recursive-flat");
+        dir.file("root.jpg", b"1");
+        dir.sub_file("sub/a.jpg", b"2");
+        dir.sub_file("sub/deep/b.jpg", b"3");
+        let options = Options {
+            mode: GroupMode::Count,
+            source: dir.path.clone(),
+            recursive: true,
+            suffix: ".jpg".into(),
+            per_group: 10,
+            prefix: "flat".into(),
+            sort: SortKey::Name,
+            descending: false,
+        };
+        let (summary, messages) = capture(options);
+        assert_eq!(summary.files, 3);
+        assert_eq!(summary.moved, 3);
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(summary.folders, 1);
+        // 文件直接落在分组文件夹里，不重建 sub / deep 层级
+        assert!(dir.path.join("flat_1/root.jpg").exists());
+        assert!(dir.path.join("flat_1/a.jpg").exists());
+        assert!(dir.path.join("flat_1/b.jpg").exists());
+        assert!(!dir.path.join("flat_1/sub").exists());
+        assert!(messages.iter().any(|line| line.contains("遍历所有子文件夹")));
+        assert!(messages.iter().any(|line| line.contains("不保留原来的文件夹层级")));
+    }
+
+    #[test]
+    fn recursive_grouping_skips_same_name_from_other_subfolder() {
+        let dir = TempDir::new("recursive-dup");
+        dir.sub_file("a/dup.jpg", b"a");
+        dir.sub_file("b/dup.jpg", b"b");
+        let options = Options {
+            mode: GroupMode::Count,
+            source: dir.path.clone(),
+            recursive: true,
+            suffix: ".jpg".into(),
+            per_group: 10,
+            prefix: "g".into(),
+            sort: SortKey::Name,
+            descending: false,
+        };
+        let (summary, messages) = capture(options);
+        assert_eq!(summary.files, 2);
+        assert_eq!(summary.moved, 1);
+        assert_eq!(summary.skipped, 1);
+        // a/dup.jpg 先按相对路径排到前面并移入分组文件夹，b/dup.jpg 同名跳过、留在原处
+        assert_eq!(
+            fs::read_to_string(dir.path.join("g_1/dup.jpg")).unwrap(),
+            "a"
+        );
+        assert_eq!(fs::read_to_string(dir.path.join("b/dup.jpg")).unwrap(), "b");
+        assert!(messages
+            .iter()
+            .any(|line| line.contains("跳过") && line.contains("b/dup.jpg")));
+    }
+
+    #[test]
+    fn recursive_year_month_flattens_into_month_folder() {
+        let dir = TempDir::new("recursive-month");
+        dir.sub_file("sub/a.txt", b"x");
+        let stamp = UNIX_EPOCH + Duration::from_secs(1_780_000_000);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path.join("sub/a.txt"))
+            .unwrap();
+        file.set_modified(stamp).unwrap();
+        drop(file);
+        let folder = format_year_month(stamp);
+
+        let options = Options {
+            mode: GroupMode::YearMonth,
+            source: dir.path.clone(),
+            recursive: true,
+            suffix: "*".into(),
+            per_group: 1,
+            prefix: "Group".into(),
+            sort: SortKey::Name,
+            descending: false,
+        };
+        let (summary, _) = capture(options);
+        assert_eq!(summary.moved, 1);
+        assert_eq!(summary.folders, 1);
+        assert!(dir.path.join(&folder).join("a.txt").exists());
+        assert!(!dir.path.join(&folder).join("sub").exists());
     }
 }

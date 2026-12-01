@@ -9,6 +9,10 @@
 cargo run -p ft-app -- --page=8      # --page 为 0 起的导航序号
 ```
 
+日常改完代码要试跑，双击 `rust\测试启动.bat` 即可：它会先编译 debug 版再启动，不做打包；
+命令行参数会原样转给程序（如 `测试启动.bat --page=8`、`测试启动.bat --cli 1 --src D:\样本`）。
+脚本会在编译前检查 `ft-app.exe` 是否还在运行（Windows 会锁住 exe，导致覆盖失败）。
+
 工具链由 `rust-toolchain.toml` 固定为 `stable-x86_64-pc-windows-msvc`：
 
 - 本机已装 VS 生成工具 2022（`D:\ProgramData\VSBuildTools`），Rust 会自动找到 `link.exe`，不需要开「开发者命令提示符」。
@@ -43,7 +47,7 @@ ft-app.exe --cli 7  --src D:\样本 --select 0 --text 2 --number 2
 ## 测试
 
 ```powershell
-cargo test --release -p ft-app          # 86 项单测
+cargo test --release -p ft-app          # 120 项单测
 python rust\tests\diff\run_diff.py      # 29 项 Python ↔ Rust 差分
 ```
 

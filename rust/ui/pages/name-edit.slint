@@ -13,7 +13,7 @@ import { AppButton, ButtonKind } from "../components/app-button.slint";
 export component NameEditPage inherits Rectangle {
     in-out property <bool> recursive: true;
     in-out property <bool> dirs-only: false;
-    in-out property <int> mode-index: 1;
+    in-out property <int> mode-index: 0;
     in-out property <int> seq-mode-index: 0;
     in-out property <int> seq-width: 3;
     in-out property <int> start-number: 1;
@@ -21,7 +21,7 @@ export component NameEditPage inherits Rectangle {
     in-out property <int> del-count: 1;
     in-out property <bool> from-end: false;
     in-out property <string> add-text: "";
-    in-out property <bool> add-at-end: false;
+    in-out property <int> add-pos: 1;
     in-out property <string> find-text: "";
     in-out property <string> repl-text: "";
     in-out property <bool> include-ext: false;
@@ -34,6 +34,9 @@ export component NameEditPage inherits Rectangle {
     in-out property <[LogLine]> logs: [];
     in-out property <string> status-note: "先添加文件/文件夹并预览，确认无误后再执行；操作前请备份。";
     in-out property <bool> running: false;
+    in-out property <bool> log-expanded: false;
+    in-out property <bool> loading: false;
+    in-out property <string> loading-text: "正在读取…";
 
     callback add-files();
     callback add-folder();
@@ -45,14 +48,16 @@ export component NameEditPage inherits Rectangle {
     callback recursive-changed(bool);
     callback files-dropped([string]);
     pure callback dropped-files(data-transfer) -> [string];
+    callback log-clear();
+    callback log-copy();
 
     property <string> mode-hint: root.mode-index == 0
-        ? "序号命名：可全部改为序号，或把序号加到原名前面"
+        ? "序号重命名：可全部改为序号，或把序号加到原名前面"
         : root.mode-index == 1
-        ? "位数从 1 开始；默认只删主文件名、不动后缀；删后为空自动跳过"
+        ? "文字从第 N 位开始插入（1 = 最前面，超出长度则追加到末尾）；后缀位置不变"
         : root.mode-index == 2
-        ? "文字加在主文件名前/后（后缀位置不变）；文字为空时不处理"
-        : "替换主文件名中的文字，后缀不变；「替换为」留空即删除该文字";
+        ? "替换主文件名中的文字，后缀不变；「替换为」留空即删除该文字"
+        : "位数从 1 开始；默认只删主文件名、不动后缀；删后为空自动跳过";
 
     background: Theme.white;
 
@@ -73,7 +78,7 @@ export component NameEditPage inherits Rectangle {
         Text {
             height: 38px;
             width: parent.width;
-            text: "拖入文件/文件夹，按四种模式改写名称：序号命名、删除字符、添加文字、替换文字。\n"
+            text: "拖入文件/文件夹，按四种模式改写名称：序号重命名、添加文字、替换文字、删除文字。\n"
                 + "默认只改主文件名、后缀位置不变；「仅处理文件夹」时忽略文件；两阶段执行，绝不覆盖同名文件。";
             font-size: 14.5px;
             color: Theme.muted;
@@ -95,10 +100,12 @@ export component NameEditPage inherits Rectangle {
                 vertical-scrollbar-policy: always-off;
 
                 VerticalLayout {
-                    // 右侧留出滚动条宽度 + 间距，避免内容贴着滚动条。
-                    width: min(900px, parent.width - 42px);
-                    spacing: 5px;
-                    padding-bottom: 2px;
+                    // 内容铺满可用宽度并强制从左排起：窗口拉宽时整体左对齐，
+                    // 列表跟着变宽，尽量减少横向滚动条。右侧留给页面滚动条。
+                    width: parent.width;
+                    padding-right: 42px;
+                    spacing: 6px;
+                    padding-bottom: 4px;
 
                     HorizontalLayout {
                         height: 32px;
@@ -106,7 +113,7 @@ export component NameEditPage inherits Rectangle {
 
                         AppButton {
                             label: "添加文件";
-                            enabled: !root.running && !root.dirs-only;
+                            enabled: !root.running && !root.loading && !root.dirs-only;
                             clicked => {
                                 root.add-files();
                             }
@@ -114,7 +121,7 @@ export component NameEditPage inherits Rectangle {
 
                         AppButton {
                             label: "添加文件夹";
-                            enabled: !root.running;
+                            enabled: !root.running && !root.loading;
                             clicked => {
                                 root.add-folder();
                             }
@@ -123,10 +130,34 @@ export component NameEditPage inherits Rectangle {
                         AppButton {
                             label: "清空列表";
                             kind: ButtonKind.ghost;
-                            enabled: !root.running;
+                            enabled: !root.running && !root.loading;
                             clicked => {
                                 root.clear-list();
                             }
+                        }
+                    }
+
+                    // 大量文件展开时显示读取进度，避免看起来像没反应。
+                    if root.loading : HorizontalLayout {
+                        height: 24px;
+                        spacing: 8px;
+                        padding-left: 2px;
+                        alignment: start;
+
+                        Rectangle {
+                            width: 3px;
+                            height: 14px;
+                            border-radius: 1.5px;
+                            background: Theme.accent;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.loading-text;
+                            font-size: 14px;
+                            color: Theme.accent;
+                            horizontal-alignment: left;
+                            vertical-alignment: center;
                         }
                     }
 
@@ -150,11 +181,27 @@ export component NameEditPage inherits Rectangle {
                             color: Theme.muted;
                             vertical-alignment: center;
                         }
+                    }
+
+                    // 输入范围的两个勾选项收在同一行，避免一个在左一个在右。
+                    HorizontalLayout {
+                        height: 24px;
+                        spacing: 28px;
+                        padding-left: 2px;
+
+                        Checkbox {
+                            label: "仅处理文件夹";
+                            checked <=> root.dirs-only;
+                            enabled: !root.loading;
+                            toggled(value) => {
+                                root.dirs-mode-changed(value);
+                            }
+                        }
 
                         Checkbox {
                             label: "添加文件夹时遍历子目录";
                             checked <=> root.recursive;
-                            enabled: !root.dirs-only;
+                            enabled: !root.dirs-only && !root.loading;
                             toggled(value) => {
                                 root.recursive-changed(value);
                             }
@@ -175,23 +222,15 @@ export component NameEditPage inherits Rectangle {
 
                         Segmented {
                             width: 452px;
-                            options: ["序号命名", "删除字符", "添加文字", "替换文字"];
+                            options: ["序号重命名", "添加文字", "替换文字", "删除文字"];
                             current-index <=> root.mode-index;
                             changed(index) => {
                                 root.mode-changed(index);
                             }
                         }
-
-                        Checkbox {
-                            label: "仅处理文件夹";
-                            checked <=> root.dirs-only;
-                            toggled(value) => {
-                                root.dirs-mode-changed(value);
-                            }
-                        }
                     }
 
-                    // 序号命名参数（集成原 06 序号重命名）
+                    // 序号重命名参数（集成原 06 序号重命名，模式 0）
                     if root.mode-index == 0 : HorizontalLayout {
                         height: 32px;
                         spacing: 8px;
@@ -210,6 +249,13 @@ export component NameEditPage inherits Rectangle {
                             options: ["全部改为序号", "添加序号到前面"];
                             current-index <=> root.seq-mode-index;
                         }
+                    }
+
+                    // 序号位数 / 起始序号单独一行，窄窗口也不会撑出横向滚动。
+                    if root.mode-index == 0 : HorizontalLayout {
+                        height: 32px;
+                        spacing: 12px;
+                        padding-left: 2px;
 
                         Text {
                             width: Theme.label-column;
@@ -217,7 +263,6 @@ export component NameEditPage inherits Rectangle {
                             font-size: 15.5px;
                             color: Theme.text-2;
                             vertical-alignment: center;
-                            horizontal-alignment: right;
                         }
 
                         NumberField {
@@ -244,8 +289,8 @@ export component NameEditPage inherits Rectangle {
                         }
                     }
 
-                    // 删除字符参数
-                    if root.mode-index == 1 : HorizontalLayout {
+                    // 删除文字参数（模式 3）
+                    if root.mode-index == 3 : HorizontalLayout {
                         height: 32px;
                         spacing: 8px;
                         padding-left: 2px;
@@ -290,8 +335,8 @@ export component NameEditPage inherits Rectangle {
                         }
                     }
 
-                    // 添加文字参数
-                    if root.mode-index == 2 : HorizontalLayout {
+                    // 添加文字参数（模式 1）
+                    if root.mode-index == 1 : HorizontalLayout {
                         height: 32px;
                         spacing: 8px;
                         padding-left: 2px;
@@ -311,25 +356,23 @@ export component NameEditPage inherits Rectangle {
                         }
 
                         Text {
-                            width: 60px;
-                            text: "位置：";
+                            width: 112px;
+                            text: "第几位开始：";
                             font-size: 15.5px;
                             color: Theme.text-2;
                             vertical-alignment: center;
                         }
 
-                        Segmented {
-                            width: 132px;
-                            options: ["前面", "后面"];
-                            current-index: root.add-at-end ? 1 : 0;
-                            changed(index) => {
-                                root.add-at-end = index == 1;
-                            }
+                        NumberField {
+                            width: 112px;
+                            value <=> root.add-pos;
+                            minimum: 1;
+                            maximum: 999;
                         }
                     }
 
-                    // 替换文字参数
-                    if root.mode-index == 3 : HorizontalLayout {
+                    // 替换文字参数（模式 2）
+                    if root.mode-index == 2 : HorizontalLayout {
                         height: 32px;
                         spacing: 8px;
                         padding-left: 2px;
@@ -387,12 +430,12 @@ export component NameEditPage inherits Rectangle {
                     HorizontalLayout {
                         height: 32px;
                         spacing: 8px;
-                        padding-left: Theme.label-column + 8px;
+                        padding-left: 2px;
 
                         AppButton {
                             label: "预览重命名结果";
                             kind: ButtonKind.primary;
-                            enabled: !root.running;
+                            enabled: !root.running && !root.loading;
                             clicked => {
                                 root.preview();
                             }
@@ -400,11 +443,58 @@ export component NameEditPage inherits Rectangle {
 
                         AppButton {
                             label: "执行重命名";
-                            enabled: !root.running;
+                            enabled: !root.running && !root.loading;
                             clicked => {
                                 root.execute();
                             }
                         }
+                    }
+
+                    // 预览对照与执行日志同属这个滚动区域：整个内页一体上下滚动，
+                    // 往下滚就能看到「原名 / 改名后 / 日志」三张列表。
+                    HorizontalLayout {
+                        height: 280px;
+                        spacing: 10px;
+
+                        RenameListPanelWithBar {
+                            horizontal-stretch: 1;
+                            title: "原名（完整路径）";
+                            rows: root.rows;
+                            use-new: false;
+                            content-width: root.old-list-width;
+                            empty-text: "点「预览重命名结果」生成对照清单。";
+                        }
+
+                        RenameListPanelWithBar {
+                            horizontal-stretch: 1;
+                            title: "改名后（完整路径）";
+                            rows: root.rows;
+                            use-new: true;
+                            content-width: root.new-list-width;
+                            empty-text: "点「预览重命名结果」生成对照清单。";
+                        }
+                    }
+
+                    LogPanel {
+                        height: root.log-expanded ? 170px : 48px;
+                        panel-min-height: 170px;
+                        collapsible: true;
+                        expanded <=> root.log-expanded;
+                        lines: root.logs;
+                        clear => { root.log-clear(); }
+                        copy => { root.log-copy(); }
+                        title: "执行日志";
+                        empty-text: "暂无日志。";
+                    }
+
+                    Text {
+                        height: 22px;
+                        width: parent.width;
+                        text: root.status-note;
+                        font-size: 14.5px;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
 
                 }
@@ -420,64 +510,6 @@ export component NameEditPage inherits Rectangle {
                 maximum: max(0px, page-sv.content-height - page-sv.visible-height);
                 page-size: page-sv.visible-height;
             }
-        }
-
-        Rectangle {
-            height: 6px;
-            background: transparent;
-        }
-
-        // 预览结果：原名 / 改名后左右并排对比。
-        // 放在 ScrollView 外的普通 VerticalLayout 中（与 02 页一致），
-        // 确保 HorizontalLayout 能正确分配子项高度。
-        HorizontalLayout {
-            height: 150px;
-            spacing: 10px;
-
-            RenameListPanelWithBar {
-                horizontal-stretch: 1;
-                title: "原名（完整路径）";
-                rows: root.rows;
-                use-new: false;
-                content-width: root.old-list-width;
-                empty-text: "点「预览重命名结果」生成对照清单。";
-            }
-
-            RenameListPanelWithBar {
-                horizontal-stretch: 1;
-                title: "改名后（完整路径）";
-                rows: root.rows;
-                use-new: true;
-                content-width: root.new-list-width;
-            }
-        }
-
-        Rectangle {
-            height: 6px;
-            background: transparent;
-        }
-
-        LogPanel {
-            height: 116px;
-            panel-min-height: 116px;
-            lines: root.logs;
-            title: "执行日志";
-            empty-text: "暂无日志。";
-        }
-
-        Rectangle {
-            height: 6px;
-            background: transparent;
-        }
-
-        Text {
-            height: 22px;
-            width: parent.width;
-            text: root.status-note;
-            font-size: 14.5px;
-            color: Theme.faint;
-            vertical-alignment: center;
-            overflow: elide;
         }
     }
 

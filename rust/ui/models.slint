@@ -14,6 +14,8 @@ export struct LogLine {
     time: string,
     message: string,
     level: int,
+    /// 估算的字符数，用于关闭自动换行时计算日志画布宽度。
+    chars: int,
 }
 
 export struct RenameRow {
@@ -26,6 +28,103 @@ export struct MergeRow {
     kind: int,
     checked: bool,
     muted: bool,
+    group: string,
     title: string,
-    meta: string,
+    duration: string,
+    resolution: string,
+    fps: string,
+    codec: string,
+    audio: string,
+    size: string,
+    status: string,
+    progress: int,
+    speed: string,
+}
+
+// ⑧ 视频压制的待处理视频行
+export struct VideoItem {
+    path: string,
+    name: string,
+    dir: string,
+    duration: string,
+    resolution: string,
+    fps: string,
+    codec: string,
+    subtitle: string,
+    status: string,
+    speed: string,
+    progress: int,
+    selected: bool,
+}
+
+// ⑬ 图片压缩的待处理图片行
+export struct ImageItem {
+    path: string,
+    name: string,
+    dir: string,
+    resolution: string,
+    format: string,
+    size: string,
+    status: string,
+    /// 源/当前量化质量；非 JPEG 或未知时为 —
+    quality: string,
+    /// 压缩后大小；未处理/跳过时为 —
+    after-size: string,
+    /// 节省比例或跳过原因简称
+    saved: string,
+    /// 0=未处理 1=压缩成功 2=变大 3=通过 4=动图 5=只读 6=失败
+    category: int,
+}
+
+// ⑳ 硬盘哈希扫描：结果表行
+export struct HashRow {
+    checked: bool,
+    rel: string,
+    size: string,
+    mtime: string,
+    last: string,
+    sha: string,
+    status: string,
+    /// 0=有效 1=新增 2=变更 3=缺失 4=恢复 5=补哈希
+    kind: int,
+}
+
+// ⑳ 管理扫描目录：目录行
+export struct HashRoot {
+    checked: bool,
+    path: string,
+    db: string,
+    records: string,
+    last: string,
+    mode: string,
+    enabled: bool,
+}
+
+// ⑳ 镜像比对：左右对齐的一行
+export struct HashMirrorRow {
+    /// 0=内容不同 1=左侧有更新 2=右侧有更新 3=只在左边 4=只在右边 5=内容一致
+    kind: int,
+    left-rel: string,
+    right-rel: string,
+    left-size: string,
+    right-size: string,
+    left-time: string,
+    right-time: string,
+    left-sha: string,
+    right-sha: string,
+    has-left: bool,
+    has-right: bool,
+}
+
+// ⑳ 检查重复：分组标题或组内文件
+export struct HashDupRow {
+    header: bool,
+    title: string,
+    path: string,
+    detail: string,
+}
+
+/// 目录输入框把自身位置注册给原生拖放路由；拖到框上时填路径而不是加列表。
+export global PathDropBridge {
+    callback register(int, int, length, length, length, length);
 }

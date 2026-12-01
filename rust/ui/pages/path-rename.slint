@@ -1,11 +1,12 @@
 import { Theme } from "../theme.slint";
-import { RenameRow } from "../models.slint";
-import { TextEdit } from "std-widgets.slint";
+import { RenameRow, LogLine } from "../models.slint";
 import { PageHeader } from "../components/page-header.slint";
 import { RenameListPanelWithBar } from "../components/rename-list-panel.slint";
 import { PathRow } from "../components/path-row.slint";
 import { Checkbox } from "../components/checkbox.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { LogPanel } from "../components/log-panel.slint";
+import { ScrollView } from "std-widgets.slint";
 
 export component PathRenamePage inherits Rectangle {
     in-out property <string> source-text: "";
@@ -14,7 +15,8 @@ export component PathRenamePage inherits Rectangle {
     in-out property <[RenameRow]> rows: [];
     in-out property <length> old-list-width: 0px;
     in-out property <length> new-list-width: 0px;
-    in-out property <string> long-paths: "无超长路径文件";
+    in-out property <[LogLine]> logs: [];
+    in-out property <bool> log-expanded: false;
     in-out property <string> status-note: "先预览，确认无误后再执行；操作前请备份文件。";
     in-out property <bool> running: false;
 
@@ -23,12 +25,22 @@ export component PathRenamePage inherits Rectangle {
     callback preview();
     callback execute();
     callback clear-preview();
+    callback log-clear();
+    callback log-copy();
 
     background: Theme.white;
 
-    VerticalLayout {
+    // 整页纵向滚动：小窗口下参数区和日志都能滚到。
+    ScrollView {
         width: parent.width;
         height: parent.height;
+        content-width: self.width;
+        content-height: max(page-body.preferred-height, self.height);
+        vertical-scrollbar-policy: as-needed;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+        page-body := VerticalLayout {
+        width: parent.width;
         padding-top: Theme.page-pad-top;
         padding-bottom: 14px;
         padding-left: Theme.page-pad-x;
@@ -55,7 +67,7 @@ export component PathRenamePage inherits Rectangle {
         }
 
         VerticalLayout {
-            width: 860px;
+            width: page-body.width - Theme.page-pad-x * 2;
             spacing: 8px;
 
             HorizontalLayout {
@@ -72,6 +84,8 @@ export component PathRenamePage inherits Rectangle {
 
                 PathRow {
                     text <=> root.source-text;
+                    page: 1;
+                    field: 0;
                     placeholder: "选择或粘贴要处理的文件夹";
                     browse-label: "选择文件夹";
                     browse => {
@@ -132,56 +146,40 @@ export component PathRenamePage inherits Rectangle {
                 }
             }
 
-            HorizontalLayout {
-                vertical-stretch: 1;
-                min-height: 190px;
-                spacing: 8px;
+            Rectangle {
+                height: 320px;
 
-                RenameListPanelWithBar {
-                    horizontal-stretch: 1;
-                    title: "原文件(相对路径)";
-                    rows: root.rows;
-                    use-new: false;
-                    content-width: root.old-list-width;
-                }
+                HorizontalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    spacing: 8px;
 
-                RenameListPanelWithBar {
-                    horizontal-stretch: 1;
-                    title: "重命名后(相对路径)";
-                    rows: root.rows;
-                    use-new: true;
-                    content-width: root.new-list-width;
+                    RenameListPanelWithBar {
+                        horizontal-stretch: 1;
+                        title: "原文件(相对路径)";
+                        rows: root.rows;
+                        use-new: false;
+                        content-width: root.old-list-width;
+                    }
+
+                    RenameListPanelWithBar {
+                        horizontal-stretch: 1;
+                        title: "重命名后(相对路径)";
+                        rows: root.rows;
+                        use-new: true;
+                        content-width: root.new-list-width;
+                    }
                 }
             }
 
-            Rectangle {
-                height: 86px;
-                border-radius: Theme.radius-panel;
-                border-width: 1px;
-                border-color: Theme.line-soft;
-                background: Theme.surface-subtle;
-                clip: true;
-
-                VerticalLayout {
-                    padding: 8px;
-                    spacing: 4px;
-
-                    Text {
-                        height: 16px;
-                        text: "因重命名后路径超过 255 字符被跳过的文件";
-                        font-size: 14.5px;
-                        font-weight: 600;
-                        color: Theme.muted;
-                        vertical-alignment: center;
-                    }
-
-                    TextEdit {
-                        vertical-stretch: 1;
-                        text: root.long-paths;
-                        read-only: true;
-                        font-size: 14.5px;
-                    }
-                }
+            LogPanel {
+                height: root.log-expanded ? 180px : 48px;
+                lines: root.logs;
+                clear => { root.log-clear(); }
+                copy => { root.log-copy(); }
+                empty-text: "尚无日志。超长路径等跳过信息会显示在这里。";
+                collapsible: true;
+                expanded <=> root.log-expanded;
             }
         }
 
@@ -199,5 +197,6 @@ export component PathRenamePage inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
+    }
     }
 }

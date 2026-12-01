@@ -1,6 +1,6 @@
 [package]
 name = "ft-app"
-version = "0.1.0"
+version = "3.2.3"
 edition = "2024"
 build = "build.rs"
 
@@ -22,3 +22,4 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 [build-dependencies]
 slint-build = "1.19"
+winresource = "0.1"

@@ -9,7 +9,7 @@ export component RenameListPanel inherits Rectangle {
     in property <[RenameRow]> rows: [];
     in property <bool> use-new: false;
     in property <length> content-width: 900px;
-    in property <length> row-height: 24px;
+    in property <length> row-height: 32px;
     in property <string> empty-text: "";
 
     out property <bool> has-hbar: content-width > self.width + 1px;
@@ -26,12 +26,12 @@ export component RenameListPanel inherits Rectangle {
     HorizontalLayout {
         y: 0px;
         width: root.width;
-        height: 28px;
+        height: 32px;
         padding-left: 10px;
 
         Text {
             text: root.title;
-            font-size: 14.5px;
+            font-size: 15px;
             font-weight: 600;
             color: Theme.muted;
             vertical-alignment: center;
@@ -40,7 +40,7 @@ export component RenameListPanel inherits Rectangle {
     }
 
     Rectangle {
-        y: 28px;
+        y: 32px;
         width: root.width;
         height: 1px;
         background: Theme.line-soft;
@@ -48,16 +48,18 @@ export component RenameListPanel inherits Rectangle {
 
     sv := ScrollView {
         x: 0px;
-        y: 29px;
+        y: 33px;
         width: root.width;
-        height: root.height - 29px;
+        height: root.height - 33px;
         visible: !(root.rows.length == 0 && root.empty-text != "");
         horizontal-scrollbar-policy: always-off;
         content-width: max(self.width, root.content-width);
         content-height: max(self.height, root.rows.length * root.row-height);
 
         VerticalLayout {
-            width: root.content-width;
+            // 内容比面板窄时也要铺满面板，否则 ScrollView 会把内容居中，
+            // 行首缩进、看起来没有左对齐。
+            width: max(root.width, root.content-width);
 
             for row[index] in root.rows : Rectangle {
                 height: root.row-height;
@@ -65,9 +67,9 @@ export component RenameListPanel inherits Rectangle {
 
                 Text {
                     x: 10px;
-                    width: root.content-width - 20px;
+                    width: parent.width - 20px;
                     text: root.use-new ? row.new : row.old;
-                    font-size: 14.5px;
+                    font-size: 15px;
                     color: Theme.text-2;
                     vertical-alignment: center;
                 }
@@ -77,9 +79,9 @@ export component RenameListPanel inherits Rectangle {
 
     Text {
         x: 0px;
-        y: 29px;
+        y: 33px;
         width: root.width;
-        height: root.height - 29px;
+        height: root.height - 33px;
         visible: root.rows.length == 0 && root.empty-text != "";
         text: root.empty-text;
         font-size: 14px;
@@ -208,7 +210,7 @@ export component RenameListPanelWithBar inherits VerticalLayout {
     in property <[RenameRow]> rows: [];
     in property <bool> use-new: false;
     in property <length> content-width: 900px;
-    in property <length> row-height: 24px;
+    in property <length> row-height: 32px;
     in property <string> empty-text: "";
 
     panel := RenameListPanel {
@@ -221,11 +223,18 @@ export component RenameListPanelWithBar inherits VerticalLayout {
         empty-text: root.empty-text;
     }
 
-    HorizontalScrollBar {
-        height: panel.has-hbar ? 12px : 0px;
-        visible: panel.has-hbar;
-        value <=> panel.hscroll;
-        maximum: panel.scrollable-width;
-        page-size: panel.viewport-width;
+    // 固定预留 12px：有横向滚动条时显示，无滚动条时留白。
+    // 左右两个列表的视口高度因此始终一致，窗口变宽/变窄时对照行不会错位。
+    Rectangle {
+        height: 12px;
+        background: transparent;
+
+        if panel.has-hbar : HorizontalScrollBar {
+            width: parent.width;
+            height: parent.height;
+            value <=> panel.hscroll;
+            maximum: panel.scrollable-width;
+            page-size: panel.viewport-width;
+        }
     }
 }

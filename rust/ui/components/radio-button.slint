@@ -1,0 +1,58 @@
+import { Theme } from "../theme.slint";
+
+/// 简单单选按钮：外圈 + 选中时内点，整行可点。
+export component RadioButton inherits Rectangle {
+    in property <bool> checked: false;
+    in property <string> text: "";
+    callback clicked();
+
+    height: 24px;
+    width: 120px;
+    background: transparent;
+
+    HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        spacing: 6px;
+        alignment: start;
+
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : Theme.line;
+            background: Theme.white;
+            y: 4px;
+
+            if root.checked : Rectangle {
+                x: 4px;
+                y: 4px;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.accent;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-size: 14px;
+            color: Theme.text-2;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        clicked => {
+            root.clicked();
+        }
+    }
+}

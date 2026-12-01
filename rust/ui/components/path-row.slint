@@ -1,38 +1,117 @@
 import { Theme } from "../theme.slint";
+import { PathDropBridge } from "../models.slint";
 import { TextField } from "text-field.slint";
 import { AppButton, ButtonKind } from "app-button.slint";
+import { FolderDrop, FileDrop } from "folder-drop.slint";
 
 export component PathRow inherits HorizontalLayout {
     in-out property <string> text: "";
     in property <string> placeholder: "";
     in property <string> browse-label: "浏览...";
+    in property <bool> show-browse: true;
     // 输入框宽度：默认走主题的路径栏宽度；页面里若还有其它表单输入，
     // 可显式传成与它们一致，避免同一列输入框长短不一。
     in property <length> field-width: Theme.path-field-width;
+    /// 当前页面号 / 页内目录框编号，用于把拖到输入框上的文件夹填进路径。
+    in property <int> page: -1;
+    in property <int> field: 0;
     callback browse();
     callback paste();
     callback edited(string);
+    /// 单文件夹拖入后是否接受（默认只接受存在的目录）。
+    in property <bool> folder-drop: true;
+    /// 同时接受文件与目录（ReSoBackup 的源文件 / 分片输入框）。
+    in property <bool> file-drop: false;
+    property <bool> registered: false;
 
     spacing: 8px;
 
-    TextField {
+    // 把输入框在窗口里的绝对位置注册给原生拖放路由。
+    // Slint 1.19 的 winit 后端不转发 OS DroppedFile，必须在原生层判断落点。
+    init => {
+        if (root.page >= 0) {
+            PathDropBridge.register(root.page, root.field, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+        }
+    }
+    // init 发生在 Rust 安装回调之前，首个页面会丢注册；tick 一次补上。
+    Timer {
+        interval: 150ms;
+        running: root.page >= 0 && !root.registered;
+        triggered => {
+            root.registered = true;
+            PathDropBridge.register(root.page, root.field, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+        }
+    }
+    changed absolute-position => {
+        if (root.page >= 0) {
+            PathDropBridge.register(root.page, root.field, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+        }
+    }
+    changed width => {
+        if (root.page >= 0) {
+            PathDropBridge.register(root.page, root.field, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+        }
+    }
+    changed height => {
+        if (root.page >= 0) {
+            PathDropBridge.register(root.page, root.field, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+        }
+    }
+    changed page => {
+        if (root.page >= 0) {
+            PathDropBridge.register(root.page, root.field, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+        }
+    }
+
+    Rectangle {
         width: root.field-width;
-        text <=> root.text;
-        placeholder: root.placeholder;
-        edited(value) => {
-            root.edited(value);
+        height: 34px;
+
+        TextField {
+            width: parent.width;
+            text <=> root.text;
+            placeholder: root.placeholder;
+            edited(value) => {
+                root.edited(value);
+            }
+        }
+
+        if root.file-drop : DropArea {
+            width: parent.width;
+            height: parent.height;
+            can-drop(event) => {
+                FileDrop.paths(event.data).length > 0 ? DragAction.copy : DragAction.none
+            }
+            dropped(event) => {
+                root.text = FileDrop.paths(event.data)[0];
+                root.edited(root.text);
+                return event.proposed-action;
+            }
+        }
+
+        if root.folder-drop && !root.file-drop : DropArea {
+            width: parent.width;
+            height: parent.height;
+            can-drop(event) => {
+                FolderDrop.paths(event.data).length > 0 ? DragAction.copy : DragAction.none
+            }
+            dropped(event) => {
+                root.text = FolderDrop.paths(event.data)[0];
+                root.edited(root.text);
+                return event.proposed-action;
+            }
         }
     }
 
     AppButton {
         label: "粘贴";
-        kind: ButtonKind.ghost;
+        kind: ButtonKind.link;
         clicked => {
             root.paste();
         }
     }
 
-    AppButton {
+    if root.show-browse : AppButton {
         label: root.browse-label;
         clicked => {
             root.browse();

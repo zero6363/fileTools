@@ -2,11 +2,12 @@
 //!
 //! 行为与 Python 版一致的地方：
 //! - 按文件名自然排序；
-//! - 按「硬参数签名」分组：编码/分辨率/像素格式/profile/帧率/像素比/旋转/音轨结构
-//!   完全相同的文件进同一组，同参数文件即使被别的文件隔开也能拼到一起；
+//! - 只按「硬参数签名」分组：编码/分辨率/像素格式/profile/level/帧率/像素比/
+//!   场序/旋转/HDR/音轨结构完全相同的文件才进同一组；文件名和所在目录不参与分组；
 //! - 单文件组默认不输出（可勾选「单文件组也单独输出」）；
 //! - 输出名 `<首个文件名>_合并<suffix>`，同名自动加序号；
-//! - 超过 5 分钟的片段标记 `too_long`，仍留在列表里但不参与合并。
+//! - 超过 5 分钟的片段标记 `too_long`，仍留在列表里但不参与合并；
+//! - 合并成功后只移动成功组中实际参与合并的源文件，失败/跳过组保持原位。
 //!
 //! 与 Python 一样分两步：`plan()` 先分组（可逐组 / 逐片段勾选），
 //! `execute()` 再按勾选结果拼接。
@@ -51,8 +52,23 @@ pub struct Summary {
     /// 移动成功的源文件数 / 移动失败数
     pub moved: usize,
     pub move_failed: usize,
+    /// 本次真正移动成功的源文件（只含成功组里实际参与合并的片段）
+    pub moved_paths: Vec<PathBuf>,
     /// 走了「重整后重试」的组数
     pub retried: usize,
+}
+
+/// 合并进度：总进度按片段时长加权，组内进度来自 ffmpeg `-progress`。
+#[derive(Debug, Clone, Default)]
+pub struct MergeProgress {
+    pub done_groups: usize,
+    pub total_groups: usize,
+    pub done_items: usize,
+    pub total_items: usize,
+    pub percent: i32,
+    pub group_index: usize,
+    pub group_percent: i32,
+    pub speed: String,
 }
 
 /// Python v2.12：超过这个时长的片段默认不参与合并。
@@ -100,9 +116,12 @@ struct Signature {
     height: u32,
     pix_fmt: String,
     profile: String,
+    level: i32,
     frame_rate: String,
     sar: String,
+    field_order: String,
     rotation: i64,
+    hdr: bool,
     audio: Vec<(String, String)>,
 }
 
@@ -115,9 +134,19 @@ fn signature_key(sig: &Signature) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{}|{}x{}|{}|{}|{}|{}|{}|{}",
-        sig.codec, sig.width, sig.height, sig.pix_fmt, sig.profile, sig.frame_rate, sig.sar,
-        sig.rotation, audio
+        "{}|{}x{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        sig.codec,
+        sig.width,
+        sig.height,
+        sig.pix_fmt,
+        sig.profile,
+        sig.level,
+        sig.frame_rate,
+        sig.sar,
+        sig.field_order,
+        sig.rotation,
+        if sig.hdr { "hdr" } else { "sdr" },
+        audio
     )
 }
 
@@ -125,12 +154,35 @@ fn signature_label(sig: &Signature) -> String {
     let audio = if sig.audio.is_empty() {
         "无音轨".to_string()
     } else {
-        let codecs: Vec<&str> = sig.audio.iter().map(|(codec, _)| codec.as_str()).collect();
+        let codecs: Vec<String> = sig
+            .audio
+            .iter()
+            .map(|(codec, channels)| {
+                if channels.is_empty() || channels == "0" {
+                    codec.to_uppercase()
+                } else {
+                    format!("{} {}ch", codec.to_uppercase(), channels)
+                }
+            })
+            .collect();
         format!("{} 条音轨 · {}", sig.audio.len(), codecs.join("/"))
     };
+    let profile = if sig.profile.is_empty() {
+        String::new()
+    } else if sig.level > 0 {
+        format!(" {}(L{})", sig.profile, sig.level)
+    } else {
+        format!(" {}", sig.profile)
+    };
     format!(
-        "{}×{} · {} · {}fps · {}",
-        sig.width, sig.height, sig.codec, sig.frame_rate, audio
+        "{}×{} · {}{} · {}fps · {}{}",
+        sig.width,
+        sig.height,
+        sig.codec.to_uppercase(),
+        profile,
+        fps_text(&sig.frame_rate),
+        audio,
+        if sig.hdr { " · HDR" } else { "" }
     )
 }
 
@@ -146,7 +198,7 @@ fn probe_item(probe: &Path, path: &Path) -> Option<Item> {
     let text = ffmpeg::probe_fields(
         probe,
         path,
-        "stream=codec_name,width,height,pix_fmt,profile,r_frame_rate,sample_aspect_ratio:stream_tags=rotate",
+        "stream=codec_name,width,height,pix_fmt,profile,level,r_frame_rate,sample_aspect_ratio,field_order,color_transfer:stream_tags=rotate",
         Some("v:0"),
     )?;
     let codec = ffmpeg::field_value(&text, "codec_name").unwrap_or_default();
@@ -171,6 +223,9 @@ fn probe_item(probe: &Path, path: &Path) -> Option<Item> {
         .and_then(|value| value.parse::<f64>().ok())
         .unwrap_or(0.0);
     let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let color_transfer = ffmpeg::field_value(&text, "color_transfer")
+        .unwrap_or_default()
+        .to_lowercase();
     Some(Item {
         path: path.to_path_buf(),
         signature: Signature {
@@ -179,14 +234,99 @@ fn probe_item(probe: &Path, path: &Path) -> Option<Item> {
             height: number("height"),
             pix_fmt: ffmpeg::field_value(&text, "pix_fmt").unwrap_or_default(),
             profile: ffmpeg::field_value(&text, "profile").unwrap_or_default(),
+            level: ffmpeg::field_value(&text, "level")
+                .and_then(|value| value.parse::<i32>().ok())
+                .unwrap_or(-1),
             frame_rate: ffmpeg::field_value(&text, "r_frame_rate").unwrap_or_default(),
             sar: ffmpeg::field_value(&text, "sample_aspect_ratio").unwrap_or_default(),
+            field_order: ffmpeg::field_value(&text, "field_order")
+                .unwrap_or_else(|| "unknown".to_string())
+                .to_lowercase(),
             rotation,
+            hdr: matches!(color_transfer.as_str(), "smpte2084" | "arib-std-b67"),
             audio,
         },
         duration,
         size,
     })
+}
+
+fn audio_text(sig: &Signature) -> String {
+    if sig.audio.is_empty() {
+        "无音轨".to_string()
+    } else {
+        let codecs: Vec<String> = sig
+            .audio
+            .iter()
+            .map(|(codec, channels)| {
+                let codec = codec.to_uppercase();
+                if channels.is_empty() || channels == "0" {
+                    codec
+                } else {
+                    format!("{codec} {channels}ch")
+                }
+            })
+            .collect();
+        codecs.join(" / ")
+    }
+}
+
+fn fps_text(value: &str) -> String {
+    let Some((num, den)) = value.split_once('/') else {
+        return if value.is_empty() { "—".into() } else { value.into() };
+    };
+    let num = num.trim().parse::<f64>().unwrap_or(0.0);
+    let den = den.trim().parse::<f64>().unwrap_or(0.0);
+    if num <= 0.0 || den <= 0.0 {
+        return "—".into();
+    }
+    let fps = num / den;
+    if (fps - fps.round()).abs() < 0.01 {
+        format!("{:.0}", fps)
+    } else {
+        format!("{fps:.2}")
+    }
+}
+
+fn file_meta(item: Item) -> FileMeta {
+    let resolution = if item.signature.width > 0 && item.signature.height > 0 {
+        format!("{}×{}", item.signature.width, item.signature.height)
+    } else {
+        "—".to_string()
+    };
+    let fps = fps_text(&item.signature.frame_rate);
+    FileMeta {
+        path: item.path,
+        duration: item.duration,
+        size: item.size,
+        codec: item.signature.codec.to_uppercase(),
+        resolution,
+        fps,
+        audio: audio_text(&item.signature),
+        signature: item.signature,
+    }
+}
+
+/// 逐文件读取参数。每读完一个文件回调一次 (已完成, 总数)，供界面画读取进度。
+pub fn probe_files(
+    files: &[PathBuf],
+    mut progress: impl FnMut(usize, usize),
+) -> (Vec<FileMeta>, usize) {
+    let mut metas = Vec::new();
+    let mut unreadable = 0usize;
+    let total = files.len();
+    let Some((_, Some(probe))) = ffmpeg::locate() else {
+        progress(total, total);
+        return (metas, total);
+    };
+    for (index, path) in files.iter().enumerate() {
+        match probe_item(&probe, path) {
+            Some(item) => metas.push(file_meta(item)),
+            None => unreadable += 1,
+        }
+        progress(index + 1, total);
+    }
+    (metas, unreadable)
 }
 
 fn collect_videos(source: &Path, recursive: bool) -> Result<Vec<PathBuf>, String> {
@@ -247,12 +387,32 @@ pub struct PlanItem {
     pub too_long: bool,
     /// 是否参与合并
     pub include: bool,
+    /// 列表展示用的参数文本（由探测结果带出）
+    pub codec: String,
+    pub resolution: String,
+    pub fps: String,
+    pub audio: String,
+}
+
+/// 单个视频的探测结果：拖入列表后先显示这些信息，扫描分组时直接复用。
+#[derive(Debug, Clone)]
+pub struct FileMeta {
+    pub path: PathBuf,
+    pub duration: f64,
+    pub size: u64,
+    pub codec: String,
+    pub resolution: String,
+    pub fps: String,
+    pub audio: String,
+    signature: Signature,
 }
 
 #[derive(Debug, Clone)]
 pub struct PlanGroup {
     pub key: String,
     pub label: String,
+    /// 组内兼容性提示（如混合容器、混合音轨布局）。
+    pub warnings: Vec<String>,
     /// 组是否勾选（勾选且组内有参与片段才会输出）
     pub merge: bool,
     pub items: Vec<PlanItem>,
@@ -402,45 +562,79 @@ pub fn plan(
         log("未找到视频文件。".into(), 0);
         return Ok(Plan::default());
     }
-    let (_, probe) = ffmpeg::locate().ok_or("未找到 ffmpeg。把 ffmpeg.exe 和 ffprobe.exe 放进程序目录。")?;
-    let probe = probe.ok_or("未找到 ffprobe，无法读取视频参数。")?;
+    let (metas, unreadable) = probe_files(&files, |_, _| {});
+    if metas.is_empty() {
+        if unreadable > 0 {
+            log(format!("{unreadable} 个文件无法读取视频参数。"), 2);
+            return Err("所有文件都无法读取视频参数。".into());
+        }
+        return Ok(Plan::default());
+    }
+    plan_probed(options, &metas, unreadable, prefs, prev, log)
+}
+
+fn group_warnings(items: &[PlanItem]) -> Vec<String> {
+    let mut families: Vec<&str> = items
+        .iter()
+        .map(|item| container_family(&item.path))
+        .collect();
+    families.sort();
+    families.dedup();
+    let mut extensions: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.path.extension())
+        .map(|value| value.to_string_lossy().to_lowercase())
+        .collect();
+    extensions.sort();
+    extensions.dedup();
+    let mut warnings = Vec::new();
+    if families.len() > 1 {
+        warnings.push(format!(
+            "组内容器不一致（{}），成品统一输出 MKV",
+            extensions.join("/")
+        ));
+    }
+    warnings
+}
+
+/// 用已经探测好的文件信息分组；拖入列表「扫描分组」时不再重复跑 ffprobe。
+pub fn plan_probed(
+    options: &Options,
+    metas: &[FileMeta],
+    unreadable: usize,
+    prefs: &HashMap<String, bool>,
+    prev: Option<&Plan>,
+    log: &mut impl FnMut(String, u8),
+) -> Result<Plan, String> {
     let carried = prev.map(Plan::item_states).unwrap_or_default();
 
     let mut buckets: HashMap<String, (Signature, Vec<PlanItem>)> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
-    let mut unreadable = 0usize;
     let mut skipped_long = 0usize;
-    for path in files {
-        match probe_item(&probe, &path) {
-            Some(item) => {
-                let too_long = options.skip_long && exceeds_long_limit(item.duration);
-                if too_long {
-                    skipped_long += 1;
-                }
-                let key = signature_key(&item.signature);
-                let entry = buckets.entry(key.clone()).or_insert_with(|| {
-                    order.push(key.clone());
-                    (item.signature.clone(), Vec::new())
-                });
-                entry.1.push(PlanItem {
-                    path: item.path,
-                    duration: item.duration,
-                    size: item.size,
-                    too_long,
-                    include: false,
-                });
-            }
-            None => {
-                unreadable += 1;
-                log(
-                    format!(
-                        "无法读取参数，跳过：{}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ),
-                    2,
-                );
-            }
+    for meta in metas {
+        let too_long = options.skip_long && exceeds_long_limit(meta.duration);
+        if too_long {
+            skipped_long += 1;
         }
+        let signature = signature_key(&meta.signature);
+        let key = signature.clone();
+        let entry = buckets
+            .entry(key.clone())
+            .or_insert_with(|| {
+                order.push(key.clone());
+                (meta.signature.clone(), Vec::new())
+            });
+        entry.1.push(PlanItem {
+            path: meta.path.clone(),
+            duration: meta.duration,
+            size: meta.size,
+            too_long,
+            include: false,
+            codec: meta.codec.clone(),
+            resolution: meta.resolution.clone(),
+            fps: meta.fps.clone(),
+            audio: meta.audio.clone(),
+        });
     }
     if order.is_empty() {
         if skipped_long == 0 {
@@ -476,6 +670,7 @@ pub fn plan(
             merge = false;
         }
         let label = signature_label(&sig);
+        let warnings = group_warnings(&items);
         let mut items = items;
         for item in items.iter_mut() {
             item.include = match carried.get(&item.path) {
@@ -492,6 +687,7 @@ pub fn plan(
         groups.push(PlanGroup {
             key,
             label,
+            warnings,
             merge,
             items,
             sig,
@@ -505,7 +701,7 @@ pub fn plan(
     };
     log(
         format!(
-            "共 {} 个可读文件，分为 {} 组（参数完全一致的才同组）{}",
+            "共 {} 个可读文件，按「硬参数完全一致」分为 {} 组{}",
             plan.total_items(),
             plan.groups.len(),
             if unreadable > 0 {
@@ -516,6 +712,32 @@ pub fn plan(
         ),
         0,
     );
+    log(
+        "分组口径：只看编码/分辨率/像素格式/profile/level/帧率/像素比/场序/旋转/HDR/音轨结构；文件名和所在目录不参与分组。"
+            .into(),
+        0,
+    );
+    for (index, group) in plan.groups.iter().enumerate() {
+        let include = group.included_count();
+        let all_long = group.items.iter().all(|item| item.too_long);
+        log(
+            format!(
+                "[分组] 组{} | {} 段（参与 {}）| {} | 输出目录={}",
+                index + 1,
+                group.items.len(),
+                include,
+                group.label,
+                crate::video_merge::group_output_dir(options, group).display()
+            ),
+            0,
+        );
+        if all_long {
+            log("        该组片段均超过 5 分钟，已跳过。".into(), 1);
+        }
+        for warning in &group.warnings {
+            log(format!("        ⚠ {warning}"), 1);
+        }
+    }
     if skipped_long > 0 {
         log(
             format!("已按选项标记 {skipped_long} 个超过 5 分钟的片段（不参与合并）。"),
@@ -711,7 +933,12 @@ fn count_chapters(ffprobe: &Path, path: &Path) -> i64 {
 }
 
 /// 把单个片段重新封装成只含目标轨的 mkv（copy，不转码）。
-fn normalize_one(ffmpeg_path: &Path, src: &Path, dst: &Path) -> Result<(), String> {
+fn normalize_one(
+    ffmpeg_path: &Path,
+    src: &Path,
+    dst: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
     let args: Vec<String> = [
         "-hide_banner", "-y", "-nostdin", "-loglevel", "error",
     ]
@@ -727,7 +954,10 @@ fn normalize_one(ffmpeg_path: &Path, src: &Path, dst: &Path) -> Result<(), Strin
     )
     .chain([dst.to_string_lossy().to_string()])
     .collect();
-    let (code, text) = ffmpeg::run(ffmpeg_path, &args)?;
+    let (code, text) = ffmpeg::run_with_stop(ffmpeg_path, &args, None, stop)?;
+    if code == -2 {
+        return Err("已停止合并。".into());
+    }
     if code != 0 || !dst.is_file() {
         let message = text
             .lines()
@@ -757,9 +987,12 @@ fn merge_group(
     out_dir: &Path,
     options: &Options,
     log: &mut impl FnMut(String, u8),
+    stop: &std::sync::atomic::AtomicBool,
+    on_progress: &mut dyn FnMut(i32, String),
 ) -> Result<(PathBuf, bool), String> {
     let dest = output_path(items, sig, out_dir);
     let total_dur: f64 = items.iter().map(|item| item.duration.max(0.0)).sum();
+    let mut reported_percent = 0i32;
     let work = std::env::temp_dir().join(format!(
         "vmerge_{}_{}",
         std::process::id(),
@@ -820,8 +1053,26 @@ fn merge_group(
             args.push(dest.to_string_lossy().to_string());
             args
         };
-        let run_once = |args: &[String]| -> Result<(), String> {
-            let (code, text) = ffmpeg::run(ffmpeg_path, args)?;
+        let mut run_once = |args: &[String]| -> Result<(), String> {
+            let (code, text) = ffmpeg::run_with_progress_stop(
+                ffmpeg_path,
+                args,
+                None,
+                total_dur,
+                stop,
+                &mut |percent, speed| {
+                    let value = percent
+                        .map(i32::from)
+                        .unwrap_or(reported_percent)
+                        .clamp(reported_percent, 100);
+                    reported_percent = value;
+                    on_progress(value, speed);
+                },
+            )?;
+            if code == -2 {
+                let _ = fs::remove_file(&dest);
+                return Err("已停止合并。".into());
+            }
             let size = fs::metadata(&dest).map(|meta| meta.len()).unwrap_or(0);
             if code == 0 && size > 0 {
                 Ok(())
@@ -910,7 +1161,7 @@ fn merge_group(
                 0,
             );
             let target = work.join(format!("n{:02}.mkv", index + 1));
-            normalize_one(ffmpeg_path, &item.path, &target)
+            normalize_one(ffmpeg_path, &item.path, &target, stop)
                 .map_err(|error| format!("整理片段失败（{name}）：{error}"))?;
             normalized.push(target);
         }
@@ -948,20 +1199,61 @@ fn destination_format(ext: &str) -> &'static str {
     }
 }
 
-fn output_dir(options: &Options) -> PathBuf {
-    if options.output.as_os_str().is_empty() {
-        if options.source.is_file() {
-            options
-                .source
+fn looks_like_video_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .map(|value| value.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+            .as_str(),
+        "mp4"
+            | "mkv"
+            | "mov"
+            | "avi"
+            | "ts"
+            | "flv"
+            | "wmv"
+            | "webm"
+            | "m4v"
+            | "mpg"
+            | "mpeg"
+            | "m2ts"
+            | "mts"
+    )
+}
+
+/// 用户指定的输出路径若实际是文件（或带视频后缀的路径），自动退回其所在目录。
+/// 这样不会在源文件位置创建一个名为 `xxx.flv` 的目录，也就不会让后续扫描把
+/// 这个目录当成源视频，最终触发 concat 的 `Illegal byte sequence`。
+fn normalize_output(output: &Path) -> Option<PathBuf> {
+    if output.as_os_str().is_empty() {
+        return None;
+    }
+    if output.is_dir() {
+        return Some(output.to_path_buf());
+    }
+    if output.is_file() || looks_like_video_path(output) {
+        return Some(
+            output
                 .parent()
                 .unwrap_or(Path::new("."))
-                .to_path_buf()
-        } else {
-            options.source.clone()
-        }
-    } else {
-        options.output.clone()
+                .to_path_buf(),
+        );
     }
+    Some(output.to_path_buf())
+}
+
+/// 每个组的输出目录：未指定输出时跟随该组第一个片段；指定时用统一目录。
+/// 组内第一个片段来自该组，避免跨盘/跨节目的组全部写到首个文件所在目录。
+pub fn group_output_dir(options: &Options, group: &PlanGroup) -> PathBuf {
+    if let Some(output) = normalize_output(&options.output) {
+        return output;
+    }
+    group
+        .items
+        .first()
+        .and_then(|item| item.path.parent().map(Path::to_path_buf))
+        .or_else(|| options.source.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 // ------------------------- 磁盘空间预检 -------------------------
@@ -1033,22 +1325,13 @@ pub struct SpaceReport {
 
 /// 预估成品大小并检查各个输出盘；返回值第二项是最大单组临时副本大小。
 pub fn check_space(plan: &Plan, options: &Options) -> (Vec<SpaceReport>, u64) {
-    let out_dir = output_dir(options);
     let mut volumes: Vec<(String, PathBuf, u64)> = Vec::new();
     let mut max_group_need = 0u64;
     for group in &plan.groups {
         if !group.runnable() {
             continue;
         }
-        let target = if out_dir.as_os_str().is_empty() {
-            group
-                .items
-                .first()
-                .and_then(|item| item.path.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| out_dir.clone())
-        } else {
-            out_dir.clone()
-        };
+        let target = group_output_dir(options, group);
         let raw: u64 = group.included().iter().map(|item| item.size).sum();
         let need = (raw as f64 * 1.03) as u64 + 1024 * 1024;
         max_group_need = max_group_need.max(need);
@@ -1121,12 +1404,13 @@ fn move_group_sources(
     items: &[&PlanItem],
     options: &Options,
     log: &mut impl FnMut(String, u8),
-) -> (usize, usize) {
+) -> (usize, usize, Vec<PathBuf>) {
     if !options.move_sources {
-        return (0, 0);
+        return (0, 0, Vec::new());
     }
     let mut moved = 0usize;
     let mut failed = 0usize;
+    let mut moved_paths = Vec::new();
     for item in items {
         let name = item
             .path
@@ -1158,6 +1442,7 @@ fn move_group_sources(
         match move_to(&item.path, &target) {
             Ok(()) => {
                 moved += 1;
+                moved_paths.push(item.path.clone());
                 log(
                     format!("  移动源视频：{name} → {}", target.display()),
                     0,
@@ -1169,7 +1454,7 @@ fn move_group_sources(
             }
         }
     }
-    (moved, failed)
+    (moved, failed, moved_paths)
 }
 
 /// 按计划里已勾选的组执行合并。
@@ -1178,6 +1463,32 @@ pub fn execute(
     options: &Options,
     log: &mut impl FnMut(String, u8),
 ) -> Result<Summary, String> {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    execute_with_progress(plan, options, log, &mut |_| {}, &stop)
+}
+
+fn group_weight(group: &PlanGroup) -> f64 {
+    let duration: f64 = group
+        .included()
+        .iter()
+        .map(|item| item.duration.max(0.0))
+        .sum();
+    if duration > 0.0 {
+        duration
+    } else {
+        group.included_count().max(1) as f64
+    }
+}
+
+/// 同 `execute`，额外回报按片段时长加权的总进度与组内进度，并支持停止。
+pub fn execute_with_progress(
+    plan: &Plan,
+    options: &Options,
+    log: &mut impl FnMut(String, u8),
+    progress: &mut impl FnMut(MergeProgress),
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Summary, String> {
+    use std::sync::atomic::Ordering;
     if plan.groups.is_empty() {
         return Err("没有可合并的分组（请先扫描分组）。".into());
     }
@@ -1187,8 +1498,20 @@ pub fn execute(
     let (ffmpeg_path, probe) =
         ffmpeg::locate().ok_or("未找到 ffmpeg。把 ffmpeg.exe 和 ffprobe.exe 放进程序目录。")?;
     let probe = probe.ok_or("未找到 ffprobe，无法读取视频参数。")?;
-    let out_dir = output_dir(options);
-    fs::create_dir_all(&out_dir).map_err(|error| format!("创建输出目录失败：{error}"))?;
+
+    if !options.output.as_os_str().is_empty() {
+        if let Some(normalized) = normalize_output(&options.output) {
+            if normalized != options.output {
+                log(
+                    format!(
+                        "[输出] 指定的是文件路径，已改用所在目录：{}",
+                        normalized.display()
+                    ),
+                    1,
+                );
+            }
+        }
+    }
 
     let (reports, max_group_need) = check_space(plan, options);
     for report in &reports {
@@ -1230,22 +1553,46 @@ pub fn execute(
     }
 
     log("========== 本次执行计划 ==========".into(), 0);
+    log(
+        "移动规则：只移动「成功完成合并」的组里「实际参与合并」的源视频；失败组、跳过组和组内未参与片段都保持原位。"
+            .into(),
+        0,
+    );
     for (index, group) in plan.groups.iter().enumerate() {
         let included = group.included();
         if group.merge && !included.is_empty() {
+            let total_duration: f64 = included.iter().map(|item| item.duration.max(0.0)).sum();
+            let total_size: u64 = included.iter().map(|item| item.size).sum();
             log(
                 format!(
-                    "[执行] 组{} | 参与 {}/{} | {} | 输出目录={}",
+                    "[执行] 组{} | 参与 {}/{} | {} | 总时长 {} | 总大小 {} | 输出目录={}",
                     index + 1,
                     included.len(),
                     group.items.len(),
                     group.label,
-                    out_dir.display()
+                    format_duration(total_duration),
+                    format_size(total_size),
+                    group_output_dir(options, group).display()
                 ),
                 0,
             );
+            for warning in &group.warnings {
+                log(format!("    ⚠ {warning}"), 1);
+            }
             for item in &included {
-                log(format!("    + {}", item.path.display()), 0);
+                log(
+                    format!(
+                        "    + {} | {} | {} | {} · {} · {}fps · {}",
+                        item.path.display(),
+                        format_duration(item.duration),
+                        format_size(item.size),
+                        item.codec,
+                        item.resolution,
+                        item.fps,
+                        item.audio
+                    ),
+                    0,
+                );
             }
         } else {
             let long_n = group.items.iter().filter(|item| item.too_long).count();
@@ -1260,7 +1607,7 @@ pub fn execute(
             };
             log(
                 format!(
-                    "[跳过] 组{} | {} | {} 个文件",
+                    "[跳过] 组{} | {} | {} 个文件（不移动源文件）",
                     index + 1,
                     reason,
                     group.items.len()
@@ -1276,7 +1623,33 @@ pub fn execute(
         skipped_long: plan.skipped_long,
         ..Summary::default()
     };
+    let runnable_total = plan.groups.iter().filter(|group| group.runnable()).count();
+    let total_items: usize = plan
+        .groups
+        .iter()
+        .filter(|group| group.runnable())
+        .map(PlanGroup::included_count)
+        .sum();
+    let total_weight: f64 = plan
+        .groups
+        .iter()
+        .filter(|group| group.runnable())
+        .map(group_weight)
+        .sum();
+    let mut done_groups = 0usize;
+    let mut done_items = 0usize;
+    let mut done_weight = 0.0f64;
+    progress(MergeProgress {
+        total_groups: runnable_total,
+        total_items,
+        ..MergeProgress::default()
+    });
+
     for (index, group) in plan.groups.iter().enumerate() {
+        if stop.load(Ordering::SeqCst) {
+            log("收到停止请求，正在结束…".into(), 1);
+            return Err("已停止合并。".into());
+        }
         if !group.runnable() {
             if group.items.len() == 1 && !options.single_default {
                 summary.skipped_single += 1;
@@ -1287,7 +1660,33 @@ pub fn execute(
         if options.dry_run {
             continue;
         }
-        match merge_group(
+        let out_dir = group_output_dir(options, group);
+        if let Err(error) = fs::create_dir_all(&out_dir) {
+            summary.failed += 1;
+            log(
+                format!(
+                    "  ✘ 组{} 创建输出目录失败（失败组不移动）：{error}",
+                    index + 1
+                ),
+                2,
+            );
+            done_groups += 1;
+            continue;
+        }
+        let weight = group_weight(group);
+        let total_weight = total_weight.max(f64::EPSILON);
+        let group_started = std::time::Instant::now();
+        progress(MergeProgress {
+            done_groups,
+            total_groups: runnable_total,
+            done_items,
+            total_items,
+            percent: ((done_weight / total_weight) * 100.0).round().clamp(0.0, 99.0) as i32,
+            group_index: index + 1,
+            group_percent: 0,
+            speed: String::new(),
+        });
+        let result = merge_group(
             &ffmpeg_path,
             &probe,
             &included,
@@ -1295,8 +1694,26 @@ pub fn execute(
             &out_dir,
             options,
             log,
-        ) {
-            Ok((_, retried)) => {
+            stop,
+            &mut |group_percent, speed| {
+                let fraction = group_percent.max(0) as f64 / 100.0;
+                let percent = (((done_weight + weight * fraction) / total_weight) * 100.0)
+                    .round()
+                    .clamp(0.0, 99.0) as i32;
+                progress(MergeProgress {
+                    done_groups,
+                    total_groups: runnable_total,
+                    done_items,
+                    total_items,
+                    percent,
+                    group_index: index + 1,
+                    group_percent,
+                    speed,
+                });
+            },
+        );
+        match result {
+            Ok((dest, retried)) => {
                 summary.merged += 1;
                 if retried {
                     summary.retried += 1;
@@ -1304,18 +1721,82 @@ pub fn execute(
                 if included.len() == 1 {
                     summary.singles += 1;
                 }
-                let (moved, failed) = move_group_sources(&included, options, log);
+                log(
+                    format!(
+                        "  ✔ 组{} 合并完成（{:.1}s）→ {}",
+                        index + 1,
+                        group_started.elapsed().as_secs_f64(),
+                        dest.display()
+                    ),
+                    1,
+                );
+                if options.move_sources {
+                    log(
+                        format!(
+                            "  [移动] 组{} 成功，仅移动参与合并的 {} 个源视频。",
+                            index + 1,
+                            included.len()
+                        ),
+                        0,
+                    );
+                }
+                let (moved, failed, moved_paths) =
+                    move_group_sources(&included, options, log);
                 summary.moved += moved;
                 summary.move_failed += failed;
+                summary.moved_paths.extend(moved_paths);
             }
             Err(error) => {
                 summary.failed += 1;
-                log(format!("  ✘ 组{} 合并失败：{error}", index + 1), 2);
+                log(
+                    format!("  ✘ 组{} 合并失败（失败组不移动源文件）：{error}", index + 1),
+                    2,
+                );
             }
         }
+        done_groups += 1;
+        done_items += included.len();
+        done_weight += weight;
+        progress(MergeProgress {
+            done_groups,
+            total_groups: runnable_total,
+            done_items,
+            total_items,
+            percent: ((done_weight / total_weight) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as i32,
+            group_index: index + 1,
+            group_percent: 100,
+            speed: String::new(),
+        });
+    }
+
+    if summary.merged > 0 && !options.move_sources {
+        log(
+            format!(
+                "合并完成 {} 组；未勾选「移动源视频」，源文件保持原位。",
+                summary.merged
+            ),
+            0,
+        );
     }
     if summary.moved > 0 {
-        log(format!("已移动 {0} 个源文件到归档目录。", summary.moved), 0);
+        log(
+            format!(
+                "已移动 {} 个源文件到归档目录（仅来自成功合并的组）。",
+                summary.moved
+            ),
+            0,
+        );
+    }
+    if summary.failed > 0 {
+        log(
+            format!(
+                "有 {} 组失败；失败组和跳过组的源文件均未移动。",
+                summary.failed
+            ),
+            1,
+        );
     }
     Ok(summary)
 }
@@ -1364,9 +1845,12 @@ mod tests {
             height: 1080,
             pix_fmt: "yuv420p".into(),
             profile: "High".into(),
+            level: 41,
             frame_rate: "30/1".into(),
             sar: "1:1".into(),
+            field_order: "progressive".into(),
             rotation: 0,
+            hdr: false,
             audio: vec![("aac".into(), "2".into())],
         };
         (
@@ -1378,6 +1862,10 @@ mod tests {
                 size: 1024,
                 too_long: false,
                 include: true,
+                codec: "H264".into(),
+                resolution: "1920×1080".into(),
+                fps: "30".into(),
+                audio: "AAC 2ch".into(),
             },
         )
     }
@@ -1387,6 +1875,7 @@ mod tests {
         PlanGroup {
             key: key.into(),
             label: signature_label(&sig),
+            warnings: Vec::new(),
             merge,
             items,
             sig,
@@ -1682,5 +2171,169 @@ mod tests {
         assert!(!exceeds_long_limit(300.0));
         assert!(!exceeds_long_limit(299.9));
         assert_eq!(LONG_VIDEO_SEC, 300.0);
+    }
+
+    fn file_meta(path: &str, sig: Signature) -> FileMeta {
+        FileMeta {
+            path: PathBuf::from(path),
+            duration: 8.0,
+            size: 1024,
+            codec: "H264".into(),
+            resolution: "1920×1080".into(),
+            fps: "30".into(),
+            audio: "AAC 2ch".into(),
+            signature: sig,
+        }
+    }
+
+    fn base_options() -> Options {
+        Options {
+            source: PathBuf::from("D:/x"),
+            output: PathBuf::new(),
+            recursive: false,
+            move_sources: false,
+            dry_run: false,
+            skip_long: false,
+            single_default: true,
+            bookmarks: false,
+            move_dir: None,
+        }
+    }
+
+    #[test]
+    fn merges_across_dates_when_hard_params_match() {
+        let (_, sig, _) = item("a", "h264", "flv");
+        let metas = vec![
+            file_meta(
+                "D:/直播/录制-671850-20251114-130938-502-【G-STAR】late.flv",
+                sig.clone(),
+            ),
+            file_meta(
+                "D:/直播/录制-671850-20251114-131009-355-【G-STAR】late.flv",
+                sig.clone(),
+            ),
+            file_meta(
+                "D:/直播/录制-671850-20251115-160309-791-【G-STAR】NO PLAN.flv",
+                sig.clone(),
+            ),
+            file_meta(
+                "D:/直播/录制-671850-20251115-160310-001-【G-STAR】NO PLAN.flv",
+                sig.clone(),
+            ),
+            file_meta(
+                "D:/直播/录制-671850-20251116-090000-001-【G-STAR】late.flv",
+                sig,
+            ),
+        ];
+        let options = base_options();
+        let mut lines = Vec::new();
+        let plan = plan_probed(
+            &options,
+            &metas,
+            0,
+            &HashMap::new(),
+            None,
+            &mut |message, _| lines.push(message),
+        )
+        .unwrap();
+        // 文件名里的日期 / 标题完全不同，但硬参数一致，应归为同一组。
+        assert_eq!(plan.groups.len(), 1, "lines: {lines:?}");
+        assert_eq!(plan.groups[0].items.len(), 5);
+    }
+
+    #[test]
+    fn splits_when_hard_compatibility_differs() {
+        let (_, sig, _) = item("a", "h264", "mp4");
+        let mut hdr = sig.clone();
+        hdr.hdr = true;
+        let mut interlaced = sig.clone();
+        interlaced.field_order = "tt".into();
+        let metas = vec![
+            file_meta("D:/直播/2025-11-14/录制-1-20251114-130938-502-A.mp4", sig.clone()),
+            file_meta("D:/直播/2025-11-14/录制-1-20251114-130939-001-A.mp4", hdr),
+            file_meta(
+                "D:/直播/2025-11-14/录制-1-20251114-130940-001-A.mp4",
+                interlaced,
+            ),
+        ];
+        let plan = plan_probed(
+            &base_options(),
+            &metas,
+            0,
+            &HashMap::new(),
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(plan.groups.len(), 3);
+    }
+
+    #[test]
+    fn mp4_and_mov_share_container_family_without_mixed_warning() {
+        let (_, _, mut a) = item("a", "h264", "mp4");
+        let (_, _, mut b) = item("b", "h264", "mov");
+        a.path = PathBuf::from("D:/直播/录制-1-20251114-130938-502-A.mp4");
+        b.path = PathBuf::from("D:/直播/录制-1-20251114-130939-001-A.mov");
+        assert!(group_warnings(&[a, b]).is_empty());
+    }
+
+    #[test]
+    fn output_file_path_is_normalized_to_parent_directory() {
+        assert_eq!(normalize_output(Path::new("")), None);
+        assert_eq!(
+            normalize_output(Path::new("D:/直播/new.flv")),
+            Some(PathBuf::from("D:/直播"))
+        );
+        assert_eq!(
+            normalize_output(Path::new("D:/直播/output")),
+            Some(PathBuf::from("D:/直播/output"))
+        );
+    }
+
+    #[test]
+    fn failed_group_does_not_move_sources() {
+        let Some((_ffmpeg, probe)) = ffmpeg::locate() else {
+            return;
+        };
+        if probe.is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ft-merge-fail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let source = dir.join("bad.mp4");
+        fs::write(&source, b"not a video").unwrap();
+        let (_, sig, mut item) = item("bad", "h264", "mp4");
+        item.path = source.clone();
+        item.include = true;
+        let group = PlanGroup {
+            key: "bad".into(),
+            label: signature_label(&sig),
+            warnings: Vec::new(),
+            merge: true,
+            items: vec![item],
+            sig,
+        };
+        let plan = Plan {
+            groups: vec![group],
+            ..Plan::default()
+        };
+        let options = Options {
+            source: source.clone(),
+            output: dir.join("out"),
+            move_sources: true,
+            ..base_options()
+        };
+        let mut lines = Vec::new();
+        let summary = execute(&plan, &options, &mut |message, _| lines.push(message)).unwrap();
+        assert_eq!(summary.failed, 1, "lines: {lines:?}");
+        assert_eq!(summary.moved, 0, "lines: {lines:?}");
+        assert!(source.is_file(), "失败组的源视频不应被移动");
+        let _ = fs::remove_dir_all(dir);
     }
 }

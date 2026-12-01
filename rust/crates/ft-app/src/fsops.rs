@@ -258,9 +258,9 @@ pub fn apply_two_phase(changes: &[Change], log: &mut impl FnMut(String)) -> Appl
             Ok(()) => {
                 result.success += 1;
                 log(format!(
-                    "{} -> {}",
-                    original.file_name().unwrap_or_default().to_string_lossy(),
-                    target.file_name().unwrap_or_default().to_string_lossy()
+                    "成功：{} -> {}",
+                    original.display(),
+                    target.display()
                 ));
             }
             Err(error) => {

@@ -2,6 +2,7 @@ use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 use ab_glyph::{Font, ScaleFont};
@@ -12,6 +13,7 @@ use crate::rename_tools::{self, SeqMode, TrimMode, TrimOptions};
 use crate::audio_extract;
 use crate::docs;
 use crate::encode;
+use crate::ffmpeg;
 use crate::hashscan;
 use crate::image_compress;
 use crate::orientation;
@@ -37,9 +39,28 @@ pub struct Params<'a> {
     pub select: i64,
     /// 第二个文本参数（⑦ 的「替换为」、⑰ 的输出后缀）
     pub text2: &'a str,
+    /// ⑧ 界面待处理列表显式给出的视频文件（空 = 按 source 扫描）
+    pub files: &'a [PathBuf],
 }
 
 pub type Logger<'a> = &'a (dyn Fn(String, i32) + Sync);
+
+pub type ProgressHook = Box<dyn Fn(usize, usize) + Send + Sync + 'static>;
+static PROGRESS_HOOK: OnceLock<Mutex<Option<ProgressHook>>> = OnceLock::new();
+
+fn progress_hook() -> &'static Mutex<Option<ProgressHook>> {
+    PROGRESS_HOOK.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_progress_hook(hook: Option<ProgressHook>) {
+    *progress_hook().lock().unwrap() = hook;
+}
+
+pub fn report_progress(done: usize, total: usize) {
+    if let Some(hook) = progress_hook().lock().unwrap().as_ref() {
+        hook(done, total);
+    }
+}
 
 const VIDEO_EXTS: &[&str] = &["mp4", "mov", "mkv", "avi", "flv", "wmv", "m4v", "ts", "webm"];
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"];
@@ -418,7 +439,7 @@ fn page_subtitle_clean(p: &Params, log: Logger) -> Result<String, String> {
         video_exts: p.text.to_string(),
         sub_exts: p.text2.to_string(),
         recursive: p.check2,
-        lang_suffix: true,
+        lang_suffix: p.check4,
         reverse: p.check1,
         preview: p.check3,
     };
@@ -430,14 +451,38 @@ fn page_subtitle_clean(p: &Params, log: Logger) -> Result<String, String> {
     ))
 }
 
-fn page_webp(p: &Params, log: Logger) -> Result<String, String> {
-    let out = p.output.unwrap_or(p.source);
-    if p.output.is_some() {
-        ensure_dir(out)?;
+fn webp_to_gif(source: &Path, dest: &Path) -> Result<(), String> {
+    let (ffmpeg_path, _) = ffmpeg::locate().ok_or_else(|| {
+        "动图 WebP 需要 ffmpeg 转 GIF；请把 ffmpeg.exe 放进程序目录（或 bin\\ffmpeg 子目录）。"
+            .to_string()
+    })?;
+    let status = Command::new(ffmpeg_path)
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-y")
+        .arg("-i")
+        .arg(source)
+        .arg("-loop")
+        .arg("0")
+        .arg(dest)
+        .status()
+        .map_err(|error| format!("无法启动 ffmpeg：{error}"))?;
+    if status.success() && fsops::path_exists(dest) {
+        Ok(())
+    } else {
+        Err(format!("ffmpeg 返回失败：{}", status.code().unwrap_or(-1)))
     }
+}
+
+fn page_webp(p: &Params, log: Logger) -> Result<String, String> {
+    // 输出目录留空 = 输出到图片所在目录。
+    let out = p.output.filter(|path| !path.as_os_str().is_empty()).unwrap_or(p.source);
+    ensure_dir(out)?;
     let quality = if p.number <= 0 { 100 } else { p.number.clamp(1, 100) as u8 };
     let files = fsops::list_files(p.source, false)?;
     let mut done = 0usize;
+    let mut gifs = 0usize;
     let mut skipped = 0usize;
     let mut errors = 0usize;
     let mut deleted = 0usize;
@@ -448,7 +493,33 @@ fn page_webp(p: &Params, log: Logger) -> Result<String, String> {
         let Some(name) = file.file_name().map(|value| value.to_string_lossy().to_string()) else {
             continue;
         };
-        let dest = fsops::unique_path(&out.join(&name).with_extension("jpg"));
+        let animated = image_compress::is_animated(&file);
+        let dest = fsops::unique_path(
+            &out.join(&name)
+                .with_extension(if animated { "gif" } else { "jpg" }),
+        );
+        if animated {
+            match webp_to_gif(&file, &dest) {
+                Ok(()) => {
+                    done += 1;
+                    gifs += 1;
+                    info(log, format!("动图转 GIF：{}", dest.display()));
+                    if p.check1 && dest != file {
+                        match fs::remove_file(&file) {
+                            Ok(()) => deleted += 1,
+                            Err(error) => {
+                                warn(log, format!("删除原文件失败 {}：{error}", file.display()))
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    errors += 1;
+                    warn(log, format!("{}：{error}", file.display()));
+                }
+            }
+            continue;
+        }
         match image::open(&file) {
             Ok(img) => {
                 let rgb = img.to_rgb8();
@@ -490,7 +561,7 @@ fn page_webp(p: &Params, log: Logger) -> Result<String, String> {
         }
     }
     Ok(format!(
-        "完成：转换 {done} 个，删除原文件 {deleted} 个，跳过 {skipped} 个，失败 {errors} 个"
+        "完成：转换 {done} 个（其中动图转 GIF {gifs} 个），删除原文件 {deleted} 个，跳过 {skipped} 个，失败 {errors} 个"
     ))
 }
 
@@ -671,12 +742,22 @@ fn page_encode(p: &Params, log: Logger) -> Result<String, String> {
         mode: encode::Mode::from_index(p.select),
         codec_index: if p.check1 { 1 } else { 0 },
         quality: p.number,
-        archive_source: p.check2,
+        preset: "medium".to_string(),
+        concurrency: 4,
+        keep_dv: false,
+        move_success: p.check2,
+        move_error: false,
+        move_grown: false,
         recursive: p.check3,
         burn_subtitles: p.check4,
+        show_console: false,
     };
     let mut emit = |message: String, level: u8| log(message, i32::from(level));
-    let summary = encode::run(options, &mut emit)?;
+    let summary = if p.files.is_empty() {
+        encode::run(options, &mut emit)?
+    } else {
+        encode::run_explicit(options, p.files, &mut emit)?
+    };
     Ok(format!(
         "完成：成功 {} 个，失败 {} 个，变大 {} 个，跳过 {} 个",
         summary.ok, summary.failed, summary.grown, summary.skipped
@@ -719,7 +800,9 @@ fn page_orientation(p: &Params, log: Logger) -> Result<String, String> {
 }
 
 fn page_audio(p: &Params, log: Logger) -> Result<String, String> {
-    let output = p.output.ok_or("请选择输出目录。")?;
+    // 输出目录留空 = 输出到每个视频所在目录。
+    let has_dest = p.output.is_some_and(|path| !path.as_os_str().is_empty());
+    let output = p.output.filter(|path| !path.as_os_str().is_empty()).unwrap_or(p.source);
     let options = audio_extract::Options {
         source: p.source.to_path_buf(),
         dest: output.to_path_buf(),
@@ -727,10 +810,12 @@ fn page_audio(p: &Params, log: Logger) -> Result<String, String> {
         container: if p.select == 1 { "mka".into() } else { "auto".into() },
         recursive: p.check1,
         keep_structure: p.check2,
+        per_video_dir: !has_dest,
         threads: p.number.clamp(1, 16) as usize,
     };
     let mut emit = |message: String, level: u8| log(message, i32::from(level));
-    let summary = audio_extract::run(options, &mut emit)?;
+    let report = |done: usize, total: usize| report_progress(done, total);
+    let summary = audio_extract::run(options, &mut emit, &report)?;
     Ok(format!(
         "完成：提取 {} 个，跳过 {} 个，无音轨 {} 个，失败 {} 个",
         summary.ok, summary.skip, summary.noaudio, summary.fail
@@ -746,9 +831,19 @@ fn page_image_compress(p: &Params, log: Logger) -> Result<String, String> {
         quality: if p.number <= 0 { 100 } else { p.number.clamp(1, 100) as u8 },
         force: p.check3,
         recursive: p.check2,
+        enable_compress: true,
+        keep_exif: false,
+        encoder: 0,
+        collect_failed: false,
+        faildir: PathBuf::from("dist"),
+        enable_log: false,
     };
     let mut emit = |message: String, level: u8| log(message, i32::from(level));
-    let summary = image_compress::run(options, &mut emit)?;
+    let summary = if p.files.is_empty() {
+        image_compress::run(options, &mut emit)?
+    } else {
+        image_compress::run_files(&options, p.files.to_vec(), &mut emit)?
+    };
     Ok(format!(
         "完成：压缩 {} 个（省 {}），变大 {} 个，通过 {} 个，动图 {} 个，只读 {} 个，失败 {} 个",
         summary.ok,
@@ -795,7 +890,8 @@ fn page_image_md(p: &Params, log: Logger) -> Result<String, String> {
 }
 
 fn page_txt2img(p: &Params, log: Logger) -> Result<String, String> {
-    let output = p.output.ok_or("请选择输出目录。")?;
+    // 输出留空时直接写回 TXT 所在目录（每张图与对应 TXT 同级）。
+    let output = p.output.unwrap_or(p.source);
     let font = if p.text.trim().is_empty() {
         PathBuf::from("C:/Windows/Fonts/simhei.ttf")
     } else {
@@ -1061,6 +1157,7 @@ mod tests {
             text2: "",
             check4: false,
             check5: false,
+            files: &[],
         }, &log).unwrap();
         assert!(result.contains("实况 1"));
         assert!(dir.join("LivePhotos").join("videos").join("IMG_001.mp4").is_file());
@@ -1086,6 +1183,7 @@ mod tests {
             text2: "",
             check4: false,
             check5: false,
+            files: &[],
         }, &log).unwrap();
         let names: Vec<String> = fs::read_dir(&dir).unwrap().flatten()
             .map(|e| e.file_name().to_string_lossy().to_string()).collect();
@@ -1111,6 +1209,7 @@ mod tests {
             text2: "",
             check4: false,
             check5: false,
+            files: &[],
         }, &log).unwrap();
         assert!(dir.join("acdef.txt").is_file());
         assert!(!dir.join("abcdef.txt").exists());
@@ -1149,6 +1248,7 @@ mod tests {
                 text2: "",
                 check4: false,
             check5: false,
+            files: &[],
             },
             &log,
         )
@@ -1180,6 +1280,7 @@ mod tests {
                 text2: "",
                 check4: false,
             check5: false,
+            files: &[],
             },
             &log,
         )
@@ -1206,6 +1307,7 @@ mod tests {
                 text2: "",
                 check4: false,
             check5: false,
+            files: &[],
             },
             &log,
         )
@@ -1225,6 +1327,7 @@ mod tests {
                 text2: "b",
                 check4: false,
             check5: false,
+            files: &[],
             },
             &log,
         )

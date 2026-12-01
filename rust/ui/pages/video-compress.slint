@@ -1,0 +1,518 @@
+import { Theme } from "../theme.slint";
+import { LogLine, VideoItem } from "../models.slint";
+import { PageHeader } from "../components/page-header.slint";
+import { PathRow } from "../components/path-row.slint";
+import { NumberField } from "../components/number-field.slint";
+import { Checkbox } from "../components/checkbox.slint";
+import { SelectField } from "../components/select-field.slint";
+import { Segmented } from "../components/segmented.slint";
+import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { LogPanel } from "../components/log-panel.slint";
+import { VideoPendingList } from "../components/video-pending-list.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// ⑧ 视频常用压制：对齐 Python 版参数区，列表 + 日志同页上下排布。
+export component VideoCompressPage inherits Rectangle {
+    in-out property <[VideoItem]> items: [];
+    in-out property <string> video-summary: "共 0 个视频（只收视频文件）";
+    in-out property <bool> loading: false;
+    in-out property <string> loading-text: "正在读取…";
+
+    // 模式顺序与 Python 版一致：640p / 高清 / 自定义 / 极速转封装。
+    in-out property <int> mode-index: 0;
+    in-out property <int> codec-index: 1;
+    in-out property <[string]> codec-options: ["H.265（HEVC）", "AV1"];
+    in-out property <int> quality: 36;
+    in-out property <string> preset: "检测中";
+    in-out property <[string]> preset-options: ["检测中"];
+    in-out property <string> preset-hint: "正在检测编码器…";
+    in-out property <int> preset-index: 0;
+    in-out property <int> concurrency: 4;
+    in-out property <bool> encoder-ready: false;
+
+    in-out property <string> output-text: "";
+    in-out property <bool> burn-subtitles: true;
+    in-out property <bool> keep-dv: false;
+
+    in-out property <bool> move-success: false;
+    in-out property <bool> move-fail: false;
+    in-out property <bool> move-grow: false;
+
+    in-out property <bool> show-console: false;
+    in-out property <bool> done-sound: false;
+
+    in-out property <string> encoder-summary: "正在检测编码器…";
+    in-out property <[LogLine]> logs: [];
+    in-out property <string> status-note: "";
+    in-out property <bool> running: false;
+    in-out property <bool> log-expanded: false;
+    in-out property <bool> all-selected: false;
+    in-out property <int> selected-count: 0;
+    in-out property <int> overall-progress: 0;
+    in-out property <string> overall-text: "0%（0/0）";
+
+    callback add-files();
+    callback add-folder();
+    callback remove(int);
+    callback clear();
+    callback browse-output();
+    callback paste-output();
+    callback start();
+    callback mode-changed(int);
+    callback codec-changed(int);
+    callback files-dropped([string]);
+    pure callback dropped-files(data-transfer) -> [string];
+    callback toggle-select(int, bool);
+    callback select-all(bool);
+    callback remove-selected();
+    callback clear-list();
+    callback log-clear();
+    callback log-copy();
+
+    background: Theme.white;
+
+    // 整页纵向滚动：参数区、列表、日志一起滚动，小窗口下也能放下更长的列表。
+    ScrollView {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: page-body.preferred-height;
+        vertical-scrollbar-policy: as-needed;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+        page-body := VerticalLayout {
+            padding-top: Theme.page-pad-top;
+            padding-bottom: 14px;
+            padding-left: Theme.page-pad-x;
+            padding-right: 84px;
+            spacing: 0px;
+
+        PageHeader {
+            title: "⑧ 视频常用压制";
+            description: "把视频批量压到 640p / 高清，或只换 mp4 容器；可直接拖入视频和文件夹。";
+        }
+
+        Text {
+            height: 46px;
+            text: "只保留输出目录（留空则成品写在每个源文件旁边）。编码器按 NVENC → QSV → CPU 自动挑选，优先使用硬件编码；遇到杜比视界可勾选保留 RPU。";
+            font-size: 14.5px;
+            color: Theme.muted;
+            vertical-alignment: top;
+            wrap: word-wrap;
+        }
+
+        Rectangle {
+            height: 6px;
+            background: transparent;
+        }
+
+        VerticalLayout {
+            spacing: 8px;
+
+            // 模式
+            HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: 56px;
+                    text: "模式";
+                    font-size: 15.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                Segmented {
+                    width: 440px;
+                    options: ["640p", "高清", "自定义", "极速转封装"];
+                    current-index <=> root.mode-index;
+                    changed(index) => {
+                        root.mode-changed(index);
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: transparent;
+                }
+            }
+
+            Text {
+                height: 18px;
+                text: root.encoder-summary;
+                font-size: 13px;
+                color: Theme.faint;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            // 编码格式 / 质量 / preset / 并发
+            HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: 64px;
+                    text: "编码格式";
+                    font-size: 15.5px;
+                    color: root.mode-index == 3 ? Theme.faint : Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                SelectField {
+                    width: 178px;
+                    enabled: root.mode-index != 3;
+                    options: root.codec-options;
+                    current-index <=> root.codec-index;
+                    selection-changed(index) => {
+                        root.codec-changed(index);
+                    }
+                }
+
+                Text {
+                    width: 40px;
+                    text: "质量";
+                    font-size: 15.5px;
+                    color: root.mode-index == 2 ? Theme.text-2 : Theme.faint;
+                    vertical-alignment: center;
+                }
+
+                NumberField {
+                    width: 96px;
+                    enabled: root.mode-index == 2;
+                    value <=> root.quality;
+                    minimum: 0;
+                    maximum: 63;
+                    step: 1;
+                }
+
+                Text {
+                    width: 48px;
+                    text: "preset";
+                    font-size: 15.5px;
+                    color: root.mode-index == 2 ? Theme.text-2 : Theme.faint;
+                    vertical-alignment: center;
+                }
+
+                SelectField {
+                    width: 118px;
+                    enabled: root.mode-index == 2;
+                    options: root.preset-options;
+                    current-index <=> root.preset-index;
+                    selection-changed(index) => {
+                        if index >= 0 && index < root.preset-options.length {
+                            root.preset = root.preset-options[index];
+                        }
+                    }
+                }
+
+                Text {
+                    width: 40px;
+                    text: "并发";
+                    font-size: 15.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                NumberField {
+                    width: 86px;
+                    value <=> root.concurrency;
+                    minimum: 1;
+                    maximum: 16;
+                    step: 1;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: transparent;
+                }
+            }
+
+            Text {
+                height: 16px;
+                text: root.preset-hint;
+                font-size: 12.5px;
+                color: Theme.faint;
+                vertical-alignment: center;
+            }
+
+            // 输出目录（唯一路径项）
+            HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
+
+                Text {
+                    width: 64px;
+                    text: "输出目录";
+                    font-size: 15.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                PathRow {
+                    horizontal-stretch: 1;
+                    text <=> root.output-text;
+                    page: 7;
+                    field: 0;
+                    placeholder: "留空 = 成品写在每个源文件旁边";
+                    browse-label: "浏览...";
+                    browse => {
+                        root.browse-output();
+                    }
+                    paste => {
+                        root.paste-output();
+                    }
+                }
+
+                Text {
+                    width: 112px;
+                    text: "留空=源目录";
+                    font-size: 13.5px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+            }
+
+            HorizontalLayout {
+                height: 24px;
+                spacing: 20px;
+                padding-left: 76px;
+
+                Checkbox {
+                    label: "硬烧字幕";
+                    checked <=> root.burn-subtitles;
+                }
+
+                Checkbox {
+                    label: "保留杜比视界（强制 libx265，较慢）";
+                    checked <=> root.keep-dv;
+                }
+            }
+
+            HorizontalLayout {
+                height: 24px;
+                spacing: 14px;
+                padding-left: 76px;
+
+                Text {
+                    width: 48px;
+                    text: "完成后";
+                    font-size: 14.5px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+
+                Checkbox {
+                    label: "成功→success";
+                    checked <=> root.move-success;
+                }
+
+                Checkbox {
+                    label: "失败→error";
+                    checked <=> root.move-fail;
+                }
+
+                Checkbox {
+                    label: "变大→oversize";
+                    checked <=> root.move-grow;
+                }
+            }
+
+            HorizontalLayout {
+                height: 24px;
+                spacing: 20px;
+                padding-left: 76px;
+
+                Checkbox {
+                    label: "显示 ffmpeg 窗口";
+                    checked <=> root.show-console;
+                }
+
+                Checkbox {
+                    label: "完成提示音";
+                    checked <=> root.done-sound;
+                }
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 14px;
+                padding-top: 2px;
+                padding-left: 76px;
+
+                AppButton {
+                    label: "开始压制";
+                    kind: ButtonKind.primary;
+                    enabled: !root.running && !root.loading && root.encoder-ready && root.items.length > 0;
+                    clicked => {
+                        root.start();
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.status-note;
+                    font-size: 14px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            // 总进度：由 ffmpeg 的 out_time 与源时长计算，并发时按文件平均。
+            if root.running || root.overall-progress > 0 : HorizontalLayout {
+                height: 22px;
+                spacing: 10px;
+                padding-left: 76px;
+                padding-right: 24px;
+
+                Text {
+                    width: 48px;
+                    text: "总进度";
+                    font-size: 13.5px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 9px;
+                    border-radius: 4.5px;
+                    background: Theme.line-soft;
+                    clip: true;
+
+                    Rectangle {
+                        height: 9px;
+                        x: 0px;
+                        width: parent.width * root.overall-progress / 100;
+                        border-radius: 4.5px;
+                        background: Theme.accent;
+                    }
+                }
+
+                Text {
+                    width: 118px;
+                    text: root.overall-text;
+                    font-size: 13px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 8px;
+            background: transparent;
+        }
+
+        // 待处理视频：按钮独立在表格上方。
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            height: 32px;
+            spacing: 8px;
+
+            Text {
+                text: "待处理视频";
+                font-size: 14.5px;
+                font-weight: 600;
+                color: Theme.accent-ink;
+                vertical-alignment: center;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.video-summary;
+                font-size: 13px;
+                color: Theme.faint;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            AppButton {
+                label: "添加文件";
+                kind: ButtonKind.secondary;
+                compact: true;
+                enabled: !root.running && !root.loading;
+                clicked => { root.add-files(); }
+            }
+
+            AppButton {
+                label: "添加文件夹";
+                kind: ButtonKind.secondary;
+                compact: true;
+                enabled: !root.running && !root.loading;
+                clicked => { root.add-folder(); }
+            }
+
+            AppButton {
+                label: "移除选中";
+                kind: ButtonKind.secondary;
+                compact: true;
+                enabled: !root.running && !root.loading && root.selected-count > 0;
+                clicked => { root.remove-selected(); }
+            }
+
+            AppButton {
+                label: "清空列表";
+                kind: ButtonKind.secondary;
+                compact: true;
+                enabled: !root.running && !root.loading && root.items.length > 0;
+                clicked => { root.clear-list(); }
+            }
+        }
+
+        Rectangle {
+            height: 380px;
+
+            VideoPendingList {
+                width: parent.width;
+                height: parent.height;
+                items: root.items;
+                summary: root.video-summary;
+                loading: root.loading;
+                loading-text: root.loading-text;
+                all-selected: root.all-selected;
+                toggle(index, selected) => {
+                    root.toggle-select(index, selected);
+                }
+                select-all(selected) => {
+                    root.select-all(selected);
+                }
+            }
+
+            DropArea {
+                width: parent.width;
+                height: parent.height;
+                can-drop(event) => {
+                    root.dropped-files(event.data).length > 0 ? DragAction.copy : DragAction.none
+                }
+                dropped(event) => {
+                    root.files-dropped(root.dropped-files(event.data));
+                    return event.proposed-action;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 8px;
+            background: transparent;
+        }
+
+        LogPanel {
+            horizontal-stretch: 1;
+            height: root.log-expanded ? 200px : 48px;
+            lines: root.logs;
+            empty-text: "尚无日志。把视频拖进列表、设置参数后点击“开始压制”。";
+            collapsible: true;
+            expanded <=> root.log-expanded;
+            clear => { root.log-clear(); }
+            copy => { root.log-copy(); }
+        }
+    }
+    }
+}

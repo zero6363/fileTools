@@ -3,6 +3,7 @@ import { LogLine } from "../models.slint";
 import { PageHeader } from "../components/page-header.slint";
 import { PathRow } from "../components/path-row.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { ScrollView } from "std-widgets.slint";
 import { LogPanel } from "../components/log-panel.slint";
 
 export component EmptyDirsPage inherits Rectangle {
@@ -10,16 +11,27 @@ export component EmptyDirsPage inherits Rectangle {
     in-out property <[LogLine]> logs: [];
     in-out property <string> status-note: "根目录本身会保留，只删除空文件夹。";
     in-out property <bool> running: false;
+    in-out property <bool> log-expanded: false;
 
     callback browse();
     callback paste();
     callback start();
+    callback log-clear();
+    callback log-copy();
 
     background: Theme.white;
 
-    VerticalLayout {
+    // 整页纵向滚动：小窗口下参数区和日志都能滚到。
+    ScrollView {
         width: parent.width;
         height: parent.height;
+        content-width: self.width;
+        content-height: max(page-body.preferred-height, self.height);
+        vertical-scrollbar-policy: as-needed;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+        page-body := VerticalLayout {
+        width: parent.width;
         padding-top: Theme.page-pad-top;
         padding-bottom: 14px;
         padding-left: Theme.page-pad-x;
@@ -63,6 +75,8 @@ export component EmptyDirsPage inherits Rectangle {
 
                 PathRow {
                     text <=> root.source-text;
+                    page: 3;
+                    field: 0;
                     placeholder: "选择或粘贴目标目录";
                     browse-label: "选择目标目录";
                     browse => {
@@ -96,9 +110,14 @@ export component EmptyDirsPage inherits Rectangle {
         }
 
         LogPanel {
-            vertical-stretch: 1;
+            height: root.log-expanded ? 200px : 48px;
+            panel-min-height: 200px;
             lines: root.logs;
+            clear => { root.log-clear(); }
+            copy => { root.log-copy(); }
             empty-text: "尚无日志。选择目标目录后点击“开始清理”。";
+            collapsible: true;
+            expanded <=> root.log-expanded;
         }
 
         Text {
@@ -109,5 +128,6 @@ export component EmptyDirsPage inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
+    }
     }
 }

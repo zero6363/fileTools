@@ -3,6 +3,7 @@
 //! 与 Python 的 `build_seq_plan` / `build_trim_plan` / `build_add_plan` /
 //! `build_replace_plan` 一一对应；执行统一走 `fsops::apply_two_phase`。
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::fsops::{self, Change};
@@ -94,11 +95,74 @@ pub fn collect_files(paths: &[PathBuf], recursive: bool) -> Vec<PathBuf> {
 /// - 否则：收文件，`recursive` 决定文件夹是否递归到子目录。
 /// 文件名处理页在「添加/切换遍历选项」时调用，让列表直接显示实际要改名的对象。
 pub fn expand_items(paths: &[PathBuf], dirs_only: bool, recursive: bool) -> Vec<PathBuf> {
+    expand_items_with_progress(paths, dirs_only, recursive, &mut |_| {})
+}
+
+/// 同 [`expand_items`]，但每访问一个目录项就回调一次累计数量，供界面显示读取进度。
+pub fn expand_items_with_progress(
+    paths: &[PathBuf],
+    dirs_only: bool,
+    recursive: bool,
+    progress: &mut dyn FnMut(usize),
+) -> Vec<PathBuf> {
+    let mut items: Vec<PathBuf> = Vec::new();
+    let mut seen = 0usize;
+    let mut bump = |seen: &mut usize| {
+        *seen += 1;
+        progress(*seen);
+    };
     if dirs_only {
-        collect_dirs(paths)
+        for path in paths {
+            if !path.is_dir() {
+                bump(&mut seen);
+                continue;
+            }
+            items.push(path.clone());
+            bump(&mut seen);
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    let sub = entry.path();
+                    if sub.is_dir() {
+                        items.push(sub);
+                    }
+                    bump(&mut seen);
+                }
+            }
+        }
     } else {
-        collect_files(paths, recursive)
+        for path in paths {
+            if path.is_file() {
+                items.push(path.clone());
+                bump(&mut seen);
+            } else if path.is_dir() {
+                let mut stack = vec![path.clone()];
+                while let Some(dir) = stack.pop() {
+                    let Ok(entries) = fs::read_dir(&dir) else {
+                        bump(&mut seen);
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let sub = entry.path();
+                        let Ok(meta) = fs::symlink_metadata(&sub) else {
+                            bump(&mut seen);
+                            continue;
+                        };
+                        if meta.file_type().is_dir() {
+                            if recursive {
+                                stack.push(sub);
+                            }
+                        } else if meta.file_type().is_file() {
+                            items.push(sub);
+                        }
+                        bump(&mut seen);
+                    }
+                }
+            } else {
+                bump(&mut seen);
+            }
+        }
     }
+    dedup_sorted(items)
 }
 
 /// 仅文件夹模式：收集拖入的文件夹本身 + 其直接子文件夹（只一层），文件忽略。
@@ -193,6 +257,16 @@ pub fn trim_name(name: &str, start: i64, count: usize, from_end: bool) -> String
     result
 }
 
+/// 在名称第 `pos` 个字符前插入文字（1 起；位置超出长度则追加到末尾）。
+pub fn insert_at(name: &str, pos: i64, text: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let index = (pos.max(1) as usize - 1).min(chars.len());
+    let mut result: String = chars[..index].iter().collect();
+    result.push_str(text);
+    result.extend(chars[index..].iter());
+    result
+}
+
 /// 对给定项目列表生成删除 / 添加 / 替换计划（⑦）。
 pub fn plan_trim_items(items: &[PathBuf], mode: TrimMode, options: &TrimOptions) -> Plan {
     let mut plan = Plan::default();
@@ -211,7 +285,7 @@ pub fn plan_trim_items(items: &[PathBuf], mode: TrimMode, options: &TrimOptions)
                 if options.add_at_end {
                     format!("{base}{}", options.text)
                 } else {
-                    format!("{}{base}", options.text)
+                    insert_at(base, options.start, &options.text)
                 }
             }
             TrimMode::Replace => base.replace(&options.text, &options.replacement),
@@ -302,6 +376,34 @@ mod tests {
         assert_eq!(trim_name("abcdef", 1, 2, true), "abcd");
         assert_eq!(trim_name("abcdef", 2, 2, true), "abcf");
         assert_eq!(trim_name("ab", 1, 9, false), "");
+    }
+
+    #[test]
+    fn insert_text_starts_at_one_and_appends_past_end() {
+        assert_eq!(insert_at("abcdef", 1, "X"), "Xabcdef");
+        assert_eq!(insert_at("abcdef", 3, "X"), "abXcdef");
+        assert_eq!(insert_at("abcdef", 7, "X"), "abcdefX");
+        assert_eq!(insert_at("abcdef", 99, "X"), "abcdefX");
+        assert_eq!(insert_at("中文名", 2, "X"), "中X文名");
+    }
+
+    #[test]
+    fn add_plan_inserts_at_requested_position() {
+        let dir = temp_dir("add_pos");
+        std::fs::write(dir.join("abcd.txt"), b"x").unwrap();
+        let items = vec![dir.join("abcd.txt")];
+        let options = TrimOptions {
+            start: 2,
+            add_at_end: false,
+            text: "X".into(),
+            ..TrimOptions::default()
+        };
+        let plan = plan_trim_items(&items, TrimMode::Add, &options);
+        assert_eq!(
+            plan.changes[0].new.file_name().unwrap().to_string_lossy(),
+            "aXbcd.txt"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

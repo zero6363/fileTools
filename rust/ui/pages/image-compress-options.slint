@@ -1,0 +1,268 @@
+import { Theme } from "../theme.slint";
+import { ScrollView, Slider } from "std-widgets.slint";
+import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { Checkbox } from "../components/checkbox.slint";
+import { PathRow } from "../components/path-row.slint";
+import { RadioButton } from "../components/radio-button.slint";
+
+/// ⑬ 图片压缩：操作选项弹窗（参考 Python 版 CompressOptionsDialog）。
+export component ImageCompressOptions inherits Rectangle {
+    in-out property <bool> open: false;
+
+    in-out property <int> save-mode: 0;
+    in-out property <string> output-dir: "";
+    in-out property <bool> enable-compress: true;
+    in-out property <bool> keep-exif: true;
+    in-out property <int> encoder: 0;
+    in-out property <bool> collect-failed: false;
+    in-out property <string> fail-dir: "dist";
+    in-out property <int> out-format: 1;
+    in-out property <float> quality: 100.0;
+    in-out property <bool> multithread: true;
+    in-out property <bool> remember: true;
+    in-out property <bool> force: false;
+    in-out property <bool> enable-log: false;
+
+    callback close();
+    callback confirm();
+    callback browse-output();
+    callback paste-output();
+    callback paste-fail-dir();
+
+    visible: root.open;
+    z: 50;
+    background: #00000055;
+
+    // 键盘适配：Esc 关闭；回车/空格在有多个按钮时默认走「取消」。
+    // 与 AppDialog 一致，用 capture 阶段，避免焦点在按钮/输入框时被吃掉。
+    changed open => {
+        if (root.open) {
+            key-scope.focus();
+        }
+    }
+
+    key-scope := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.open;
+
+        capture-key-pressed(event) => {
+            if (root.open && event.text == Key.Escape) {
+                root.close();
+                accept
+            } else if (root.open && (event.text == Key.Return || event.text == Key.Space)) {
+                // 多按钮弹窗默认取消，避免误触直接开始压缩。
+                root.close();
+                accept
+            } else {
+                reject
+            }
+        }
+
+        // 吃掉遮罩上的点击，避免点卡片空白穿透到下层；不关闭弹窗。
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => {}
+        }
+
+        card := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(1040px, parent.width - 48px);
+        height: min(720px, parent.height - 40px);
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.white;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            Text {
+                text: "图片压缩 · 操作选项";
+                font-size: 22px;
+                font-weight: 600;
+                color: Theme.text;
+                height: 30px;
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+                content-width: self.width;
+                content-height: body.preferred-height;
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                body := VerticalLayout {
+                    width: parent.width;
+                    padding-right: 10px;
+                    spacing: 10px;
+
+                    // 保存路径
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.line-soft;
+                        background: Theme.white;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+
+                            Text { text: "保存路径"; font-size: 16px; font-weight: 600; color: Theme.text; height: 24px; }
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                RadioButton { text: "覆盖原图"; width: 105px; checked: root.save-mode == 0; clicked => { root.save-mode = 0; } }
+                                RadioButton { text: "原路径重命名（加 _压缩）"; width: 210px; checked: root.save-mode == 1; clicked => { root.save-mode = 1; } }
+                                RadioButton { text: "保存到指定路径"; width: 145px; checked: root.save-mode == 2; clicked => { root.save-mode = 2; } }
+                            }
+
+                            if root.save-mode == 2 : HorizontalLayout {
+                                height: 34px;
+                                spacing: 8px;
+                                Text { width: 72px; text: "目录："; font-size: 14px; color: Theme.text-2; vertical-alignment: center; }
+                                PathRow {
+                                    text <=> root.output-dir;
+                                    field-width: 520px;
+                                    page: root.open ? 13 : -1;
+                                    field: 1;
+                                    placeholder: "选择或粘贴输出目录";
+                                    browse => { root.browse-output(); }
+                                    paste => { root.paste-output(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // 压缩设置
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.line-soft;
+                        background: Theme.white;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+
+                            Text { text: "压缩设置"; font-size: 16px; font-weight: 600; color: Theme.text; height: 24px; }
+
+                            HorizontalLayout {
+                                spacing: 20px;
+                                Checkbox { label: "设置图片压缩"; checked <=> root.enable-compress; }
+                                Checkbox { label: "保留 Exif"; checked <=> root.keep-exif; }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                Text { width: 72px; text: "编码器："; font-size: 14px; color: Theme.text-2; vertical-alignment: center; }
+                                RadioButton { text: "mozjpeg"; width: 100px; checked: root.encoder == 0; clicked => { root.encoder = 0; } }
+                                RadioButton { text: "内置编码器"; width: 115px; checked: root.encoder == 1; clicked => { root.encoder = 1; } }
+                                Text { text: "mozjpeg 需 bin/mozjpeg；内置编码器无需外部程序"; font-size: 13px; color: Theme.muted; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    // 压缩失败收集
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.line-soft;
+                        background: Theme.white;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+
+                            Text { text: "压缩失败收集"; font-size: 16px; font-weight: 600; color: Theme.text; height: 24px; }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Checkbox { label: "复制失败图片到"; checked <=> root.collect-failed; }
+                                PathRow {
+                                    text <=> root.fail-dir;
+                                    field-width: 360px;
+                                    page: root.open ? 13 : -1;
+                                    field: 2;
+                                    show-browse: false;
+                                    placeholder: "相对目录（默认 dist）";
+                                    paste => { root.paste-fail-dir(); }
+                                }
+                                Text { text: "相对路径按原图所在目录解析"; font-size: 13px; color: Theme.muted; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    // 结果格式
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.line-soft;
+                        background: Theme.white;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+
+                            Text { text: "结果格式"; font-size: 16px; font-weight: 600; color: Theme.text; height: 24px; }
+
+                            HorizontalLayout {
+                                spacing: 16px;
+                                RadioButton { text: "保持原格式"; width: 120px; checked: root.out-format == 0; clicked => { root.out-format = 0; } }
+                                RadioButton { text: "统一 JPG"; width: 105px; checked: root.out-format == 1; clicked => { root.out-format = 1; } }
+                            }
+                        }
+                    }
+
+                    // 图片质量
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.line-soft;
+                        background: Theme.white;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                Text { text: "图片质量"; font-size: 16px; font-weight: 600; color: Theme.text; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; background: transparent; }
+                                Text { text: "\{Math.round(root.quality)}%"; font-size: 17px; font-weight: 600; color: Theme.accent; vertical-alignment: center; }
+                                Text { text: "（范围 50–100）"; font-size: 14px; color: Theme.muted; vertical-alignment: center; }
+                            }
+
+                            Slider {
+                                minimum: 50;
+                                maximum: 100;
+                                value <=> root.quality;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 20px;
+                        padding-left: 2px;
+                        Checkbox { label: "多线程"; checked <=> root.multithread; }
+                        Checkbox { label: "记住本次设置"; checked <=> root.remember; }
+                        Checkbox { label: "强行再次压缩"; checked <=> root.force; }
+                        Checkbox { label: "开启日志（compressor.log）"; checked <=> root.enable-log; }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 36px;
+                spacing: 10px;
+                alignment: end;
+
+                AppButton { label: "取消"; kind: ButtonKind.secondary; clicked => { root.close(); } }
+                AppButton { label: "确定"; kind: ButtonKind.primary; clicked => { root.confirm(); } }
+            }
+        }
+    }
+}
+}

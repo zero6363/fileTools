@@ -172,6 +172,7 @@ fn run_tool(args: &Args, page: usize) -> Result<String, String> {
         check5: args.check5,
         select: args.select,
         text2: &args.text2,
+        files: &[],
     };
     let log = |message: String, level: i32| emit(level.max(0).min(2) as u8, &message);
     tools::run(params, &log)

@@ -1,14 +1,20 @@
 import { Theme } from "theme.slint";
-import { NavEntry, LogLine, RenameRow, MergeRow } from "models.slint";
+import { NavEntry, LogLine, RenameRow, MergeRow, VideoItem, ImageItem, HashRow, HashRoot, HashMirrorRow, HashDupRow, PathDropBridge } from "models.slint";
 import { Sidebar } from "components/sidebar.slint";
 import { GroupingPage } from "pages/grouping.slint";
 import { PathRenamePage } from "pages/path-rename.slint";
 import { FlattenPage } from "pages/flatten.slint";
 import { EmptyDirsPage } from "pages/empty-dirs.slint";
 import { GenericToolPage } from "pages/generic-tool.slint";
+import { VideoCompressPage } from "pages/video-compress.slint";
 import { NameEditPage } from "pages/name-edit.slint";
 import { VideoMergePage } from "pages/video-merge.slint";
+import { ImageCompressPage } from "pages/image-compress-page.slint";
+import { ResoBackupPage } from "pages/resobackup.slint";
+import { HashScanPage } from "pages/hash-scan-page.slint";
 import { AppDialog } from "components/app-dialog.slint";
+import { FolderDrop, FileDrop } from "components/folder-drop.slint";
+export { FolderDrop, FileDrop, PathDropBridge }
 
 export component AppWindow inherits Window {
     title: "文件工具箱";
@@ -46,6 +52,7 @@ export component AppWindow inherits Window {
     in-out property <[LogLine]> group-logs: [];
     in-out property <string> group-status: "同名文件自动跳过，不覆盖原文件";
     in-out property <bool> group-running: false;
+    in-out property <bool> group-log-expanded: false;
 
     callback group-browse();
     callback group-paste();
@@ -60,7 +67,8 @@ export component AppWindow inherits Window {
     in-out property <[RenameRow]> rename-rows: [];
     in-out property <length> rename-old-width: 0px;
     in-out property <length> rename-new-width: 0px;
-    in-out property <string> rename-long-paths: "无超长路径文件";
+    in-out property <[LogLine]> rename-logs: [];
+    in-out property <bool> rename-log-expanded: false;
     in-out property <string> rename-status: "先预览，确认无误后再执行；操作前请备份文件。";
     in-out property <bool> rename-running: false;
 
@@ -69,6 +77,8 @@ export component AppWindow inherits Window {
     callback rename-preview();
     callback rename-execute();
     callback rename-clear();
+    callback rename-log-clear();
+    callback rename-log-copy();
 
     in-out property <string> flatten-source: "";
     in-out property <bool> flatten-recursive: true;
@@ -77,6 +87,7 @@ export component AppWindow inherits Window {
     in-out property <[LogLine]> flatten-logs: [];
     in-out property <string> flatten-status: "同名文件默认跳过，绝不覆盖原文件。";
     in-out property <bool> flatten-running: false;
+    in-out property <bool> flatten-log-expanded: false;
 
     callback flatten-browse();
     callback flatten-paste();
@@ -86,6 +97,7 @@ export component AppWindow inherits Window {
     in-out property <[LogLine]> empty-logs: [];
     in-out property <string> empty-status: "根目录本身会保留，只删除空文件夹。";
     in-out property <bool> empty-running: false;
+    in-out property <bool> empty-log-expanded: false;
 
     callback empty-browse();
     callback empty-paste();
@@ -96,6 +108,8 @@ export component AppWindow inherits Window {
     in-out property <string> tool-text: "";
     in-out property <string> tool-text2: "";
     in-out property <int> tool-number: 0;
+    in-out property <int> tool-number2: 50;
+    in-out property <bool> tool-text2-follow: false;
     in-out property <int> tool-select: 0;
     in-out property <bool> tool-check1: false;
     in-out property <bool> tool-check2: false;
@@ -105,16 +119,204 @@ export component AppWindow inherits Window {
     in-out property <[LogLine]> tool-logs: [];
     in-out property <string> tool-status: "";
     in-out property <bool> tool-running: false;
+    in-out property <int> tool-progress: 0;
+    in-out property <string> tool-progress-text: "0%";
+
+    // ⑧ 视频压制：待处理视频列表（只收视频文件）
+    in-out property <[VideoItem]> tool-video-items: [];
+    in-out property <string> tool-video-summary: "共 0 个视频（只收视频文件）";
+    in-out property <bool> tool-video-loading: false;
+    in-out property <string> tool-video-loading-text: "正在读取…";
+    // ⑬ 图片压缩：待处理图片列表
+    in-out property <[ImageItem]> tool-image-items: [];
+    in-out property <string> tool-image-summary: "共 0 张图片";
+    in-out property <bool> tool-image-loading: false;
+    in-out property <string> tool-image-loading-text: "正在读取图片信息…";
+    in-out property <int> image-stat-total: 0;
+    in-out property <int> image-stat-done: 0;
+    in-out property <int> image-stat-pending: 0;
+    in-out property <int> image-stat-success: 0;
+    in-out property <int> image-stat-bigger: 0;
+    in-out property <int> image-stat-passed: 0;
+    in-out property <int> image-stat-animated: 0;
+    in-out property <int> image-stat-readonly: 0;
+    in-out property <int> image-stat-failed: 0;
+    in-out property <string> image-summary: "全部 0 张 · 已处理 0 · 未处理 0";
+    in-out property <int> image-progress: 0;
+    in-out property <string> image-progress-text: "0%";
+    // ⑬ 图片压缩：操作选项
+    in-out property <bool> image-options-open: false;
+    in-out property <int> image-save-mode: 0;
+    in-out property <string> image-output-dir: "";
+    in-out property <bool> image-enable-compress: true;
+    in-out property <bool> image-keep-exif: true;
+    in-out property <int> image-encoder: 0;
+    in-out property <bool> image-collect-failed: false;
+    in-out property <string> image-fail-dir: "dist";
+    in-out property <int> image-out-format: 1;
+    in-out property <float> image-quality: 100.0;
+    in-out property <bool> image-multithread: true;
+    in-out property <bool> image-remember: true;
+    in-out property <bool> image-force: false;
+    in-out property <bool> image-enable-log: false;
+    // ⑳ ReSoBackup：备份 / 恢复两组独立参数
+    in-out property <string> rs-backup-source: "";
+    in-out property <string> rs-backup-output: "";
+    in-out property <string> rs-restore-source: "";
+    in-out property <string> rs-restore-output: "";
+    in-out property <int> rs-shares: 8;
+    in-out property <int> rs-threshold: 5;
+    in-out property <string> rs-password: "";
+    in-out property <string> rs-restore-password: "";
+    in-out property <bool> rs-encrypt: false;
+    in-out property <bool> rs-encrypt-filename: false;
+    // ⑳ 硬盘哈希扫描
+    in-out property <[HashRow]> hash-rows: [];
+    in-out property <[HashRoot]> hash-roots: [];
+    in-out property <string> hash-search: "";
+    in-out property <bool> hash-include-missing: true;
+    in-out property <int> hash-filter: 0;
+    in-out property <int> hash-total: 0;
+    in-out property <int> hash-page: 1;
+    in-out property <int> hash-pages: 1;
+    in-out property <string> hash-range-text: "共 0 条";
+    in-out property <string> hash-db-info: "尚无数据库";
+    in-out property <string> hash-scan-summary: "";
+    in-out property <string> hash-root-config: "";
+    in-out property <bool> hash-manage-open: false;
+    in-out property <int> hash-manage-selected: -1;
+    in-out property <bool> hash-mirror-open: false;
+    in-out property <string> hash-mirror-left: "";
+    in-out property <string> hash-mirror-right: "";
+    in-out property <int> hash-mirror-mode: 0;
+    in-out property <int> hash-mirror-filter: 0;
+    in-out property <[HashMirrorRow]> hash-mirror-rows: [];
+    in-out property <string> hash-mirror-summary: "";
+    in-out property <string> hash-mirror-left-count: "";
+    in-out property <string> hash-mirror-right-count: "";
+    in-out property <bool> hash-dup-open: false;
+    in-out property <string> hash-dup-root: "";
+    in-out property <string> hash-dup-summary: "";
+    in-out property <[HashDupRow]> hash-dup-rows: [];
+    /// 所有页面日志默认折叠；由 apply_tool_defaults 在切页时重置。
+    in-out property <bool> tool-log-expanded: false;
+
+    // ⑧ 专用参数区（与 Python 版一致）
+    in-out property <int> vc-mode: 0;
+    in-out property <int> vc-codec: 1;
+    in-out property <int> vc-quality: 36;
+    in-out property <string> vc-preset: "检测中";
+    in-out property <int> vc-preset-index: 0;
+    in-out property <[string]> vc-preset-options: ["检测中"];
+    in-out property <string> vc-preset-hint: "正在检测编码器…";
+    in-out property <bool> vc-encoder-ready: false;
+    in-out property <int> vc-concurrency: 4;
+    in-out property <bool> vc-burn: true;
+    in-out property <bool> vc-keep-dv: false;
+    in-out property <bool> vc-move-success: false;
+    in-out property <bool> vc-move-fail: false;
+    in-out property <bool> vc-move-grow: false;
+    in-out property <bool> vc-show-console: false;
+    in-out property <bool> vc-done-sound: false;
+    in-out property <string> vc-encoder-summary: "正在检测编码器…";
+    in-out property <int> vc-overall-progress: 0;
+    in-out property <string> vc-overall-text: "0%（0/0）";
+    in-out property <int> vc-selected-count: 0;
+    in-out property <bool> vc-all-selected: false;
 
     callback tool-browse-source();
     callback tool-browse-output();
     callback tool-paste-source();
+    callback tool-paste-output();
     callback tool-start();
+    callback tool-video-remove(int);
+    callback tool-video-clear();
+    callback tool-image-add-files();
+    callback tool-image-add-folder();
+    callback tool-image-remove(int);
+    callback tool-image-clear();
+    callback image-open-options();
+    callback image-close-options();
+    callback image-confirm-options();
+    callback image-start();
+    callback image-browse-output();
+    callback image-paste-output();
+    callback image-paste-fail-dir();
+    callback rs-browse-backup-source();
+    callback rs-paste-backup-source();
+    callback rs-paste-backup-output();
+    callback rs-browse-backup-output();
+    callback rs-browse-restore-source();
+    callback rs-paste-restore-source();
+    callback rs-paste-restore-output();
+    callback rs-browse-restore-output();
+    callback rs-start-backup();
+    callback rs-start-restore();
+    callback hash-browse-source();
+    callback hash-paste-source();
+    callback hash-browse-db();
+    callback hash-paste-db();
+    callback hash-open-manage();
+    callback hash-start();
+    callback hash-stop();
+    callback hash-view();
+    callback hash-fill();
+    callback hash-merge();
+    callback hash-parent();
+    callback hash-search-run();
+    callback hash-include-missing-changed(bool);
+    callback hash-export();
+    callback hash-page-prev();
+    callback hash-page-next();
+    callback hash-filter-set(int);
+    callback hash-toggle-row(int);
+    callback hash-row-menu(int, length, length);
+    callback hash-copy-path(int);
+    callback hash-reveal(int);
+    callback hash-root-add();
+    callback hash-root-remove();
+    callback hash-root-toggle();
+    callback hash-root-refresh();
+    callback hash-root-set-current();
+    callback hash-root-select-all(bool);
+    callback hash-root-check-duplicates();
+    callback hash-root-check-mirror();
+    callback hash-root-scan-history();
+    callback hash-root-open-folder();
+    callback hash-root-close();
+    callback hash-mirror-close();
+    callback hash-mirror-set-mode(int);
+    callback hash-mirror-set-filter(int);
+    callback hash-mirror-swap();
+    callback hash-mirror-export();
+    callback hash-dup-close();
+    callback hash-dup-copy(int);
+    callback hash-dup-reveal(int);
+    callback hash-select-page();
+    callback hash-select-all();
+    callback hash-select-none();
+    callback hash-write-db();
+    callback tool-files-dropped([string]);
+    pure callback tool-dropped-files(data-transfer) -> [string];
+
+    callback vc-add-files();
+    callback vc-add-folder();
+    callback vc-paste-output();
+    callback vc-start();
+    callback vc-mode-changed(int);
+    callback vc-codec-changed(int);
+    callback vc-toggle-select(int, bool);
+    callback vc-select-all(bool);
+    callback vc-remove-selected();
+    callback vc-clear-list();
+
+    callback logs-clear();
+    callback logs-copy();
 
     // ⑨ 视频合并（独立的列表 + 逐组勾选）
     in-out property <string> vm-source: "";
     in-out property <string> vm-output: "";
-    in-out property <bool> vm-recursive: true;
+    in-out property <bool> vm-recursive: false;
     in-out property <bool> vm-move: true;
     in-out property <bool> vm-single: false;
     in-out property <bool> vm-skip-long: true;
@@ -122,27 +324,40 @@ export component AppWindow inherits Window {
     in-out property <string> vm-move-dir: "";
     in-out property <[MergeRow]> vm-rows: [];
     in-out property <[LogLine]> vm-logs: [];
-    in-out property <string> vm-status: "先扫描分组，再逐组勾选要合并的片段。";
-    in-out property <string> vm-summary: "尚未扫描";
+    in-out property <string> vm-status: "把视频拖入列表，点「扫描分组」。";
+    in-out property <string> vm-summary: "尚未添加视频";
     in-out property <bool> vm-running: false;
     in-out property <bool> vm-has-plan: false;
+    in-out property <bool> vm-loading: false;
+    in-out property <string> vm-loading-text: "正在读取视频信息…";
+    in-out property <int> vm-progress: 0;
+    in-out property <string> vm-progress-text: "0%";
+    in-out property <bool> vm-done-sound: true;
 
-    callback vm-browse-source();
+    callback vm-add-files();
+    callback vm-add-folder();
+    callback vm-remove-selected();
+    callback vm-clear-list();
+    callback vm-redetect();
     callback vm-browse-output();
     callback vm-browse-move();
     callback vm-paste-move();
-    callback vm-paste-source();
+    callback vm-paste-output();
     callback vm-scan();
     callback vm-start();
+    callback vm-stop();
     callback vm-toggle(int);
     callback vm-set-all(bool);
     callback vm-single-changed(bool);
     callback vm-skip-long-changed(bool);
+    callback vm-done-sound-changed(bool);
+    callback vm-files-dropped([string]);
+    pure callback vm-dropped-files(data-transfer) -> [string];
 
-    // ⑥ 文件名处理（序号命名 + 删除 / 添加 / 替换）
+    // ⑥ 文件名处理（序号重命名 + 添加 / 替换 / 删除）
     in-out property <bool> edit-recursive: true;
     in-out property <bool> edit-dirs-only: false;
-    in-out property <int> edit-mode: 1;
+    in-out property <int> edit-mode: 0;
     in-out property <int> edit-seq-mode: 0;
     in-out property <int> edit-seq-width: 3;
     in-out property <int> edit-seq-start: 1;
@@ -150,7 +365,7 @@ export component AppWindow inherits Window {
     in-out property <int> edit-count: 1;
     in-out property <bool> edit-from-end: false;
     in-out property <string> edit-add-text: "";
-    in-out property <bool> edit-add-at-end: false;
+    in-out property <int> edit-add-pos: 1;
     in-out property <string> edit-find-text: "";
     in-out property <string> edit-repl-text: "";
     in-out property <bool> edit-include-ext: false;
@@ -163,6 +378,8 @@ export component AppWindow inherits Window {
     in-out property <[LogLine]> edit-logs: [];
     in-out property <string> edit-status: "先添加文件/文件夹并预览，确认无误后再执行；操作前请备份。";
     in-out property <bool> edit-running: false;
+    in-out property <bool> edit-loading: false;
+    in-out property <string> edit-loading-text: "正在读取…";
 
     callback edit-add-files();
     callback edit-add-folder();
@@ -243,16 +460,16 @@ export component AppWindow inherits Window {
         "递归清理空目录，保留用户选择的根目录本身。",
         "识别 JPEG 内嵌视频，分流实况图与静态图，可提取 mp4。",
         "按自然顺序批量加序号，可全部改序号或前加序号。",
-        "序号命名 / 删除 / 添加 / 替换四种模式，默认只改主文件名。",
+        "序号重命名 / 添加 / 替换 / 删除四种模式，默认只改主文件名。",
         "FFmpeg 批量压制，支持极速转封装 / 640p / 高清 / 自定义。",
         "同参数视频无损拼接，自动按编码参数分组。",
         "只读容器头识别横竖屏，分别移入「横屏」「竖屏」。",
         "音轨原样提取（-c:a copy），按编码自动选容器。",
-        "清理字幕与视频的配对残留：无视频字幕移入 novideo，反向移无字幕视频到 nosrt。",
-        "WebP 批量转 JPG，可调质量，成功后可删除原文件。",
-        "mozjpeg 重编码 / jpegtran 无损优化，压缩后不变小就保留原图。",
+        "清理字幕与视频的配对残留：无视频字幕移到各自文件夹的 novideo，反向移无字幕视频到各自文件夹的 nosrt。",
+        "WebP 批量转 JPG，动图转 GIF；输出留空按图片所在目录。",
+        "把图片拖入列表，文件夹自动遍历；参数在「操作选项」，动图自动识别并跳过。",
         "把目录中的图片整理成 Markdown，图片复制到 appdata/Image。",
-        "把 TXT 批量渲染为 950px 宽的 PNG 长图（中文自动换行）。",
+        "把 TXT 批量渲染为自动宽度的 PNG 长图（短句收窄、长句加宽、中文自动换行）。",
         "多个文本按相对路径自然排序合并，带来源头与分隔线。",
         "用每个 TXT 第一行作为文件名，自动清理非法字符。",
         "识别 zip/7z/rar 是否加密，把加密包移入目标文件夹。",
@@ -264,71 +481,71 @@ export component AppWindow inherits Window {
     property <[string]> tool-tips: [
         "识别安卓实况图（JPEG 内嵌视频）：静态图可移入 StaticPhotos，实况图可移入 LivePhotos，并提取内嵌 mp4。只处理当前层。",
         "按自然顺序生成序号：可全部改成 001、002，也可在原文件名前加序号；执行前会先列出预览并确认。",
-        "三模式：删除字符（1 起、可从末尾数）、添加文字（前/后）、替换文字（留空即删除）。默认只改主文件名。",
-        "极速转封装只换容器不重编码；640p 最长边压到 640；高清固定 CRF 18；自定义用填写的质量。勾选硬烧字幕会烧入内嵌文字轨（优先中文）或同名外挂字幕；杜比视界源用 libx265 时写回 DV 元数据。成功后源文件归档到 success/，失败归档 error/，成品比源大则进 oversize/。",
-        "按编码/分辨率/像素格式/帧率/音轨结构分组，参数完全一致的才同组；单文件组只重新封装。输出名 <首个文件名>_合并<suffix>。",
+        "四模式：序号重命名、添加文字（可指定第几位插入）、替换文字（留空即删除）、删除文字（1 起、可从末尾数）。默认只改主文件名。",
+        "把视频拖到下方「待处理视频」列表（只收 mp4/mkv/ts/flv 等视频，非视频自动忽略），也可以填视频目录。极速转封装只换容器不重编码；640p 最长边压到 640；高清固定 CRF 18；自定义用填写的质量。勾选硬烧字幕会烧入内嵌文字轨（优先中文）或同名外挂字幕；杜比视界源用 libx265 时写回 DV 元数据。成功后源文件归档到 success/，失败归档 error/，成品比源大则进 oversize/。",
+        "只按硬参数（编码/分辨率/像素格式/帧率/场序/HDR/音轨结构）分组，文件名和目录不参与；参数完全一致的才同组。单文件组只重新封装。输出名 <首个文件名>_合并<suffix>。",
         "支持 MP4/MOV、MKV/WebM、AVI、FLV、WMV、TS、MPG；只处理当前层，不递归。",
         "按音轨编码自动选容器（AAC→m4a、MP3、FLAC、Opus、Vorbis→ogg，其余 mka）；已有同名音频直接跳过。",
-        "WebP 只扫描当前层；输出留空则写回源目录；同名自动加 _1/_2；透明区域按 RGB 转出（会变黑，与 Python 版一致）。",
-        "保存方式：覆盖原图 / 加「_压缩」/ 输出到指定目录；统一 JPG 会把 PNG/WebP 也转成 .jpg；压缩后不变小一律保留原图。",
-        "默认：没有视频伴生的字幕移入 novideo/；勾选反向后：没有字幕的视频移入 nosrt/，字幕不动。按主名匹配，不要求同目录；abc.zh.srt 可配到 abc.mp4。",
+        "默认：没有视频伴生的字幕移入各自所在文件夹的 novideo/；勾选反向后：没有字幕的视频移入各自所在文件夹的 nosrt/，字幕不动。按主名匹配，不要求同目录；abc.zh.srt 可配到 abc.mp4。",
+        "WebP 只扫描当前层；输出留空则写回图片所在目录；同名自动加 _1/_2；动图 WebP 会转成 GIF。",
+        "把图片或文件夹拖进列表；文件夹自动遍历子文件夹。保存路径、质量、编码器、失败收集等都在「操作选项」里设置。",
         "图片复制到 <输出文件夹>/appdata/Image，生成 <源目录名>.md；已有 md 时只追加新增图片，保留手写内容。",
-        "每行字数到上限时优先在标点处断开；空行保留；默认字体 C:/Windows/Fonts/simhei.ttf。",
+        "每行字数到上限时优先在标点处断开；超长句再按像素宽度兜底折行；短句自动收窄、长句自动加宽（480–4096px）；空行保留；默认字体 C:/Windows/Fonts/simhei.ttf。",
         "按相对路径自然排序；每块带「===== 文件：… 路径：… =====」来源头，块间 50 个等号；输出名 <首个文件名>_合并结果<suffix>。",
         "只处理当前层 .txt；首行为空跳过；非法字符直接去掉，重名加 _1/_2。",
         "zip 读标志位；7z 读 next header；rar 只做保守判断，判不了会列出来。只移动加密包，绝不覆盖。",
         "备份：输入文件填要备份的文件，输出目录填分片存放位置；恢复：输入文件填 .rsmeta 或 .rs.NNN，密码填备份时的密码。与 Go/Python 版格式逐字节兼容。",
         "快速=只比大小和时间；完整=算 SHA-256；随机完整检查从库里按体积均匀抽样。改库模式会写入 filehash.db，只读模式只列差异。",
-        "直接调用 robocopy.exe：/E /MT /R:1 /W:2 /XJ，不用 /MIR；返回码 0–7 算正常。",
+        "直接调用 robocopy.exe：/E /MT:线程数 /R:1 /W:2 /XJ，不用 /MIR；返回码 0–7 算正常。线程数建议 8–16：机械硬盘或网络共享通常 4–16 更稳，SSD 可到 32；继续加大受磁盘/网络带宽限制，未必更快（上限 128）。",
     ];
 
     property <[string]> tool-source-labels: [
         "视频目录：", "目标文件夹：", "目标文件夹：", "视频目录：", "视频目录：", "视频目录：",
-        "视频目录：", "WebP目录：", "图片目录：", "视频目录：", "图片目录：", "TXT目录：",
-        "TXT文件或目录：", "TXT目录：", "加密包目录：", "输入文件：", "扫描目录：", "源目录：",
+        "视频目录：", "视频目录：", "WebP目录：", "图片目录：", "图片目录：", "TXT目录：",
+        "合并目录：", "TXT目录：", "加密包目录：", "输入文件：", "扫描目录：", "源目录：",
     ];
 
     property <[string]> tool-output-labels: [
-        "", "", "", "输出目录：", "输出目录：", "", "输出目录：", "输出目录：",
+        "", "", "", "输出目录：", "输出目录：", "", "输出目录：", "",
         "输出目录：", "", "", "输出目录：", "", "", "", "输出目录：", "库路径：", "目标目录：",
     ];
 
     property <[string]> tool-text-labels: [
-        "", "起始序号", "起始位置", "", "", "视频格式", "视频格式", "",
-        "", "视频格式", "输出文件夹名", "字体文件", "目标后缀", "", "目标文件夹名", "恢复阈值", "", "",
+        "", "起始序号", "起始位置", "", "", "视频格式", "视频格式", "视频格式",
+        "", "", "输出文件夹名", "字体文件", "目标后缀", "", "目标文件夹名", "恢复阈值", "", "",
     ];
 
     property <[string]> tool-text2-labels: [
-        "", "", "替换为", "", "", "", "", "",
-        "", "字幕格式", "", "每行字数", "输出后缀", "", "后缀列表", "密码", "", "",
+        "", "", "替换为", "", "", "", "", "字幕格式",
+        "", "", "", "每行字数", "输出后缀", "", "后缀列表", "密码", "", "",
     ];
 
     property <[string]> tool-number-labels: [
-        "", "补零宽度", "删除个数", "质量", "", "", "线程数", "JPG质量",
+        "", "补零宽度", "删除个数", "质量", "", "", "线程数", "",
         "质量", "", "", "字号", "", "", "", "分片数", "抽样条数", "多线程数",
     ];
 
     property <[string]> tool-start-labels: [
         "开始处理", "开始重命名", "开始处理", "开始压制", "开始合并", "开始识别",
-        "开始提取", "开始转换", "开始压缩", "开始清理", "生成MD", "开始转换",
+        "开始提取", "开始清理", "开始转换", "开始压缩", "生成MD", "开始转换",
         "开始合并", "开始重命名", "开始分类", "开始", "开始扫描", "开始复制",
     ];
 
     property <[string]> tool-check1-labels: [
         "静态图 → StaticPhotos", "原文件名前加序号", "从末尾数", "编码 AV1（不勾=H.265）", "递归子目录", "未识别的移入「未识别」",
-        "递归子目录", "转换成功后删除原webp", "统一转为 JPG", "反向：处理无字幕视频", "递归子目录", "",
+        "递归子目录", "反向：处理无字幕视频", "转换成功后删除原webp", "统一转为 JPG", "递归子目录", "",
         "递归子目录", "", "递归子目录", "启用加密", "递归子目录", "断点续传（/Z）",
     ];
 
     property <[string]> tool-check2-labels: [
         "实况图 → LivePhotos", "仅处理文件夹", "连同扩展名", "完成后归档源文件", "合并后移动源文件", "",
-        "保持目录结构", "", "递归子目录", "递归子目录", "md 添加文件夹名称", "",
+        "保持目录结构", "递归子目录", "", "递归子目录", "md 添加文件夹名称", "",
         "", "", "", "加密文件名", "", "逐文件日志",
     ];
 
     property <[string]> tool-check3-labels: [
         "提取视频 → LivePhotos/videos", "递归子目录", "仅处理文件夹", "递归子目录", "只列出分组", "",
-        "", "", "源质量低于目标也强行重编码", "仅列出（不移动）", "md 添加原图名称", "",
+        "", "仅列出（不移动）", "", "源质量不高于目标也强行重编码", "md 添加原图名称", "",
         "", "", "", "", "", "",
     ];
 
@@ -340,12 +557,12 @@ export component AppWindow inherits Window {
 
     property <[string]> tool-check4-labels: [
         "", "", "", "硬烧字幕（内嵌 / 同名外挂）", "",
-        "", "", "", "", "", "", "",
+        "", "", "识别语言后缀", "", "", "", "",
         "", "", "", "", "", "",
     ];
 
     property <[string]> tool-select-labels: [
-        "", "", "处理方式", "模式", "", "", "容器", "", "保存方式", "", "",
+        "", "", "处理方式", "模式", "", "", "容器", "", "", "", "",
         "", "", "", "", "操作", "模式", "",
     ];
 
@@ -353,7 +570,6 @@ export component AppWindow inherits Window {
         root.current-page == 6 ? ["删除字符", "添加文字", "替换文字"]
         : root.current-page == 7 ? ["极速转封装", "640p", "高清", "自定义"]
         : root.current-page == 10 ? ["自动", "统一 mka"]
-        : root.current-page == 12 ? ["覆盖原图", "加 _压缩", "输出到指定目录"]
         : root.current-page == 19 ? ["备份", "恢复"]
         : root.current-page == 20 ? ["快速建档", "快速预检", "完整建档", "完整检查", "随机完整检查", "合并库（向上/子目录）", "导出 CSV"]
         : [];
@@ -398,8 +614,11 @@ export component AppWindow inherits Window {
                 sort-index <=> root.group-sort;
                 order-index <=> root.group-order;
                 logs <=> root.group-logs;
+                log-clear => { root.logs-clear(); }
+                log-copy => { root.logs-copy(); }
                 status-note <=> root.group-status;
                 running <=> root.group-running;
+                log-expanded <=> root.group-log-expanded;
                 browse => {
                     root.group-browse();
                 }
@@ -429,7 +648,8 @@ export component AppWindow inherits Window {
                 rows <=> root.rename-rows;
                 old-list-width <=> root.rename-old-width;
                 new-list-width <=> root.rename-new-width;
-                long-paths <=> root.rename-long-paths;
+                logs <=> root.rename-logs;
+                log-expanded <=> root.rename-log-expanded;
                 status-note <=> root.rename-status;
                 running <=> root.rename-running;
                 browse => {
@@ -447,6 +667,12 @@ export component AppWindow inherits Window {
                 clear-preview => {
                     root.rename-clear();
                 }
+                log-clear => {
+                    root.rename-log-clear();
+                }
+                log-copy => {
+                    root.rename-log-copy();
+                }
             }
 
             if root.current-page == 2 : FlattenPage {
@@ -457,8 +683,11 @@ export component AppWindow inherits Window {
                 rename-conflict <=> root.flatten-rename;
                 delete-empty <=> root.flatten-delete;
                 logs <=> root.flatten-logs;
+                log-clear => { root.logs-clear(); }
+                log-copy => { root.logs-copy(); }
                 status-note <=> root.flatten-status;
                 running <=> root.flatten-running;
+                log-expanded <=> root.flatten-log-expanded;
                 browse => {
                     root.flatten-browse();
                 }
@@ -475,8 +704,11 @@ export component AppWindow inherits Window {
                 height: parent.height;
                 source-text <=> root.empty-source;
                 logs <=> root.empty-logs;
+                log-clear => { root.logs-clear(); }
+                log-copy => { root.logs-copy(); }
                 status-note <=> root.empty-status;
                 running <=> root.empty-running;
+                log-expanded <=> root.empty-log-expanded;
                 browse => {
                     root.empty-browse();
                 }
@@ -501,7 +733,7 @@ export component AppWindow inherits Window {
                 del-count <=> root.edit-count;
                 from-end <=> root.edit-from-end;
                 add-text <=> root.edit-add-text;
-                add-at-end <=> root.edit-add-at-end;
+                add-pos <=> root.edit-add-pos;
                 find-text <=> root.edit-find-text;
                 repl-text <=> root.edit-repl-text;
                 include-ext <=> root.edit-include-ext;
@@ -512,8 +744,12 @@ export component AppWindow inherits Window {
                 old-list-width <=> root.edit-old-width;
                 new-list-width <=> root.edit-new-width;
                 logs <=> root.edit-logs;
+                log-clear => { root.logs-clear(); }
+                log-copy => { root.logs-copy(); }
                 status-note <=> root.edit-status;
                 running <=> root.edit-running;
+                loading <=> root.edit-loading;
+                loading-text <=> root.edit-loading-text;
 
                 add-files => { root.edit-add-files(); }
                 add-folder => { root.edit-add-folder(); }
@@ -541,73 +777,275 @@ export component AppWindow inherits Window {
                 move-dir <=> root.vm-move-dir;
                 rows <=> root.vm-rows;
                 logs <=> root.vm-logs;
+                log-clear => { root.logs-clear(); }
+                log-copy => { root.logs-copy(); }
+                log-expanded <=> root.tool-log-expanded;
                 status-note <=> root.vm-status;
                 summary <=> root.vm-summary;
                 running <=> root.vm-running;
                 has-plan <=> root.vm-has-plan;
+                loading <=> root.vm-loading;
+                loading-text <=> root.vm-loading-text;
+                progress <=> root.vm-progress;
+                progress-text <=> root.vm-progress-text;
+                done-sound <=> root.vm-done-sound;
 
-                browse-source => {
-                    root.vm-browse-source();
-                }
-                browse-output => {
-                    root.vm-browse-output();
-                }
-                browse-move => {
-                    root.vm-browse-move();
-                }
-                paste-move => {
-                    root.vm-paste-move();
-                }
-                paste-source => {
-                    root.vm-paste-source();
-                }
-                scan => {
-                    root.vm-scan();
-                }
-                start => {
-                    root.vm-start();
-                }
-                toggle(index) => {
-                    root.vm-toggle(index);
-                }
-                set-all(flag) => {
-                    root.vm-set-all(flag);
-                }
-                single-changed(flag) => {
-                    root.vm-single-changed(flag);
-                }
-                skip-long-changed(flag) => {
-                    root.vm-skip-long-changed(flag);
-                }
+                add-files => { root.vm-add-files(); }
+                add-folder => { root.vm-add-folder(); }
+                remove-selected => { root.vm-remove-selected(); }
+                clear-list => { root.vm-clear-list(); }
+                redetect => { root.vm-redetect(); }
+                browse-output => { root.vm-browse-output(); }
+                browse-move => { root.vm-browse-move(); }
+                paste-move => { root.vm-paste-move(); }
+                paste-output => { root.vm-paste-output(); }
+                scan => { root.vm-scan(); }
+                start => { root.vm-start(); }
+                stop => { root.vm-stop(); }
+                toggle(index) => { root.vm-toggle(index); }
+                set-all(flag) => { root.vm-set-all(flag); }
+                single-changed(flag) => { root.vm-single-changed(flag); }
+                skip-long-changed(flag) => { root.vm-skip-long-changed(flag); }
+                done-sound-changed(flag) => { root.vm-done-sound-changed(flag); }
+                files-dropped(paths) => { root.vm-files-dropped(paths); }
+                dropped-files(data) => { root.vm-dropped-files(data); }
             }
 
-            if root.current-page > 3 && root.current-page != 5 && root.current-page != 6 && root.current-page != 8 : GenericToolPage {
+            if root.current-page == 13 : ImageCompressPage {
+                width: parent.width;
+                height: parent.height;
+                items <=> root.tool-image-items;
+                summary <=> root.tool-image-summary;
+                loading <=> root.tool-image-loading;
+                loading-text <=> root.tool-image-loading-text;
+                logs <=> root.tool-logs;
+                status-note <=> root.tool-status;
+                running <=> root.tool-running;
+                log-expanded <=> root.tool-log-expanded;
+                stat-text <=> root.image-summary;
+                stat-all <=> root.image-stat-total;
+                stat-success <=> root.image-stat-success;
+                stat-bigger <=> root.image-stat-bigger;
+                stat-passed <=> root.image-stat-passed;
+                stat-animated <=> root.image-stat-animated;
+                stat-readonly <=> root.image-stat-readonly;
+                stat-failed <=> root.image-stat-failed;
+                stat-pending <=> root.image-stat-pending;
+                progress <=> root.image-progress;
+                progress-text <=> root.image-progress-text;
+                options-open <=> root.image-options-open;
+                save-mode <=> root.image-save-mode;
+                output-dir <=> root.image-output-dir;
+                enable-compress <=> root.image-enable-compress;
+                keep-exif <=> root.image-keep-exif;
+                encoder <=> root.image-encoder;
+                collect-failed <=> root.image-collect-failed;
+                fail-dir <=> root.image-fail-dir;
+                out-format <=> root.image-out-format;
+                quality <=> root.image-quality;
+                multithread <=> root.image-multithread;
+                remember <=> root.image-remember;
+                force <=> root.image-force;
+                enable-log <=> root.image-enable-log;
+
+                add-files => { root.tool-image-add-files(); }
+                add-folder => { root.tool-image-add-folder(); }
+                open-options => { root.image-open-options(); }
+                close-options => { root.image-close-options(); }
+                confirm-options => { root.image-confirm-options(); }
+                clear-list => { root.tool-image-clear(); }
+                remove(index) => { root.tool-image-remove(index); }
+                start => { root.image-start(); }
+                browse-output => { root.image-browse-output(); }
+                paste-output => { root.image-paste-output(); }
+                paste-fail-dir => { root.image-paste-fail-dir(); }
+                log-clear => { root.logs-clear(); }
+                log-copy => { root.logs-copy(); }
+            }
+
+            if root.current-page == 19 : ResoBackupPage {
+                width: parent.width;
+                height: parent.height;
+                backup-source <=> root.rs-backup-source;
+                backup-output <=> root.rs-backup-output;
+                restore-source <=> root.rs-restore-source;
+                restore-output <=> root.rs-restore-output;
+                shares <=> root.rs-shares;
+                threshold <=> root.rs-threshold;
+                password <=> root.rs-password;
+                restore-password <=> root.rs-restore-password;
+                encrypt <=> root.rs-encrypt;
+                encrypt-filename <=> root.rs-encrypt-filename;
+                logs <=> root.tool-logs;
+                status-note <=> root.tool-status;
+                running <=> root.tool-running;
+                log-expanded <=> root.tool-log-expanded;
+
+                browse-backup-source => { root.rs-browse-backup-source(); }
+                paste-backup-source => { root.rs-paste-backup-source(); }
+                paste-backup-output => { root.rs-paste-backup-output(); }
+                browse-backup-output => { root.rs-browse-backup-output(); }
+                browse-restore-source => { root.rs-browse-restore-source(); }
+                paste-restore-source => { root.rs-paste-restore-source(); }
+                paste-restore-output => { root.rs-paste-restore-output(); }
+                browse-restore-output => { root.rs-browse-restore-output(); }
+                start-backup => { root.rs-start-backup(); }
+                start-restore => { root.rs-start-restore(); }
+                log-clear => { root.logs-clear(); }
+                log-copy => { root.logs-copy(); }
+            }
+
+            if root.current-page == 20 : HashScanPage {
+                width: parent.width;
+                height: parent.height;
+
+                source-text <=> root.tool-source;
+                db-text <=> root.tool-output;
+                mode-index <=> root.tool-select;
+                sample-count <=> root.tool-number;
+                recursive <=> root.tool-check1;
+                search-text <=> root.hash-search;
+                include-missing <=> root.hash-include-missing;
+                filter-index <=> root.hash-filter;
+                rows: root.hash-rows;
+                total: root.hash-total;
+                page: root.hash-page;
+                pages: root.hash-pages;
+                range-text: root.hash-range-text;
+                db-info: root.hash-db-info;
+                scan-summary: root.hash-scan-summary;
+                progress <=> root.tool-progress;
+                progress-text <=> root.tool-progress-text;
+                running <=> root.tool-running;
+                logs <=> root.tool-logs;
+                status-note <=> root.tool-status;
+                log-expanded <=> root.tool-log-expanded;
+                roots: root.hash-roots;
+                root-config: root.hash-root-config;
+                manage-open: root.hash-manage-open;
+                manage-selected <=> root.hash-manage-selected;
+                mirror-open: root.hash-mirror-open;
+                mirror-left: root.hash-mirror-left;
+                mirror-right: root.hash-mirror-right;
+                mirror-mode: root.hash-mirror-mode;
+                mirror-filter: root.hash-mirror-filter;
+                mirror-rows: root.hash-mirror-rows;
+                mirror-summary: root.hash-mirror-summary;
+                mirror-left-count: root.hash-mirror-left-count;
+                mirror-right-count: root.hash-mirror-right-count;
+                dup-open: root.hash-dup-open;
+                dup-root: root.hash-dup-root;
+                dup-summary: root.hash-dup-summary;
+                dup-rows: root.hash-dup-rows;
+
+                browse-source => { root.hash-browse-source(); }
+                paste-source => { root.hash-paste-source(); }
+                browse-db => { root.hash-browse-db(); }
+                paste-db => { root.hash-paste-db(); }
+                open-manage => { root.hash-open-manage(); }
+                start => { root.hash-start(); }
+                stop => { root.hash-stop(); }
+                view => { root.hash-view(); }
+                fill-hash => { root.hash-fill(); }
+                merge-db => { root.hash-merge(); }
+                parent-db => { root.hash-parent(); }
+                search => { root.hash-search-run(); }
+                include-missing-changed(value) => { root.hash-include-missing-changed(value); }
+                export-csv => { root.hash-export(); }
+                page-prev => { root.hash-page-prev(); }
+                page-next => { root.hash-page-next(); }
+                filter(kind) => { root.hash-filter-set(kind); }
+                toggle-row(index) => { root.hash-toggle-row(index); }
+                row-menu(index, x, y) => { root.hash-row-menu(index, x, y); }
+                copy-path(index) => { root.hash-copy-path(index); }
+                reveal(index) => { root.hash-reveal(index); }
+                log-clear => { root.logs-clear(); }
+                log-copy => { root.logs-copy(); }
+                root-add => { root.hash-root-add(); }
+                root-remove => { root.hash-root-remove(); }
+                root-toggle => { root.hash-root-toggle(); }
+                root-refresh => { root.hash-root-refresh(); }
+                root-set-current => { root.hash-root-set-current(); }
+                root-select-all(checked) => { root.hash-root-select-all(checked); }
+                root-check-duplicates => { root.hash-root-check-duplicates(); }
+                root-check-mirror => { root.hash-root-check-mirror(); }
+                root-scan-history => { root.hash-root-scan-history(); }
+                root-open-folder => { root.hash-root-open-folder(); }
+                root-close => { root.hash-root-close(); }
+                mirror-close => { root.hash-mirror-close(); }
+                mirror-set-mode(mode) => { root.hash-mirror-set-mode(mode); }
+                mirror-set-filter(filter) => { root.hash-mirror-set-filter(filter); }
+                mirror-swap => { root.hash-mirror-swap(); }
+                mirror-export => { root.hash-mirror-export(); }
+                dup-close => { root.hash-dup-close(); }
+                dup-copy(index) => { root.hash-dup-copy(index); }
+                dup-reveal(index) => { root.hash-dup-reveal(index); }
+                select-page => { root.hash-select-page(); }
+                select-all => { root.hash-select-all(); }
+                select-none => { root.hash-select-none(); }
+                write-db => { root.hash-write-db(); }
+            }
+
+            if root.current-page > 3 && root.current-page != 5 && root.current-page != 6 && root.current-page != 7 && root.current-page != 8 && root.current-page != 13 && root.current-page != 19 && root.current-page != 20 : GenericToolPage {
                 width: parent.width;
                 height: parent.height;
                 page-title: root.titles[root.current-page];
                 page-description: root.descriptions[root.current-page];
-                tip: root.tool-tips[root.current-page - 4];
-                source-label: root.tool-source-labels[root.current-page - 4];
-                output-label: root.current-page == 20 && root.tool-select == 6
-                    ? "CSV 路径："
-                    : root.tool-output-labels[root.current-page - 4];
-                text-label: root.tool-text-labels[root.current-page - 4];
-                text2-label: root.tool-text2-labels[root.current-page - 4];
-                number-label: root.tool-number-labels[root.current-page - 4];
-                select-label: root.tool-select-labels[root.current-page - 4];
+                page-index: root.current-page;
+                tip: root.current-page == 13
+                    ? "保存方式：覆盖原图 / 加「_压缩」/ 输出到指定目录；统一 JPG 会把 PNG/WebP 也转成 .jpg；压缩后不变小一律保留原图。"
+                    : root.tool-tips[root.current-page - 4];
+                source-label: root.current-page == 11
+                    ? "视频目录："
+                    : (root.current-page == 12
+                        ? "WebP目录："
+                        : root.tool-source-labels[root.current-page - 4]);
+                output-label: root.current-page == 13
+                    ? "输出目录："
+                    : (root.current-page == 20 && root.tool-select == 6
+                        ? "CSV 路径："
+                        : root.tool-output-labels[root.current-page - 4]);
+                text-label: root.current-page == 13 ? "" : root.tool-text-labels[root.current-page - 4];
+                text2-label: root.current-page == 13 ? "" : root.tool-text2-labels[root.current-page - 4];
+                text-combo-options: root.current-page == 14
+                    ? ["记录", "a3"]
+                    : (root.current-page == 16 ? [".txt", ".md", ".srt"] : []);
+                text2-combo-options: root.current-page == 16 ? [".txt", ".md", ".srt"] : [];
+                text-field-width: root.current-page == 14 || root.current-page == 15 || root.current-page == 16 || root.current-page == 18
+                    ? 260px
+                    : 480px;
+                text2-field-width: root.current-page == 16 || root.current-page == 18 ? 260px : 480px;
+                text2-number: root.current-page == 15;
+                text2-number-minimum: 1;
+                text2-number-maximum: 500;
+                text2-number-step: 1;
+                number-label: root.current-page == 13 ? "质量" : root.tool-number-labels[root.current-page - 4];
+                select-label: root.current-page == 12 ? "" : (root.current-page == 13 ? "保存方式" : root.tool-select-labels[root.current-page - 4]);
                 select-options: root.tool-select-options;
-                start-label: root.tool-start-labels[root.current-page - 4];
-                check1-label: root.tool-check1-labels[root.current-page - 4];
-                check2-label: root.tool-check2-labels[root.current-page - 4];
-                check3-label: root.tool-check3-labels[root.current-page - 4];
-                check4-label: root.tool-check4-labels[root.current-page - 4];
-                check5-label: root.tool-check5-labels[root.current-page - 4];
+                start-label: root.current-page == 13 ? "开始压缩" : root.tool-start-labels[root.current-page - 4];
+                check1-label: root.current-page == 13 ? "统一转为 JPG" : root.tool-check1-labels[root.current-page - 4];
+                check2-label: root.current-page == 13 ? "递归子目录" : root.tool-check2-labels[root.current-page - 4];
+                check3-label: root.current-page == 13 ? "源质量不高于目标也强行重编码" : root.tool-check3-labels[root.current-page - 4];
+                check4-label: root.current-page == 13 ? "" : root.tool-check4-labels[root.current-page - 4];
+                check5-label: root.current-page == 13 ? "" : root.tool-check5-labels[root.current-page - 4];
+                number-below-select: root.current-page == 10;
+                show-progress: root.current-page == 10;
+                progress <=> root.tool-progress;
+                progress-text <=> root.tool-progress-text;
+                output-placeholder: root.current-page == 10
+                    ? "留空 = 输出到视频所在目录"
+                    : (root.current-page == 12
+                        ? "留空 = 输出到图片所在目录"
+                        : (root.current-page == 15
+                            ? "留空 = 输出到 TXT 所在目录"
+                            : "选择或粘贴输出路径"));
 
                 source-text <=> root.tool-source;
                 output-text <=> root.tool-output;
                 text-value <=> root.tool-text;
                 text2-value <=> root.tool-text2;
                 number-value <=> root.tool-number;
+                number2-value <=> root.tool-number2;
                 select-index <=> root.tool-select;
                 check1 <=> root.tool-check1;
                 check2 <=> root.tool-check2;
@@ -615,8 +1053,23 @@ export component AppWindow inherits Window {
                 check4 <=> root.tool-check4;
                 check5 <=> root.tool-check5;
                 logs <=> root.tool-logs;
+                log-clear => { root.logs-clear(); }
+                log-copy => { root.logs-copy(); }
                 status-note <=> root.tool-status;
                 running <=> root.tool-running;
+
+                drop-list-enabled: root.current-page == 13;
+                video-items <=> root.tool-video-items;
+                video-summary <=> root.tool-video-summary;
+                video-loading <=> root.tool-video-loading;
+                video-loading-text <=> root.tool-video-loading-text;
+                image-list-enabled: root.current-page == 13;
+                image-items <=> root.tool-image-items;
+                image-summary <=> root.tool-image-summary;
+                image-loading <=> root.tool-image-loading;
+                image-loading-text <=> root.tool-image-loading-text;
+                log-collapsible: true;
+                log-expanded <=> root.tool-log-expanded;
 
                 browse-source => {
                     root.tool-browse-source();
@@ -627,8 +1080,133 @@ export component AppWindow inherits Window {
                 paste-source => {
                     root.tool-paste-source();
                 }
+                paste-output => {
+                    root.tool-paste-output();
+                }
+                text-edited(value) => {
+                    root.tool-text = value;
+                    if (root.current-page == 16 && root.tool-text2-follow) {
+                        root.tool-text2 = value;
+                    }
+                }
+                text2-edited(value) => {
+                    root.tool-text2 = value;
+                    if (root.current-page == 16) {
+                        root.tool-text2-follow = false;
+                    }
+                }
                 start => {
                     root.tool-start();
+                }
+                video-remove(index) => {
+                    root.tool-video-remove(index);
+                }
+                video-clear => {
+                    root.tool-video-clear();
+                }
+                image-add-files => {
+                    root.tool-image-add-files();
+                }
+                image-add-folder => {
+                    root.tool-image-add-folder();
+                }
+                image-remove(index) => {
+                    root.tool-image-remove(index);
+                }
+                image-clear => {
+                    root.tool-image-clear();
+                }
+                files-dropped(paths) => {
+                    root.tool-files-dropped(paths);
+                }
+                dropped-files(data) => {
+                    root.tool-dropped-files(data);
+                }
+            }
+
+            if root.current-page == 7 : VideoCompressPage {
+                width: parent.width;
+                height: parent.height;
+
+                items <=> root.tool-video-items;
+                video-summary <=> root.tool-video-summary;
+                loading <=> root.tool-video-loading;
+                loading-text <=> root.tool-video-loading-text;
+
+                mode-index <=> root.vc-mode;
+                codec-index <=> root.vc-codec;
+                quality <=> root.vc-quality;
+                preset <=> root.vc-preset;
+                preset-options <=> root.vc-preset-options;
+                preset-hint <=> root.vc-preset-hint;
+                preset-index <=> root.vc-preset-index;
+                encoder-ready <=> root.vc-encoder-ready;
+                concurrency <=> root.vc-concurrency;
+                burn-subtitles <=> root.vc-burn;
+                keep-dv <=> root.vc-keep-dv;
+                move-success <=> root.vc-move-success;
+                move-fail <=> root.vc-move-fail;
+                move-grow <=> root.vc-move-grow;
+                show-console <=> root.vc-show-console;
+                done-sound <=> root.vc-done-sound;
+                encoder-summary <=> root.vc-encoder-summary;
+                overall-progress <=> root.vc-overall-progress;
+                overall-text <=> root.vc-overall-text;
+                selected-count <=> root.vc-selected-count;
+                all-selected <=> root.vc-all-selected;
+
+                output-text <=> root.tool-output;
+                logs <=> root.tool-logs;
+                log-clear => { root.logs-clear(); }
+                log-copy => { root.logs-copy(); }
+                status-note <=> root.tool-status;
+                running <=> root.tool-running;
+                log-expanded <=> root.tool-log-expanded;
+
+                add-files => {
+                    root.vc-add-files();
+                }
+                add-folder => {
+                    root.vc-add-folder();
+                }
+                remove(index) => {
+                    root.tool-video-remove(index);
+                }
+                clear => {
+                    root.tool-video-clear();
+                }
+                toggle-select(index, selected) => {
+                    root.vc-toggle-select(index, selected);
+                }
+                select-all(selected) => {
+                    root.vc-select-all(selected);
+                }
+                remove-selected => {
+                    root.vc-remove-selected();
+                }
+                clear-list => {
+                    root.vc-clear-list();
+                }
+                browse-output => {
+                    root.tool-browse-output();
+                }
+                paste-output => {
+                    root.vc-paste-output();
+                }
+                start => {
+                    root.vc-start();
+                }
+                mode-changed(index) => {
+                    root.vc-mode-changed(index);
+                }
+                codec-changed(index) => {
+                    root.vc-codec-changed(index);
+                }
+                files-dropped(paths) => {
+                    root.tool-files-dropped(paths);
+                }
+                dropped-files(data) => {
+                    root.tool-dropped-files(data);
                 }
             }
         }
