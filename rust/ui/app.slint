@@ -319,6 +319,7 @@ export component AppWindow inherits Window {
     callback hash-filter-set(int);
     callback hash-toggle-row(int);
     callback hash-row-click(int, bool, bool);
+    callback hash-range-select(int, length, bool, bool);
     callback hash-row-right-click(int);
     callback hash-row-menu(int, length, length);
     callback hash-copy-path(int);
@@ -362,6 +363,8 @@ export component AppWindow inherits Window {
     callback vc-mode-changed(int);
     callback vc-codec-changed(int);
     callback vc-toggle-select(int, bool);
+    callback vc-row-click(int, bool, bool);
+    callback vc-range-select(int, length, bool, bool);
     callback vc-select-all(bool);
     callback vc-remove-selected();
     callback vc-clear-list();
@@ -403,6 +406,8 @@ export component AppWindow inherits Window {
     callback vm-start();
     callback vm-stop();
     callback vm-toggle(int);
+    callback vm-row-click(int, bool, bool);
+    callback vm-range-select(int, length, bool, bool);
     callback vm-set-all(bool);
     callback vm-single-changed(bool);
     callback vm-skip-long-changed(bool);
@@ -859,6 +864,8 @@ export component AppWindow inherits Window {
                 start => { root.vm-start(); }
                 stop => { root.vm-stop(); }
                 toggle(index) => { root.vm-toggle(index); }
+                row-click(index, ctrl, shift) => { root.vm-row-click(index, ctrl, shift); }
+                range-select(index, delta-y, ctrl, shift) => { root.vm-range-select(index, delta-y, ctrl, shift); }
                 set-all(flag) => { root.vm-set-all(flag); }
                 single-changed(flag) => { root.vm-single-changed(flag); }
                 skip-long-changed(flag) => { root.vm-skip-long-changed(flag); }
@@ -1044,6 +1051,7 @@ export component AppWindow inherits Window {
                 filter(kind) => { root.hash-filter-set(kind); }
                 toggle-row(index) => { root.hash-toggle-row(index); }
                 row-click(index, ctrl, shift) => { root.hash-row-click(index, ctrl, shift); }
+                range-select(index, delta-y, ctrl, shift) => { root.hash-range-select(index, delta-y, ctrl, shift); }
                 row-right-click(index) => { root.hash-row-right-click(index); }
                 row-menu(index, x, y) => { root.hash-row-menu(index, x, y); }
                 copy-path(index) => { root.hash-copy-path(index); }
@@ -1258,6 +1266,12 @@ export component AppWindow inherits Window {
                 }
                 toggle-select(index, selected) => {
                     root.vc-toggle-select(index, selected);
+                }
+                row-click(index, ctrl, shift) => {
+                    root.vc-row-click(index, ctrl, shift);
+                }
+                range-select(index, delta-y, ctrl, shift) => {
+                    root.vc-range-select(index, delta-y, ctrl, shift);
                 }
                 select-all(selected) => {
                     root.vc-select-all(selected);

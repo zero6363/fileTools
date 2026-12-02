@@ -5,6 +5,7 @@ import { SelectField } from "../components/select-field.slint";
 import { EditableCombo } from "../components/editable-combo.slint";
 import { NumberField } from "../components/number-field.slint";
 import { Checkbox } from "../components/checkbox.slint";
+import { SelectionMarquee, MarqueeAutoScroll } from "../components/selection-marquee.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
 import { LogPanel } from "../components/log-panel.slint";
 import { HashCompareDialog } from "../components/hash-compare-dialog.slint";
@@ -337,6 +338,20 @@ export component HashScanPage inherits Rectangle {
     in-out property <[HashHistoryRow]> history-rows: [];
     in-out property <string> history-summary: "";
 
+    // 框选：从行体按下后按纵向拖动，松开时一次性提交范围。
+    property <bool> marquee-active: false;
+    property <length> marquee-start-y: 0px;
+    property <length> marquee-end-y: 0px;
+    property <int> marquee-start-index: -1;
+    property <bool> marquee-ctrl: false;
+    property <bool> marquee-shift: false;
+    /// 框选开始时的滚动偏移；松开时把滚动位移一并计入范围。
+    property <length> marquee-start-scroll: 0px;
+    /// 拖到列表上下边缘时的自动滚动步长，0 表示不滚动。
+    property <length> marquee-auto-speed: 0px;
+    /// 哈希结果列表的纵向滚动偏移，ListView 与框选自动滚动共用。
+    property <length> hash-scroll-y: 0px;
+
     /// 根目录被手输 / 下拉选中：后端据此清掉旧库路径与旧结果并刷新库概况。
     callback source-edited();
     callback browse-source();
@@ -360,6 +375,8 @@ export component HashScanPage inherits Rectangle {
     callback toggle-row(int);
     /// 行体左击：ctrl / shift 由 Slint 侧传入，Rust 侧按标准列表语义处理。
     callback row-click(int, bool, bool);
+    /// 框选：起始行 + 纵向位移 + 按下时的 Ctrl / Shift 状态。
+    callback range-select(int, length, bool, bool);
     callback row-right-click(int);
     callback row-menu(int, length, length);
     callback copy-path(int);
@@ -785,7 +802,7 @@ export component HashScanPage inherits Rectangle {
 
         // 结果卡：筛选 / 选择上下文条 + 表头 + 行区 + 分页，共用一张外框。
         // 高度按“日志收起”时的可用空间固定，日志展开时由页面滚动承接，不挤压表格。
-        Rectangle {
+        table-card := Rectangle {
             height: Math.max(360px, root.height - 336px);
             border-radius: Theme.radius-panel;
             border-width: 1px;
@@ -930,6 +947,8 @@ export component HashScanPage inherits Rectangle {
                 if root.rows.length > 0 : ListView {
                     vertical-stretch: 1;
                     width: parent.width;
+                    content-height: root.rows.length * 36px;
+                    content-y <=> root.hash-scroll-y;
 
                     for row[index] in root.rows : Rectangle {
                         height: 36px;
@@ -977,7 +996,39 @@ export component HashScanPage inherits Rectangle {
                                 width: parent.width - self.x;
                                 height: parent.height;
                                 pointer-event(event) => {
-                                    if (event.kind == PointerEventKind.up) {
+                                    if (event.kind == PointerEventKind.down
+                                        && event.button == PointerEventButton.left) {
+                                        root.marquee-start-index = index;
+                                        root.marquee-start-y = self.absolute-position.y - table-card.absolute-position.y + self.mouse-y;
+                                        root.marquee-end-y = root.marquee-start-y;
+                                        root.marquee-ctrl = event.modifiers.control;
+                                        root.marquee-shift = event.modifiers.shift;
+                                        root.marquee-start-scroll = root.hash-scroll-y;
+                                        root.marquee-auto-speed = 0px;
+                                        root.marquee-active = false;
+                                    } else if (event.kind == PointerEventKind.move
+                                        && self.pressed && root.marquee-start-index >= 0) {
+                                        let current-y = self.absolute-position.y - table-card.absolute-position.y + self.mouse-y;
+                                        if (Math.abs(current-y - root.marquee-start-y) > 4px) {
+                                            root.marquee-end-y = 80px + root.marquee-start-index * 36px + self.mouse-y;
+                                            root.marquee-active = true;
+                                            // 起始行行首 + 指针行内位移 = 指针在数据区内的稳定 y；内容滚动时仍保持贴边。
+                                            let pointer-y = 80px + root.marquee-start-index * 36px + self.mouse-y;
+                                            root.marquee-auto-speed = pointer-y < 80px
+                                                ? -8px
+                                                : (pointer-y > table-flick.y + table-flick.height - 82px ? 8px : 0px);
+                                        }
+                                    } else if (event.kind == PointerEventKind.up) {
+                                        let was-marquee = root.marquee-active;
+                                        let start-index = root.marquee-start-index;
+                                        // 指针位移 + 内容滚动位移：滚动过的行也计入框选范围。
+                                        let delta-y = root.marquee-end-y - root.marquee-start-y
+                                            + (root.marquee-start-scroll - root.hash-scroll-y);
+                                        let ctrl = root.marquee-ctrl;
+                                        let shift = root.marquee-shift;
+                                        root.marquee-active = false;
+                                        root.marquee-auto-speed = 0px;
+                                        root.marquee-start-index = -1;
                                         if (event.button == PointerEventButton.right) {
                                             // 右击：未选中的行独占选中；已选中的行保留多选。
                                             root.row-right-click(index);
@@ -986,8 +1037,12 @@ export component HashScanPage inherits Rectangle {
                                             root.menu-y = row-touch.absolute-position.y + row-touch.mouse-y - root.absolute-position.y;
                                             root.menu-open = true;
                                         } else if (event.button == PointerEventButton.left) {
-                                            // 左击：普通点击单选，Ctrl 切换，Shift 从锚点连选。
-                                            root.row-click(index, event.modifiers.control, event.modifiers.shift);
+                                            if (was-marquee && start-index >= 0) {
+                                                root.range-select(start-index, delta-y, ctrl, shift);
+                                            } else {
+                                                // 普通点击：单选，Ctrl 切换，Shift 从锚点连选。
+                                                root.row-click(index, event.modifiers.control, event.modifiers.shift);
+                                            }
                                         }
                                     }
                                 }
@@ -1001,9 +1056,18 @@ export component HashScanPage inherits Rectangle {
 
                                 if root.rows-writable || root.selectable : Checkbox {
                                     width: root.col-check;
+                                    height: parent.height;
                                     center-box: true;
                                     checked: row.checked;
                                     toggled => { root.toggle-row(index); }
+                                    // 右击复选框与右击行体一致：按当前多选状态打开菜单。
+                                    secondary-clicked(x, y) => {
+                                        root.menu-index = index;
+                                        root.menu-x = x - root.absolute-position.x;
+                                        root.menu-y = y - root.absolute-position.y;
+                                        root.row-right-click(index);
+                                        root.menu-open = true;
+                                    }
                                 }
                                 if !(root.rows-writable || root.selectable) : Rectangle {
                                     width: root.col-check;
@@ -1214,6 +1278,25 @@ export component HashScanPage inherits Rectangle {
                     AppButton { label: "跳转"; compact: true; kind: ButtonKind.secondary; font-size: 14px; enabled: root.pages > 1; clicked => { root.page-jump(); } }
                     }
                 }
+            }
+
+            MarqueeAutoScroll {
+                active: root.marquee-active;
+                speed: root.marquee-auto-speed;
+                max-y: Math.max(0px, root.rows.length * 36px - (table-flick.y + table-flick.height - 80px));
+                content-y <=> root.hash-scroll-y;
+            }
+
+            SelectionMarquee {
+                active: root.marquee-active;
+                start-x: 0px;
+                start-y: root.marquee-start-y;
+                end-x: table-card.width;
+                end-y: root.marquee-end-y;
+                clip-x: 0px;
+                clip-y: 80px;
+                clip-width: table-card.width;
+                clip-height: Math.max(0px, table-flick.y + table-flick.height - 80px);
             }
         }
 

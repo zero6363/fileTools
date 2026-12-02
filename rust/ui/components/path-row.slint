@@ -7,7 +7,7 @@ import { FolderDrop, FileDrop } from "folder-drop.slint";
 export component PathRow inherits HorizontalLayout {
     in-out property <string> text: "";
     in property <string> placeholder: "";
-    in property <string> browse-label: "浏览...";
+    in property <string> browse-label: "";
     in property <bool> show-browse: true;
     // 输入框宽度：默认走主题的路径栏宽度；页面里若还有其它表单输入，
     // 可显式传成与它们一致，避免同一列输入框长短不一。
@@ -112,7 +112,8 @@ export component PathRow inherits HorizontalLayout {
     }
 
     if root.show-browse : AppButton {
-        label: root.browse-label;
+        // 文件输入框默认「选择...」，目录输入框默认「浏览...」；页面可显式覆盖。
+        label: root.browse-label != "" ? root.browse-label : (root.file-drop ? "选择..." : "浏览...");
         clicked => {
             root.browse();
         }

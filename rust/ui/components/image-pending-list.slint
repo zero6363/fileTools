@@ -16,6 +16,7 @@ export component ImagePendingList inherits Rectangle {
     property <bool> menu-open: false;
     property <length> menu-x: 0px;
     property <length> menu-y: 0px;
+    property <int> menu-index: 0;
 
     min-height: 300px;
     border-radius: Theme.radius-panel;
@@ -101,6 +102,7 @@ export component ImagePendingList inherits Rectangle {
                             height: parent.height;
                             pointer-event(event) => {
                                 if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
+                                    root.menu-index = index;
                                     root.menu-x = row-touch.absolute-position.x + row-touch.mouse-x - root.absolute-position.x;
                                     root.menu-y = row-touch.absolute-position.y + row-touch.mouse-y - root.absolute-position.y;
                                     root.menu-open = true;
@@ -168,10 +170,10 @@ export component ImagePendingList inherits Rectangle {
 
     // 跟随鼠标位置显示的右键菜单；不占布局，浮在表格上方。
     if root.menu-open : Rectangle {
-        x: Math.max(4px, Math.min(root.menu-x, root.width - 148px));
-        y: Math.max(4px, Math.min(root.menu-y, root.height - 42px));
-        width: 140px;
-        height: 38px;
+        x: Math.max(4px, Math.min(root.menu-x, root.width - 156px));
+        y: Math.max(4px, Math.min(root.menu-y, root.height - 72px));
+        width: 148px;
+        height: 72px;
         border-radius: 6px;
         border-width: 1px;
         border-color: Theme.line-soft;
@@ -180,21 +182,41 @@ export component ImagePendingList inherits Rectangle {
         drop-shadow-color: #22000000;
         drop-shadow-offset-y: 3px;
 
-        Text {
-            x: 12px;
-            width: parent.width - 24px;
-            height: parent.height;
-            text: "清空列表";
-            font-size: 14px;
-            color: Theme.danger;
-            vertical-alignment: center;
-        }
+        VerticalLayout {
+            padding: 4px;
 
-        TouchArea {
-            mouse-cursor: pointer;
-            clicked => {
-                root.menu-open = false;
-                root.clear();
+            TouchArea {
+                height: 32px;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.menu-open = false;
+                    root.remove(root.menu-index);
+                }
+
+                Text {
+                    x: 10px;
+                    text: "从列表移除";
+                    font-size: 14.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+            }
+
+            TouchArea {
+                height: 32px;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.menu-open = false;
+                    root.clear();
+                }
+
+                Text {
+                    x: 10px;
+                    text: "清空列表";
+                    font-size: 14.5px;
+                    color: Theme.danger;
+                    vertical-alignment: center;
+                }
             }
         }
     }

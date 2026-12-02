@@ -1,0 +1,56 @@
+import { Theme } from "../theme.slint";
+
+/// 列表框选的视觉矩形：只负责画框，不接收指针事件。
+/// 坐标均由调用方换算到组件本地坐标，再由 clip-* 夹到列表可视区。
+export component SelectionMarquee inherits Rectangle {
+    in property <bool> active: false;
+    in property <length> start-x: 0px;
+    in property <length> start-y: 0px;
+    in property <length> end-x: 0px;
+    in property <length> end-y: 0px;
+    in property <length> clip-x: 0px;
+    in property <length> clip-y: 0px;
+    in property <length> clip-width: 0px;
+    in property <length> clip-height: 0px;
+
+    property <length> left: Math.max(root.clip-x, Math.min(root.start-x, root.end-x));
+    property <length> top: Math.max(root.clip-y, Math.min(root.start-y, root.end-y));
+    property <length> right: Math.min(root.clip-x + root.clip-width, Math.max(root.start-x, root.end-x));
+    property <length> bottom: Math.min(root.clip-y + root.clip-height, Math.max(root.start-y, root.end-y));
+
+    visible: root.active && root.right > root.left && root.bottom > root.top;
+    x: root.left;
+    y: root.top;
+    width: Math.max(0px, root.right - root.left);
+    height: Math.max(0px, root.bottom - root.top);
+    background: Theme.accent-soft;
+    opacity: 0.72;
+    border-width: 1px;
+    border-color: Theme.accent;
+    border-radius: 3px;
+}
+
+/// 框选拖到列表上下边缘时自动滚动。只改滚动容器的 content-y，不接收指针事件。
+export component MarqueeAutoScroll inherits Rectangle {
+    in property <bool> active: false;
+    /// 每帧滚动步长；正数向下，负数向上，0 表示停在边缘外。
+    in property <length> speed: 0px;
+    /// 当前滚动容器的最大 content-y（content-height - visible-height）。
+    in property <length> max-y: 0px;
+    in-out property <length> content-y: 0px;
+
+    width: 0px;
+    height: 0px;
+
+    Timer {
+        interval: 16ms;
+        running: root.active && root.speed != 0px;
+        triggered() => {
+            // content-y 的合法范围是 [-max-y, 0]；向下滚动时 content-y 变小。
+            let next-y = Math.max(-root.max-y, Math.min(0px, root.content-y - root.speed));
+            if (next-y != root.content-y) {
+                root.content-y = next-y;
+            }
+        }
+    }
+}

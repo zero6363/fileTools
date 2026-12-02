@@ -43,6 +43,8 @@ export component VideoMergePage inherits Rectangle {
     callback start();
     callback stop();
     callback toggle(int);
+    callback row-click(int, bool, bool);
+    callback range-select(int, length, bool, bool);
     callback set-all(bool);
     callback single-changed(bool);
     callback skip-long-changed(bool);
@@ -251,6 +253,11 @@ export component VideoMergePage inherits Rectangle {
                 loading: root.loading;
                 loading-text: root.loading-text;
                 toggle(index) => { root.toggle(index); }
+                row-click(index, ctrl, shift) => { root.row-click(index, ctrl, shift); }
+                range-select(index, delta-y, ctrl, shift) => { root.range-select(index, delta-y, ctrl, shift); }
+                select-all(selected) => { root.set-all(selected); }
+                remove-selected => { root.remove-selected(); }
+                clear => { root.clear-list(); }
             }
 
             Rectangle { height: 8px; background: transparent; }

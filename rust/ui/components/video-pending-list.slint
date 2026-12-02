@@ -1,5 +1,7 @@
 import { Theme } from "../theme.slint";
 import { VideoItem } from "../models.slint";
+import { Checkbox } from "checkbox.slint";
+import { SelectionMarquee, MarqueeAutoScroll } from "selection-marquee.slint";
 import { ScrollView } from "std-widgets.slint";
 
 /// ⑧ 视频压制：待处理视频表格（文件 / 时长 / 分辨率 / 帧率 / 编码 / 字幕 / 状态）。
@@ -12,9 +14,31 @@ export component VideoPendingList inherits Rectangle {
 
     callback toggle(int, bool);
     callback select-all(bool);
+    /// 行体左击：普通单选 / Ctrl 切换 / Shift 连选。
+    callback row-click(int, bool, bool);
+    /// 框选：起始行 + 纵向位移 + 按下时的 Ctrl / Shift 状态。
+    callback range-select(int, length, bool, bool);
     // 兼容通用工具页（⑨/⑩ 等）：列表本身不再画按钮，回调保留。
     callback remove(int);
     callback clear();
+
+    property <bool> menu-open: false;
+    property <length> menu-x: 0px;
+    property <length> menu-y: 0px;
+    property <int> menu-index: 0;
+
+    // 框选：从行体按下后按纵向拖动，松开时一次性提交范围。
+    property <bool> marquee-active: false;
+    property <length> marquee-start-y: 0px;
+    property <length> marquee-end-y: 0px;
+    property <int> marquee-start-index: -1;
+    property <bool> marquee-ctrl: false;
+    property <bool> marquee-shift: false;
+    /// 框选开始时的滚动偏移；松开时把滚动位移一并计入范围。
+    property <length> marquee-start-scroll: 0px;
+    /// 拖到列表上下边缘时的自动滚动步长，0 表示不滚动。
+    property <length> marquee-auto-speed: 0px;
+    property <length> list-top: root.loading ? 61px : 37px;
 
     min-height: 350px;
     border-radius: Theme.radius-panel;
@@ -37,40 +61,12 @@ export component VideoPendingList inherits Rectangle {
             padding-left: 4px;
             padding-right: 4px;
 
-            Rectangle {
-                width: 18px;
+            Checkbox {
+                width: 24px;
                 height: parent.height;
-
-                Rectangle {
-                    y: (parent.height - 18px) / 2;
-                    width: 18px;
-                    height: 18px;
-                    border-radius: 3px;
-                    border-width: 1px;
-                    border-color: root.all-selected ? Theme.accent : Theme.field-border;
-                    background: root.all-selected ? Theme.accent : Theme.white;
-
-                    Path {
-                        visible: root.all-selected;
-                        x: 4px;
-                        y: 5px;
-                        width: 10px;
-                        height: 8px;
-                        viewbox-width: 10;
-                        viewbox-height: 8;
-                        commands: "M 0 4 L 3.2 7.2 L 10 0";
-                        stroke: Theme.white;
-                        stroke-width: 2px;
-                        fill: transparent;
-                    }
-
-                    TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.select-all(!root.all-selected);
-                        }
-                    }
-                }
+                center-box: true;
+                checked: root.all-selected;
+                toggled(checked) => { root.select-all(checked); }
             }
 
             Text {
@@ -128,7 +124,7 @@ export component VideoPendingList inherits Rectangle {
             wrap: word-wrap;
         }
 
-        if root.items.length > 0 : ScrollView {
+        if root.items.length > 0 : scroll-view := ScrollView {
             vertical-stretch: 1;
             content-width: self.width;
             content-height: max(self.height, root.items.length * 40px);
@@ -138,50 +134,94 @@ export component VideoPendingList inherits Rectangle {
                 width: parent.width;
                 spacing: 0px;
 
+                MarqueeAutoScroll {
+                    active: root.marquee-active;
+                    speed: root.marquee-auto-speed;
+                    max-y: Math.max(0px, scroll-view.content-height - scroll-view.visible-height);
+                    content-y <=> scroll-view.content-y;
+                }
+
                 for item[index] in root.items : Rectangle {
                     height: 40px;
                     background: item.selected
                         ? Theme.accent-soft
                         : Math.mod(index, 2) == 0 ? Theme.white : transparent;
 
+                    // 行体：左击选择 / 框选，右击打开行菜单；复选框在右侧布局中优先接收点击。
+                    row-touch := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down
+                                && event.button == PointerEventButton.left) {
+                                root.marquee-start-index = index;
+                                root.marquee-start-y = self.absolute-position.y - root.absolute-position.y + self.mouse-y;
+                                root.marquee-end-y = root.marquee-start-y;
+                                root.marquee-ctrl = event.modifiers.control;
+                                root.marquee-shift = event.modifiers.shift;
+                                root.marquee-start-scroll = scroll-view.content-y;
+                                root.marquee-auto-speed = 0px;
+                                root.marquee-active = false;
+                            } else if (event.kind == PointerEventKind.move
+                                && self.pressed && root.marquee-start-index >= 0) {
+                                let current-y = self.absolute-position.y - root.absolute-position.y + self.mouse-y;
+                                if (Math.abs(current-y - root.marquee-start-y) > 4px) {
+                                    root.marquee-end-y = current-y;
+                                    root.marquee-active = true;
+                                    // 列表数据区上下各留 24px 边缘；进入边缘后按 8px/帧滚动。
+                                    root.marquee-auto-speed = current-y < root.list-top + 24px
+                                        ? -8px
+                                        : (current-y > root.height - 28px ? 8px : 0px);
+                                }
+                            } else if (event.kind == PointerEventKind.up) {
+                                let was-marquee = root.marquee-active;
+                                let start-index = root.marquee-start-index;
+                                // 指针位移 + 内容滚动位移：滚动过的行也计入框选范围。
+                                let delta-y = root.marquee-end-y - root.marquee-start-y
+                                    + (root.marquee-start-scroll - scroll-view.content-y);
+                                let ctrl = root.marquee-ctrl;
+                                let shift = root.marquee-shift;
+                                root.marquee-active = false;
+                                root.marquee-auto-speed = 0px;
+                                root.marquee-start-index = -1;
+                                if (event.button == PointerEventButton.right) {
+                                    root.menu-index = index;
+                                    root.menu-x = self.absolute-position.x + self.mouse-x - root.absolute-position.x;
+                                    root.menu-y = self.absolute-position.y + self.mouse-y - root.absolute-position.y;
+                                    if (!item.selected) {
+                                        root.toggle(index, true);
+                                    }
+                                    root.menu-open = true;
+                                } else if (event.button == PointerEventButton.left) {
+                                    if (was-marquee && start-index >= 0) {
+                                        root.range-select(start-index, delta-y, ctrl, shift);
+                                    } else {
+                                        root.row-click(index, event.modifiers.control, event.modifiers.shift);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     HorizontalLayout {
                         padding-left: 4px;
                         padding-right: 4px;
                         spacing: 8px;
 
-                        Rectangle {
-                            width: 18px;
+                        Checkbox {
+                            width: 24px;
                             height: parent.height;
-
-                            Rectangle {
-                                y: (parent.height - 18px) / 2;
-                                width: 18px;
-                                height: 18px;
-                                border-radius: 3px;
-                                border-width: 1px;
-                                border-color: item.selected ? Theme.accent : Theme.field-border;
-                                background: item.selected ? Theme.accent : Theme.white;
-
-                                Path {
-                                    visible: item.selected;
-                                    x: 4px;
-                                    y: 5px;
-                                    width: 10px;
-                                    height: 8px;
-                                    viewbox-width: 10;
-                                    viewbox-height: 8;
-                                    commands: "M 0 4 L 3.2 7.2 L 10 0";
-                                    stroke: Theme.white;
-                                    stroke-width: 2px;
-                                    fill: transparent;
+                            center-box: true;
+                            checked: item.selected;
+                            toggled(checked) => { root.toggle(index, checked); }
+                            secondary-clicked(x, y) => {
+                                root.menu-index = index;
+                                root.menu-x = x - root.absolute-position.x;
+                                root.menu-y = y - root.absolute-position.y;
+                                if (!item.selected) {
+                                    root.toggle(index, true);
                                 }
-
-                                TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        root.toggle(index, !item.selected);
-                                    }
-                                }
+                                root.menu-open = true;
                             }
                         }
 
@@ -239,6 +279,77 @@ export component VideoPendingList inherits Rectangle {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    SelectionMarquee {
+        active: root.marquee-active;
+        start-x: 0px;
+        start-y: root.marquee-start-y;
+        end-x: root.width;
+        end-y: root.marquee-end-y;
+        clip-x: 0px;
+        clip-y: root.list-top;
+        clip-width: root.width;
+        clip-height: Math.max(0px, root.height - root.list-top - 4px);
+    }
+
+    // 点击菜单外任意位置关闭。
+    if root.menu-open : TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.menu-open = false; }
+    }
+
+    if root.menu-open : Rectangle {
+        x: Math.max(4px, Math.min(root.menu-x, root.width - 168px));
+        y: Math.max(4px, Math.min(root.menu-y, root.height - 104px));
+        width: 160px;
+        height: 104px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.line-soft;
+        background: Theme.white;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: Theme.shadow-menu;
+        drop-shadow-offset-y: 3px;
+
+        VerticalLayout {
+            padding: 4px;
+
+            TouchArea {
+                height: 32px;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.menu-open = false;
+                    root.toggle(root.menu-index, !root.items[root.menu-index].selected);
+                }
+                Text {
+                    x: 10px;
+                    text: root.items[root.menu-index].selected ? "取消选择" : "选择此视频";
+                    font-size: 14.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+            }
+            TouchArea {
+                height: 32px;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.menu-open = false;
+                    root.remove(root.menu-index);
+                }
+                Text { x: 10px; text: "从列表移除"; font-size: 14.5px; color: Theme.text-2; vertical-alignment: center; }
+            }
+            TouchArea {
+                height: 32px;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.menu-open = false;
+                    root.clear();
+                }
+                Text { x: 10px; text: "清空列表"; font-size: 14.5px; color: Theme.danger; vertical-alignment: center; }
             }
         }
     }

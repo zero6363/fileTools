@@ -63,6 +63,8 @@ export component VideoCompressPage inherits Rectangle {
     callback files-dropped([string]);
     pure callback dropped-files(data-transfer) -> [string];
     callback toggle-select(int, bool);
+    callback row-click(int, bool, bool);
+    callback range-select(int, length, bool, bool);
     callback select-all(bool);
     callback remove-selected();
     callback clear-list();
@@ -480,8 +482,20 @@ export component VideoCompressPage inherits Rectangle {
                 toggle(index, selected) => {
                     root.toggle-select(index, selected);
                 }
+                row-click(index, ctrl, shift) => {
+                    root.row-click(index, ctrl, shift);
+                }
+                range-select(index, delta-y, ctrl, shift) => {
+                    root.range-select(index, delta-y, ctrl, shift);
+                }
                 select-all(selected) => {
                     root.select-all(selected);
+                }
+                remove(index) => {
+                    root.remove(index);
+                }
+                clear => {
+                    root.clear();
                 }
             }
 

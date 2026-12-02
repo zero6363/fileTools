@@ -3401,6 +3401,8 @@ static VIDEO_ITEMS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static VIDEO_STATE: OnceLock<Mutex<HashMap<PathBuf, VideoRowState>>> = OnceLock::new();
 /// ⑧ 勾选的待处理文件。
 static VIDEO_SELECTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+/// ⑧ Shift 连选 / 框选的锚点（当前列表行号）。
+static VIDEO_SELECT_ANCHOR: AtomicI32 = AtomicI32::new(-1);
 /// 资源管理器多选拖入时逐文件事件先攒批。
 static VIDEO_DROP_PENDING: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static VIDEO_DROP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3979,6 +3981,96 @@ fn refresh_video_list(ui: &AppWindow) {
     ui.set_vc_selected_count(selected_count as i32);
     ui.set_vc_all_selected(count > 0 && selected_count == count);
     ui.set_tool_video_summary(format!("共 {count} 个视频 · 已选 {selected_count}").into());
+}
+
+/// ⑧ 行体左击：普通单选 / Ctrl 切换 / Shift 从锚点连选。
+fn video_select_click(ui: &AppWindow, index: i32, ctrl: bool, shift: bool) {
+    let items = video_items().lock().unwrap().clone();
+    if items.is_empty() {
+        return;
+    }
+    let current = index.max(0) as usize;
+    if current >= items.len() {
+        return;
+    }
+    let path = items[current].clone();
+    let mut picked = video_selected().lock().unwrap();
+    if shift {
+        let anchor = VIDEO_SELECT_ANCHOR.load(Ordering::SeqCst);
+        let anchor = if anchor >= 0 && (anchor as usize) < items.len() {
+            anchor as usize
+        } else {
+            current
+        };
+        let (low, high) = if anchor <= current {
+            (anchor, current)
+        } else {
+            (current, anchor)
+        };
+        for item in &items[low..=high] {
+            picked.insert(item.clone());
+        }
+    } else if ctrl {
+        if !picked.remove(&path) {
+            picked.insert(path);
+        }
+        VIDEO_SELECT_ANCHOR.store(current as i32, Ordering::SeqCst);
+    } else {
+        picked.clear();
+        picked.insert(path);
+        VIDEO_SELECT_ANCHOR.store(current as i32, Ordering::SeqCst);
+    }
+    drop(picked);
+    refresh_video_list(ui);
+}
+
+/// ⑧ 框选：按 40px 行高把纵向位移换算成连续行范围。
+fn video_select_range(ui: &AppWindow, start: i32, delta_y: f32, ctrl: bool, shift: bool) {
+    let items = video_items().lock().unwrap().clone();
+    if items.is_empty() {
+        return;
+    }
+    let start = start.max(0) as usize;
+    if start >= items.len() {
+        return;
+    }
+    let step = (delta_y / 40.0).round() as isize;
+    let end = (start as isize + step).clamp(0, items.len() as isize - 1) as usize;
+    let (low, high) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let mut picked = video_selected().lock().unwrap();
+    if shift {
+        let anchor = VIDEO_SELECT_ANCHOR.load(Ordering::SeqCst);
+        let anchor = if anchor >= 0 && (anchor as usize) < items.len() {
+            anchor as usize
+        } else {
+            start
+        };
+        let (low, high) = if anchor <= end {
+            (anchor, end)
+        } else {
+            (end, anchor)
+        };
+        for item in &items[low..=high] {
+            picked.insert(item.clone());
+        }
+    } else if ctrl {
+        for item in &items[low..=high] {
+            picked.insert(item.clone());
+        }
+        VIDEO_SELECT_ANCHOR.store(start as i32, Ordering::SeqCst);
+    } else {
+        picked.clear();
+        for item in &items[low..=high] {
+            picked.insert(item.clone());
+        }
+        VIDEO_SELECT_ANCHOR.store(start as i32, Ordering::SeqCst);
+    }
+    drop(picked);
+    refresh_video_list(ui);
 }
 
 /// 后台逐个读取视频信息；列表顶部显示「正在读取视频信息… x/N」。
@@ -6198,6 +6290,8 @@ static VM_FILES: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static VM_METAS: OnceLock<Mutex<Vec<video_merge::FileMeta>>> = OnceLock::new();
 static VM_UNREADABLE: OnceLock<Mutex<usize>> = OnceLock::new();
 static VM_SELECTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+/// ⑨ Shift 连选 / 框选的锚点（当前列表行号）。
+static VM_SELECT_ANCHOR: AtomicI32 = AtomicI32::new(-1);
 static VM_STOP: OnceLock<AtomicBool> = OnceLock::new();
 
 fn merge_plan() -> &'static Mutex<Option<video_merge::Plan>> {
@@ -6704,6 +6798,7 @@ fn vm_remove_selected(weak: &slint::Weak<AppWindow>) {
     vm_files().lock().unwrap().retain(|path| !remove.contains(path));
     vm_metas().lock().unwrap().retain(|meta| !remove.contains(&meta.path));
     vm_selected().lock().unwrap().retain(|path| !remove.contains(path));
+    VM_SELECT_ANCHOR.store(-1, Ordering::SeqCst);
     vm_reset_plan();
     vm_refresh_flat(&ui);
     ui.set_vm_progress(0);
@@ -6720,6 +6815,7 @@ fn vm_clear_list(weak: &slint::Weak<AppWindow>) {
     vm_metas().lock().unwrap().clear();
     *vm_unreadable().lock().unwrap() = 0;
     vm_selected().lock().unwrap().clear();
+    VM_SELECT_ANCHOR.store(-1, Ordering::SeqCst);
     vm_reset_plan();
     ui.set_vm_rows(ModelRc::new(VecModel::from(Vec::<MergeRow>::new())));
     ui.set_vm_summary("尚未添加视频".into());
@@ -7121,6 +7217,160 @@ fn merge_space_warning(plan: &video_merge::Plan, options: &video_merge::Options)
     }
     message.push_str("\n继续执行？");
     Some(message)
+}
+
+fn vm_row_height(row: &MergeRowRef) -> f32 {
+    match row {
+        MergeRowRef::Group(_) => 34.0,
+        _ => 40.0,
+    }
+}
+
+/// 框选末端：按 34px 组头 / 40px 数据行累计高度换算行号。
+fn vm_range_end(start: usize, delta_y: f32) -> usize {
+    let refs = merge_refs().lock().unwrap();
+    if refs.is_empty() {
+        return start;
+    }
+    let start = start.min(refs.len() - 1);
+    if delta_y >= 0.0 {
+        let mut acc = 0.0;
+        let mut end = start;
+        for index in start + 1..refs.len() {
+            acc += vm_row_height(&refs[index - 1]);
+            if acc <= delta_y + 1.0 {
+                end = index;
+            } else {
+                break;
+            }
+        }
+        end
+    } else {
+        let mut acc = 0.0;
+        let mut end = start;
+        for index in (0..start).rev() {
+            acc += vm_row_height(&refs[index]);
+            if acc <= -delta_y + 1.0 {
+                end = index;
+            } else {
+                break;
+            }
+        }
+        end
+    }
+}
+
+/// 把连续行范围应用到当前列表；组头行跳过，只改片段参与状态。
+fn vm_apply_selection(ui: &AppWindow, low: usize, high: usize, clear: bool) {
+    let refs = merge_refs().lock().unwrap().clone();
+    if refs.is_empty() {
+        return;
+    }
+    let low = low.min(refs.len() - 1);
+    let high = high.min(refs.len() - 1);
+    let (low, high) = if low <= high {
+        (low, high)
+    } else {
+        (high, low)
+    };
+    let has_plan = merge_plan().lock().unwrap().is_some();
+    if has_plan {
+        let mut guard = merge_plan().lock().unwrap();
+        let Some(plan) = guard.as_mut() else { return; };
+        if clear {
+            for group in plan.groups.iter_mut() {
+                group.merge = false;
+                for item in group.items.iter_mut() {
+                    item.include = false;
+                }
+            }
+        }
+        let mut touched = HashSet::new();
+        for row in &refs[low..=high] {
+            if let MergeRowRef::Item(group_index, item_index) = row {
+                if let Some(group) = plan.groups.get_mut(*group_index) {
+                    if let Some(item) = group.items.get_mut(*item_index) {
+                        if !item.too_long {
+                            item.include = true;
+                            touched.insert(*group_index);
+                        }
+                    }
+                }
+            }
+        }
+        for group_index in touched {
+            if let Some(group) = plan.groups.get_mut(group_index) {
+                group.merge = group.items.iter().any(|item| item.include);
+            }
+        }
+        vm_refresh(ui, plan);
+    } else {
+        let files = vm_files().lock().unwrap().clone();
+        let mut picked = vm_selected().lock().unwrap();
+        if clear {
+            picked.clear();
+        }
+        for row in &refs[low..=high] {
+            if let MergeRowRef::File(file_index) = row {
+                if let Some(path) = files.get(*file_index) {
+                    picked.insert(path.clone());
+                }
+            }
+        }
+        drop(picked);
+        vm_refresh_flat(ui);
+    }
+}
+
+/// ⑨ 行体左击：组头整组开关；片段行普通单选 / Ctrl 切换 / Shift 连选。
+fn vm_select_click(weak: &slint::Weak<AppWindow>, index: usize, ctrl: bool, shift: bool) {
+    let Some(ui) = weak.upgrade() else { return; };
+    let refs = merge_refs().lock().unwrap().clone();
+    let Some(row) = refs.get(index).copied() else { return; };
+    if matches!(row, MergeRowRef::Group(_)) {
+        vm_toggle(weak, index);
+        VM_SELECT_ANCHOR.store(index as i32, Ordering::SeqCst);
+        return;
+    }
+    if shift {
+        let anchor = VM_SELECT_ANCHOR.load(Ordering::SeqCst);
+        let anchor = if anchor >= 0 && (anchor as usize) < refs.len() {
+            anchor as usize
+        } else {
+            index
+        };
+        vm_apply_selection(&ui, anchor.min(index), anchor.max(index), false);
+        return;
+    }
+    if ctrl {
+        vm_toggle(weak, index);
+    } else {
+        vm_apply_selection(&ui, index, index, true);
+    }
+    VM_SELECT_ANCHOR.store(index as i32, Ordering::SeqCst);
+}
+
+/// ⑨ 框选：起始行 + 纵向位移 -> 连续行范围；组头行只作为范围边界。
+fn vm_select_range(weak: &slint::Weak<AppWindow>, start: usize, delta_y: f32, ctrl: bool, shift: bool) {
+    let Some(ui) = weak.upgrade() else { return; };
+    let refs = merge_refs().lock().unwrap().clone();
+    if refs.is_empty() {
+        return;
+    }
+    let start = start.min(refs.len() - 1);
+    let end = vm_range_end(start, delta_y);
+    if shift {
+        let anchor = VM_SELECT_ANCHOR.load(Ordering::SeqCst);
+        let anchor = if anchor >= 0 && (anchor as usize) < refs.len() {
+            anchor as usize
+        } else {
+            start
+        };
+        vm_apply_selection(&ui, anchor.min(end), anchor.max(end), false);
+    } else {
+        vm_apply_selection(&ui, start.min(end), start.max(end), !ctrl);
+        VM_SELECT_ANCHOR.store(start as i32, Ordering::SeqCst);
+    }
 }
 
 fn vm_toggle(weak: &slint::Weak<AppWindow>, index: usize) {
@@ -8236,7 +8486,24 @@ fn main() -> Result<(), slint::PlatformError> {
                     picked.remove(&path);
                 }
             }
+            VIDEO_SELECT_ANCHOR.store(index.max(0), Ordering::SeqCst);
             refresh_video_list(&ui);
+        }
+    });
+
+    ui.on_vc_row_click({
+        let weak = weak.clone();
+        move |index, ctrl, shift| {
+            let Some(ui) = weak.upgrade() else { return; };
+            video_select_click(&ui, index, ctrl, shift);
+        }
+    });
+
+    ui.on_vc_range_select({
+        let weak = weak.clone();
+        move |start, delta_y, ctrl, shift| {
+            let Some(ui) = weak.upgrade() else { return; };
+            video_select_range(&ui, start, delta_y, ctrl, shift);
         }
     });
 
@@ -8271,6 +8538,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 removed
             };
             video_selected().lock().unwrap().clear();
+            VIDEO_SELECT_ANCHOR.store(-1, Ordering::SeqCst);
             refresh_video_list(&ui);
             if video_items().lock().unwrap().is_empty() {
                 ui.set_vc_overall_progress(0);
@@ -8289,6 +8557,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             video_items().lock().unwrap().clear();
             video_selected().lock().unwrap().clear();
+            VIDEO_SELECT_ANCHOR.store(-1, Ordering::SeqCst);
             video_states().lock().unwrap().clear();
             refresh_video_list(&ui);
             ui.set_vc_overall_progress(0);
@@ -8545,6 +8814,18 @@ fn main() -> Result<(), slint::PlatformError> {
         move |index| vm_toggle(&weak, index.max(0) as usize)
     });
 
+    ui.on_vm_row_click({
+        let weak = weak.clone();
+        move |index, ctrl, shift| vm_select_click(&weak, index.max(0) as usize, ctrl, shift)
+    });
+
+    ui.on_vm_range_select({
+        let weak = weak.clone();
+        move |start, delta_y, ctrl, shift| {
+            vm_select_range(&weak, start.max(0) as usize, delta_y, ctrl, shift)
+        }
+    });
+
     ui.on_vm_set_all({
         let weak = weak.clone();
         move |flag| vm_set_all(&weak, flag)
@@ -8625,7 +8906,10 @@ fn main() -> Result<(), slint::PlatformError> {
         if data.has_file_paths() {
             if let Ok(paths) = data.file_paths() {
                 for path in paths {
-                    out.push(path.to_string_lossy().to_string().into());
+                    // 文件输入框只接受文件；拖入目录时不填入。
+                    if path.is_file() {
+                        out.push(path.to_string_lossy().to_string().into());
+                    }
                 }
             }
         }
@@ -9147,6 +9431,66 @@ fn main() -> Result<(), slint::PlatformError> {
                 selected.clear();
                 selected.insert(clicked);
                 HASH_SELECT_ANCHOR.store(index.max(0), Ordering::SeqCst);
+            }
+            drop(selected);
+            refresh_hash_rows(&ui);
+        }
+    });
+
+    ui.on_hash_range_select({
+        let weak = weak.clone();
+        move |start, delta_y, ctrl, shift| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if !ui.get_hash_rows_writable() && !ui.get_hash_selectable() {
+                return;
+            }
+            let rels: Vec<String> = ui
+                .get_hash_rows()
+                .iter()
+                .map(|row| row.rel.to_lowercase())
+                .collect();
+            if rels.is_empty() {
+                return;
+            }
+            let start = start.max(0) as usize;
+            if start >= rels.len() {
+                return;
+            }
+            // 行高固定 36px：以起始行为原点，按纵向位移找框选末端。
+            let step = (delta_y / 36.0).round() as isize;
+            let end = (start as isize + step).clamp(0, rels.len() as isize - 1) as usize;
+            let (low, high) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            let mut selected = HASH_SELECTED.lock().unwrap();
+            if shift {
+                let anchor = HASH_SELECT_ANCHOR.load(Ordering::SeqCst);
+                let anchor = if anchor >= 0 && (anchor as usize) < rels.len() {
+                    anchor as usize
+                } else {
+                    start
+                };
+                let (low, high) = if anchor <= end {
+                    (anchor, end)
+                } else {
+                    (end, anchor)
+                };
+                for rel in &rels[low..=high] {
+                    selected.insert(rel.clone());
+                }
+            } else if ctrl {
+                for rel in &rels[low..=high] {
+                    selected.insert(rel.clone());
+                }
+                HASH_SELECT_ANCHOR.store(start as i32, Ordering::SeqCst);
+            } else {
+                selected.clear();
+                for rel in &rels[low..=high] {
+                    selected.insert(rel.clone());
+                }
+                HASH_SELECT_ANCHOR.store(start as i32, Ordering::SeqCst);
             }
             drop(selected);
             refresh_hash_rows(&ui);

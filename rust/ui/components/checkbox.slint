@@ -7,6 +7,8 @@ export component Checkbox inherits Rectangle {
     /// 无文字复选框在固定宽度单元格里水平居中（表格首列用）。
     in property <bool> center-box: false;
     callback toggled(bool);
+    /// 复选框上右击：把坐标交给列表，打开与行一致的右键菜单。
+    callback secondary-clicked(length, length);
 
     height: 20px;
     width: label-text.preferred-width + 24px;
@@ -48,10 +50,21 @@ export component Checkbox inherits Rectangle {
     }
 
     TouchArea {
-        clicked => {
-            if (root.enabled) {
-                root.checked = !root.checked;
-                root.toggled(root.checked);
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.up) {
+                if (event.button == PointerEventButton.right) {
+                    if (root.enabled) {
+                        root.secondary-clicked(
+                            root.absolute-position.x + self.mouse-x,
+                            root.absolute-position.y + self.mouse-y,
+                        );
+                    }
+                } else if (event.button == PointerEventButton.left) {
+                    if (root.enabled) {
+                        root.checked = !root.checked;
+                        root.toggled(root.checked);
+                    }
+                }
             }
         }
     }
