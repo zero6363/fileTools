@@ -71,18 +71,8 @@ export component NameEditPage inherits Rectangle {
         spacing: 0px;
 
         PageHeader {
-            title: "⑥ 文件名处理";
-            description: "";
-        }
-
-        Text {
-            height: 38px;
-            width: parent.width;
-            text: "拖入文件/文件夹，按四种模式改写名称：序号重命名、添加文字、替换文字、删除文字。\n"
-                + "默认只改主文件名、后缀位置不变；「仅处理文件夹」时忽略文件；两阶段执行，绝不覆盖同名文件。";
-            font-size: 14.5px;
-            color: Theme.muted;
-            vertical-alignment: top;
+            title: "06 文件名处理";
+            description: "四种模式改写文件名；默认只改主名，两阶段执行不覆盖。";
         }
 
         Rectangle {

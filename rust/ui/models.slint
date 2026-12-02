@@ -98,6 +98,8 @@ export struct HashRoot {
     last: string,
     mode: string,
     enabled: bool,
+    /// 目录下没有 filehash.db（管理窗里标红）
+    db-missing: bool,
 }
 
 // ⑳ 镜像比对：左右对齐的一行
@@ -116,11 +118,28 @@ export struct HashMirrorRow {
     has-right: bool,
 }
 
+// ⑳ 扫描记录：存在各扫描目录 filehash.db 里的 scan_history
+export struct HashHistoryRow {
+    time: string,
+    op: string,
+    status: string,
+    count: string,
+    changes: string,
+    failed: string,
+    detail: string,
+    root-path: string,
+    /// 0=完成 1=未完成/部分完成 2=失败
+    kind: int,
+}
+
 // ⑳ 检查重复：分组标题或组内文件
 export struct HashDupRow {
     header: bool,
     title: string,
     path: string,
+    size: string,
+    mtime: string,
+    dir: string,
     detail: string,
 }
 

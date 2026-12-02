@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>21 硬盘哈希扫描 · 1204×761 示意图</title>
+<link rel="stylesheet" href="base.css">
+<style>
+  /* ---- 1204×761 实机基准，覆盖 base.css 的 1440×900 预览 ---- */
+  body { width: 1204px; height: 761px; font-size: 14px; }
+  .app { height: 761px; }
+
+  .nav { width: 268px; flex: 0 0 268px; }
+  .brand { padding: 14px 18px 10px; }
+  .mark { width: 24px; height: 24px; border-radius: 6px; font-size: 12px; }
+  .brand-name { font-size: 14px; }
+  .brand-sub { font-size: 10.5px; }
+  .nav-cat { padding: 5px 18px 2px; font-size: 10.5px; }
+  .nav-item { height: 24px; padding: 0 12px 0 18px; gap: 7px; font-size: 12.5px; }
+  .nav-item .num { width: 15px; flex: 0 0 15px; font-size: 10.5px; }
+  .nav-foot { padding: 8px 18px; }
+  .nav-status { font-size: 10.5px; gap: 6px; }
+
+  .main {
+    padding: 28px 40px 10px;
+    gap: 8px;
+    height: 761px;
+    overflow: hidden;
+  }
+
+  /* ---- 页头 ---- */
+  .page-head { height: 66px; flex: 0 0 66px; align-items: flex-start; }
+  .page-title { font-size: 27px; line-height: 1.2; }
+  .page-sub { margin-top: 4px; font-size: 14.5px; line-height: 1.45; }
+  .head-actions { gap: 12px; padding-top: 4px; }
+  .head-actions .status { font-size: 12.5px; }
+  .head-actions .btn { height: 24px; font-size: 12.5px; }
+
+  /* ---- 工具条 ---- */
+  .toolbar {
+    height: 40px; flex: 0 0 40px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .toolbar .btn { height: 32px; font-size: 14.5px; padding: 0 12px; }
+  .toolbar .btn-link { padding: 0 4px; }
+  .toolbar .select { height: 32px; font-size: 14.5px; }
+  .path-select { flex: 1; min-width: 240px; }
+  .mode-select { width: 176px; flex: 0 0 176px; padding-left: 10px; gap: 6px; }
+  .mode-wrap { position: relative; flex: 0 0 176px; }
+  .mode-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: 0 0 6px; display: inline-block; }
+  .mode-dot.build { background: var(--warn); }
+  .mode-menu {
+    display: none; position: absolute; top: 36px; left: 0; width: 280px;
+    background: #fff; border: 1px solid var(--line); border-radius: 8px;
+    box-shadow: 0 12px 30px rgba(22,24,29,.16); padding: 6px; z-index: 60;
+  }
+  body.state-modes .mode-menu { display: block; }
+  body.state-modes .mode-select { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(70,85,184,.12); }
+  .mode-group { display: flex; align-items: center; gap: 6px; padding: 6px 8px 4px; font-size: 11px; font-weight: 600; color: var(--faint); letter-spacing: .02em; }
+  .mode-item { height: 30px; display: flex; align-items: center; gap: 7px; padding: 0 8px; border-radius: 4px; font-size: 13px; color: var(--text-2); }
+  .mode-item:hover { background: var(--hover); }
+  .mode-item.active { background: var(--accent-soft); color: var(--accent-ink); font-weight: 600; }
+  .mode-desc { margin-left: auto; font-size: 11px; color: var(--faint); font-weight: 400; }
+  .mode-check { margin-left: auto; color: var(--accent-ink); font-size: 12px; }
+  .mode-tag { margin-left: auto; font-size: 10.5px; line-height: 16px; padding: 0 5px; border-radius: 3px; background: #fbf1e2; color: var(--warn); font-weight: 500; }
+  .mode-sep { height: 1px; background: var(--line-soft); margin: 4px 6px; }
+  .icon-btn {
+    width: 24px; height: 24px; flex: 0 0 24px;
+    border: 1px solid var(--line); border-radius: 50%;
+    background: #fff; color: var(--muted);
+    font: 600 12px/1 inherit; display: flex; align-items: center; justify-content: center;
+  }
+
+  /* ---- 状态行 ---- */
+  .status-line {
+    height: 34px; flex: 0 0 34px;
+    display: flex; align-items: center; gap: 6px;
+    font-size: 13.5px; color: var(--text-2);
+  }
+  .status-line .dot { width: 7px; height: 7px; flex: 0 0 7px; }
+  .db-summary {
+    max-width: 318px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    color: var(--text-2);
+  }
+  .status-line .btn-link { height: 24px; font-size: 13px; padding: 0 3px; }
+  .status-line .grow { flex: 1; }
+  .search-field {
+    width: 200px; height: 30px; flex: 0 0 200px;
+    border: 1px solid #c9cfe0; border-radius: 6px; background: #fff;
+    display: flex; align-items: center; padding: 0 9px; gap: 6px;
+    font-size: 13px; color: #677089;
+  }
+  .search-field .ph { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .search-field .search-btn {
+    border: 0; background: transparent; color: var(--text-2);
+    font: inherit; font-size: 15px; width: 20px; height: 24px;
+    display: flex; align-items: center; justify-content: center;
+    padding: 0; cursor: pointer;
+  }
+  .kind-select { width: 88px; flex: 0 0 88px; height: 30px; font-size: 13px; min-width: 0; }
+  .status-line .check { font-size: 13px; gap: 6px; flex: 0 0 auto; }
+  .status-line .box { width: 14px; height: 14px; }
+  .sample-inline { display: none; align-items: center; gap: 5px; margin-left: 2px; padding-left: 8px; border-left: 1px solid var(--line-soft); font-size: 13px; color: var(--text-2); white-space: nowrap; }
+  body.state-sample .sample-inline { display: inline-flex; }
+  body.state-sample .db-summary { max-width: 220px; }
+  .num-inline { width: 38px; height: 24px; border: 1px solid var(--line); border-radius: 4px; background: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .stepper { display: inline-flex; align-items: center; height: 24px; border: 1px solid var(--line); border-radius: 4px; background: #fff; overflow: hidden; }
+  .stepper .step { width: 18px; text-align: center; color: var(--muted); font-size: 13px; line-height: 22px; cursor: pointer; user-select: none; }
+  .stepper .num-inline { width: 34px; height: 22px; border: 0; border-left: 1px solid var(--line-soft); border-right: 1px solid var(--line-soft); border-radius: 0; }
+  .js-mode-sample { display: none; }
+  body.state-sample .js-mode-normal { display: none; }
+  body.state-sample .js-mode-sample { display: inline; }
+
+  /* ---- 结果卡 ---- */
+  .table-card {
+    flex: 1; min-height: 0;
+    border: 1px solid var(--line); border-radius: 8px; overflow: hidden;
+    background: #fff; display: flex; flex-direction: column;
+  }
+  .table-toolbar, .selection-toolbar {
+    height: 34px; flex: 0 0 34px;
+    align-items: center; gap: 6px;
+    padding: 0 12px; border-bottom: 1px solid var(--line-soft);
+    background: #fff; white-space: nowrap;
+  }
+  .table-toolbar { display: flex; }
+  .selection-toolbar { display: none; background: #f8f9fd; }
+  .ftab {
+    height: 26px; padding: 0 9px; border-radius: 4px;
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 13.5px; color: var(--muted);
+  }
+  .ftab b { color: var(--ink); font-weight: 500; font-size: 12.5px; }
+  .ftab.active { background: var(--accent-soft); color: var(--accent-ink); }
+  .ftab.active b { color: var(--accent-ink); }
+  .table-toolbar .btn { height: 26px; font-size: 13px; padding: 0 10px; }
+  .table-toolbar .grow, .selection-toolbar .grow { flex: 1; }
+
+  .selection-toolbar { background: #f8f9fd; }
+  .sel-count { font-size: 13.5px; color: var(--ink); font-weight: 500; }  .selection-toolbar .link { font-size: 13px; color: var(--accent-ink); padding: 0 2px; }
+  .selection-toolbar .btn-primary { height: 26px; font-size: 13px; padding: 0 12px; }
+
+  .th, .tr {
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr) 76px 130px 96px 96px 150px;
+    align-items: center;
+    padding: 0 12px;
+  }
+  .th {
+    height: 32px; flex: 0 0 32px;
+    background: #f2f4fa; border-bottom: 1px solid var(--line);
+    font-size: 13px; font-weight: 600; color: #4a546c;
+  }
+  .th > div { padding-right: 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .th > div:nth-child(3) { padding-right: 16px; }
+  .th > div:last-child { padding-right: 0; }
+  .rows { flex: 1; min-height: 0; overflow: hidden; }
+  .tr {
+    height: 36px; border-bottom: 1px solid var(--line-soft);
+    font-size: 13.5px; color: var(--text);
+  }
+  .tr:last-child { border-bottom: 0; }
+  .tr.hover { background: var(--hover); }
+  .tr.selected { background: var(--selected); box-shadow: inset 2px 0 0 var(--accent); }
+  .cell { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding-right: 10px; }
+  .cell.num { font-variant-numeric: tabular-nums; color: #4a546c; }
+  .cell.mono { font-family: "Cascadia Mono", "Consolas", monospace; font-size: 12px; color: var(--text-2); }
+  .tr .status { font-size: 12.5px; gap: 6px; }
+  .tr .dot { width: 6px; height: 6px; flex: 0 0 6px; }
+  .tr .box { width: 14px; height: 14px; }
+  .check-cell { display: flex; align-items: center; justify-content: flex-start; }
+
+  .pager {
+    height: 32px; flex: 0 0 32px;
+    border-top: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 12px; font-size: 12.5px; color: var(--muted); background: #fff;
+  }
+  .pager .pg-btn { width: 24px; height: 24px; font-size: 11px; }
+  .pager .pg-label { color: var(--text-2); padding: 0 4px; }
+
+  /* 差异行：整行文字色 + 3px 左轨 + 低饱和底色 */
+  .tr.diff-new { --row-color: var(--success); --row-bg: #eef7f1; }
+  .tr.diff-changed { --row-color: var(--warn); --row-bg: #fbf4e8; }
+  .tr.diff-deleted { --row-color: var(--danger); --row-bg: #fbeeee; }
+  .tr.diff-restored { --row-color: var(--accent); --row-bg: #eef0fb; }
+  .tr.diff-rehash { --row-color: #5f4b8b; --row-bg: #f3eff9; }
+  .tr.diff-new, .tr.diff-changed, .tr.diff-deleted, .tr.diff-restored, .tr.diff-rehash {
+    background: var(--row-bg); color: var(--row-color);
+    box-shadow: inset 3px 0 0 var(--row-color);
+  }
+  .tr.diff-new .cell.num, .tr.diff-changed .cell.num, .tr.diff-deleted .cell.num, .tr.diff-restored .cell.num, .tr.diff-rehash .cell.num,
+  .tr.diff-new .mono, .tr.diff-changed .mono, .tr.diff-deleted .mono, .tr.diff-restored .mono, .tr.diff-rehash .mono {
+    color: var(--row-color);
+  }
+  .tr.diff-new .status, .tr.diff-changed .status, .tr.diff-deleted .status, .tr.diff-restored .status, .tr.diff-rehash .status {
+    color: var(--row-color) !important;
+  }
+  .tr.diff-new .status .dot, .tr.diff-changed .status .dot, .tr.diff-deleted .status .dot, .tr.diff-restored .status .dot, .tr.diff-rehash .status .dot {
+    background: var(--row-color);
+  }
+  .tr.diff-new.selected, .tr.diff-changed.selected, .tr.diff-deleted.selected, .tr.diff-restored.selected, .tr.diff-rehash.selected {
+    background: var(--selected);
+  }
+
+  /* ---- 日志 ---- */
+  .log-strip {
+    height: 48px; flex: 0 0 48px;
+    border: 1px solid var(--line); border-radius: 8px;
+    background: #fbfbfe;
+    display: flex; align-items: center; gap: 10px;
+    padding: 0 12px;
+  }
+  .log-title { font-size: 13.5px; font-weight: 600; color: var(--text-2); }
+  .log-last { font-size: 12.5px; color: var(--muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .log-strip .btn { height: 24px; font-size: 12.5px; padding: 0 6px; color: var(--muted); }
+
+  /* ---- 页脚 ---- */
+  .footer {
+    height: 22px; flex: 0 0 22px;
+    border-top: 1px solid var(--line-soft);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; color: var(--muted); gap: 12px;
+  }
+  .footer .btn { height: 22px; font-size: 12.5px; padding: 0 4px; color: var(--text-2); }
+  .footer-actions { display: flex; align-items: center; gap: 10px; }
+
+  /* ---- 提示音 ---- */
+  .sound { margin-left: 6px; font-size: 12.5px; gap: 6px; color: var(--text-2); flex: 0 0 auto; }
+  .sound .box { width: 14px; height: 14px; }
+
+  /* ---- 进度条 ---- */
+  .progress-strip {
+    height: 36px; flex: 0 0 36px;
+    display: none; align-items: center; gap: 10px;
+    border: 1px solid var(--line); border-radius: 8px;
+    background: #fbfbfe; padding: 0 12px;
+  }
+  body.state-running .progress-strip { display: flex; }
+  .p-title { font-size: 13px; font-weight: 600; color: var(--text-2); white-space: nowrap; }
+  .p-bar { width: 240px; height: 4px; flex: 0 0 240px; background: #dfe3ee; border-radius: 2px; overflow: hidden; }
+  .p-bar i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
+  .p-count, .p-time { font-size: 12.5px; color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .p-time { color: var(--muted); margin-left: 0; }
+  .p-sound { margin-left: auto; margin-right: 2px; font-size: 12.5px; gap: 5px; }
+  .p-sound .box { width: 13px; height: 13px; }
+
+  /* ---- 库操作菜单 ---- */
+  .menu-wrap { position: relative; display: flex; align-items: center; }
+  .menu {
+    display: none; position: absolute; top: 30px; left: 0; width: 196px;
+    background: #fff; border: 1px solid var(--line); border-radius: 6px;
+    box-shadow: 0 10px 28px rgba(22,24,29,.14); padding: 4px; z-index: 30;
+  }
+  body.state-menu .menu { display: block; }
+  .menu-head { padding: 6px 10px 4px; font-size: 11.5px; color: var(--faint); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .menu-sub { margin-top: 2px; font-size: 11px; color: var(--muted); font-weight: 400; }
+  .menu-item {
+    height: 30px; padding: 0 10px; display: flex; align-items: center;
+    border-radius: 4px; font-size: 13.5px; color: var(--text-2); white-space: nowrap;
+  }
+  .menu-item:hover, .menu-item.focus { background: var(--accent-soft); color: var(--accent-ink); }
+  .menu-sep { height: 1px; background: var(--line-soft); margin: 4px 6px; }
+
+  /* ---- 运行态 ---- */
+  .run-note {
+    display: none; align-items: center; gap: 6px;
+    height: 24px; padding: 0 9px; border-radius: 4px;
+    background: var(--accent-soft); color: var(--accent-ink); font-size: 12.5px;
+  }
+  body.state-running .run-note { display: inline-flex; }
+  body.state-running .table-toolbar > .btn { display: none; }
+  body.state-running .tr[data-row="10"] { display: none; }
+  body.state-running .js-start { display: none; }
+  body.state-running .btn-stop { display: inline-flex; }
+  body.state-running .toolbar .select,
+  body.state-running .toolbar .btn:not(.btn-stop) { opacity: .45; pointer-events: none; }
+
+  .btn-stop { display: none; }
+
+  .js-log-run, .js-db-run, .js-dot-run { display: none; }
+  body.state-running .js-log-idle,
+  body.state-running .js-db-idle,
+  body.state-running .js-dot-idle { display: none; }
+  body.state-running .js-log-run { display: inline; }
+  body.state-running .js-db-run { display: inline; }
+  body.state-running .js-dot-run { display: inline-block; }
+
+  /* ---- 状态切换 ---- */
+  body.state-selected .table-toolbar { display: none; }
+  body.state-selected .selection-toolbar { display: flex; }
+</style>
+</head>
+<body class="state-normal">
+<div class="app">
+
+  <nav class="nav">
+    <div class="brand">
+      <div class="mark">文</div>
+      <div class="brand-text">
+        <div class="brand-name">文件工具箱</div>
+        <div class="brand-sub">v3 · Rust / Slint</div>
+      </div>
+    </div>
+    <div class="nav-scroll">
+      <div class="nav-cat">文件整理</div>
+      <div class="nav-item"><span class="num">01</span><span>文件分组</span></div>
+      <div class="nav-item"><span class="num">02</span><span>文件名添加路径</span></div>
+      <div class="nav-item"><span class="num">03</span><span>移动到根目录</span></div>
+      <div class="nav-item"><span class="num">04</span><span>删除空文件夹</span></div>
+      <div class="nav-item"><span class="num">05</span><span>实况图分组</span></div>
+      <div class="nav-item"><span class="num">06</span><span>序号重命名</span></div>
+      <div class="nav-item"><span class="num">07</span><span>文件名删除</span></div>
+      <div class="nav-cat">媒体处理</div>
+      <div class="nav-item"><span class="num">08</span><span>视频常用压制</span></div>
+      <div class="nav-item"><span class="num">09</span><span>视频合并</span></div>
+      <div class="nav-item"><span class="num">10</span><span>视频横竖屏</span></div>
+      <div class="nav-item"><span class="num">11</span><span>音轨提取</span></div>
+      <div class="nav-item"><span class="num">14</span><span>视频字幕清理</span></div>
+      <div class="nav-cat">图片</div>
+      <div class="nav-item"><span class="num">12</span><span>WebP 转 JPG</span></div>
+      <div class="nav-item"><span class="num">13</span><span>图片压缩</span></div>
+      <div class="nav-cat">文本</div>
+      <div class="nav-item"><span class="num">15</span><span>图片生成 MD</span></div>
+      <div class="nav-item"><span class="num">16</span><span>TXT 转图片</span></div>
+      <div class="nav-item"><span class="num">17</span><span>TXT 合并</span></div>
+      <div class="nav-item"><span class="num">18</span><span>TXT 重命名</span></div>
+      <div class="nav-cat">校验与备份</div>
+      <div class="nav-item"><span class="num">19</span><span>加密包分类</span></div>
+      <div class="nav-item"><span class="num">20</span><span>ReSoBackup 备份</span></div>
+      <div class="nav-item active"><span class="num">21</span><span>硬盘哈希扫描</span></div>
+      <div class="nav-item"><span class="num">22</span><span>Robocopy 极速复制</span></div>
+    </div>
+    <div class="nav-foot">
+      <div class="nav-status"><span class="dot"></span>本页无需 FFmpeg</div>
+      <div class="nav-actions"><span title="设置">⚙</span><span title="关于">?</span></div>
+    </div>
+  </nav>
+
+  <main class="main">
+    <div class="page-head">
+      <div>
+        <div class="page-title">21 硬盘哈希扫描</div>
+        <div class="page-sub">递归扫描目录，建立 SHA-256 索引；只读模式不改库。</div>
+      </div>
+      <div class="head-actions">
+        <div class="status"><span class="dot ok"></span><span class="caption">库已连接 · 只读</span></div>
+        <button class="btn btn-link">使用说明</button>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <div class="select path-select">D:\资料库<span class="chev">⌄</span></div>
+      <button class="btn btn-secondary">浏览</button>
+      <button class="btn btn-link">粘贴</button>
+      <button class="btn btn-ghost">管理目录</button>
+      <div class="grow"></div>
+      <div class="mode-wrap">
+        <div class="select mode-select"><span class="mode-dot"></span><span class="js-mode-normal">快速预检 · 只读</span><span class="js-mode-sample">库内抽查 · 只读</span><span class="chev">⌄</span></div>
+        <div class="mode-menu">
+          <div class="mode-group"><span class="mode-dot"></span>检查 · 只读</div>
+          <div class="mode-item active"><span class="mode-dot"></span>快速预检<span class="mode-desc">大小 + 时间</span><span class="mode-check">✓</span></div>
+          <div class="mode-item"><span class="mode-dot"></span>完整校验<span class="mode-desc">算 SHA-256</span></div>
+          <div class="mode-item"><span class="mode-dot"></span>库内抽查<span class="mode-desc">只查已有哈希</span></div>
+          <div class="mode-sep"></div>
+          <div class="mode-group"><span class="mode-dot build"></span>建档 · 写库</div>
+          <div class="mode-item"><span class="mode-dot build"></span>快速建档<span class="mode-tag">写库</span></div>
+          <div class="mode-item"><span class="mode-dot build"></span>完整建档<span class="mode-tag">写库</span></div>
+        </div>
+      </div>
+      <button class="icon-btn" title="模式说明">?</button>
+      <button class="btn btn-primary js-start">开始扫描</button>
+      <button class="btn btn-danger btn-stop">停止</button>
+    </div>
+
+    <div class="progress-strip">
+      <span class="mode-dot"></span>
+      <span class="p-title">正在扫描 · 完整校验</span>
+      <div class="p-bar"><i style="width:42%"></i></div>
+      <span class="p-count">176,077 / 419,232（42%）</span>
+      <label class="check sound p-sound"><span class="box checked"></span>扫描完成后提示音</label>
+      <span class="p-time">01:48 · 预计 02:33</span>
+    </div>
+
+    <div class="status-line">
+      <span class="dot ok js-dot-idle"></span>
+      <span class="dot run js-dot-run"></span>
+      <span class="db-summary js-db-idle">filehash.db · 419,232 条</span>
+      <span class="db-summary js-db-run">filehash.db · 扫描中 · 已处理 176,077</span>
+      <div class="menu-wrap">
+        <button class="btn btn-link">库操作 ▾</button>
+        <div class="menu">
+          <div class="menu-head">D:\资料库\filehash.db<div class="menu-sub">419,232 条 · 已登记 419,000</div></div>
+          <div class="menu-item">查看结果</div>
+          <div class="menu-item focus">补全哈希</div>
+          <div class="menu-item">合并数据库</div>
+          <div class="menu-item">用上级库</div>
+        </div>
+      </div>
+      <span class="sample-inline">抽检 <span class="stepper"><span class="step">−</span><span class="num-inline">20</span><span class="step">+</span></span> %</span>
+      <div class="grow"></div>
+      <div class="search-field"><span class="ph">搜索路径 / SHA256…</span><button class="search-btn" title="搜索"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="M16.5 16.5 21 21"></path></svg></button></div>
+      <div class="select kind-select">路径<span class="chev">⌄</span></div>
+      <label class="check"><span class="box"></span>含缺失</label>
+    </div>
+
+    <div class="table-card">
+      <div class="table-toolbar">
+        <div class="ftab active">全部 <b>419,232</b></div>
+        <div class="ftab">新增 <b>128</b></div>
+        <div class="ftab">更新 <b>32</b></div>
+        <div class="ftab">删除 <b>5</b></div>
+        <div class="ftab">已计算 <b>419,000</b></div>
+        <div class="ftab">未计算 <b>232</b></div>
+        <div class="grow"></div>
+        <div class="run-note"><span class="dot run"></span>扫描中 · 结果为上次扫描</div>
+        <button class="btn btn-secondary">导出 CSV</button>
+      </div>
+
+      <div class="selection-toolbar">
+        <span class="sel-count">已选 <b>2</b> 项（跨 1 页）</span>
+        <button class="btn btn-link link">全选本页</button>
+        <button class="btn btn-link link">全选全部</button>
+        <button class="btn btn-link link">清空</button>
+        <div class="grow"></div>
+        <button class="btn btn-primary">写入数据库（2）</button>
+        <button class="icon-btn" title="勾选要删除的差异，写回后记录镜像关系">?</button>
+      </div>
+
+      <div class="th">
+        <div><span class="box"></span></div>
+        <div>相对路径</div>
+        <div style="text-align:right">大小</div>
+        <div>修改时间</div>
+        <div>上次校验</div>
+        <div>SHA256</div>
+        <div>状态</div>
+      </div>
+
+      <div class="rows">
+        <div class="tr diff-new" data-row="1">
+          <div class="check-cell"><span class="box" data-check></span></div>
+          <div class="cell">2024\项目\预算\2024 年度预算.xlsx</div>
+          <div class="cell num" style="text-align:right">2.4 MB</div>
+          <div class="cell num">2025-03-14 10:22</div>
+          <div class="cell num">3 天前</div>
+          <div class="cell mono">a1b2c3d4…</div>
+          <div><span class="status" style="color:var(--success)"><span class="dot ok"></span>新增</span></div>
+        </div>
+        <div class="tr hover" data-row="2">
+          <div class="check-cell"><span class="box" data-check></span></div>
+          <div class="cell">2025\照片\IMG_0421.JPG</div>
+          <div class="cell num" style="text-align:right">3.1 MB</div>
+          <div class="cell num">2025-08-02 18:41</div>
+          <div class="cell num">昨天</div>
+          <div class="cell mono">7f2a9c31…</div>
+          <div><span class="status dot idle-text"><span class="dot idle"></span>未变</span></div>
+        </div>
+        <div class="tr diff-changed" data-row="3">
+          <div class="check-cell"><span class="box" data-check></span></div>
+          <div class="cell">2025\视频\2025 年会.mp4</div>
+          <div class="cell num" style="text-align:right">5.8 GB</div>
+          <div class="cell num">2026-01-12 09:03</div>
+          <div class="cell num">2 天前</div>
+          <div class="cell mono">e91f0a2c…</div>
+          <div><span class="status" style="color:var(--warn)"><span class="dot warn"></span>变更 · 大小 +2.25 MB</span></div>
+        </div>
+        <div class="tr" data-row="4">
+          <div class="check-cell"><span class="box" data-check></span></div>
+          <div class="cell">2026\文档\会议纪要.docx</div>
+          <div class="cell num" style="text-align:right">48 KB</div>
+          <div class="cell num">2026-03-08 14:20</div>
+          <div class="cell num">5 天前</div>
+          <div class="cell mono">0c4d8e11…</div>
+          <div><span class="status dot idle-text"><span class="dot idle"></span>未变</span></div>
+        </div>
+        <div class="tr diff-deleted" data-row="5">
+          <div class="check-cell"><span class="box" data-check></span></div>
+          <div class="cell">备份\旧照片\DSC_0032.JPG</div>
+          <div class="cell num" style="text-align:right">4.2 MB</div>
+          <div class="cell num">2024-11-20 11:07</div>
+          <div class="cell num">3 天前</div>
+          <div class="cell mono">55aa90fe…</div>
+          <div><span class="status" style="color:var(--danger)"><span class="dot bad"></span>删除</span></div>
+        </div>
+        <div class="tr diff-changed" data-row="6">
+          <div class="check-cell"><span class="box" data-check></span></div>
+          <div class="cell">代码\fileTools\README.md</div>
+          <div class="cell num" style="text-align:right">76 KB</div>
+          <div class="cell num">2026-11-26 21:44</div>
+          <div class="cell num">今天</div>
+          <div class="cell mono">9b3c2210…</div>
+          <div><span class="status" style="color:var(--warn)"><span class="dot warn"></span>变更 · 时间 +1 天</span></div>
+        </div>
+        <div class="tr diff-restored" data-row="7">
+          <div class="check-cell"><span class="box" data-check></span></div>
+          <div class="cell">音频\录音_2026-09-18.m4a</div>
+          <div class="cell num" style="text-align:right">12.8 MB</div>
+          <div class="cell num">2025-09-18 20:12</div>
+          <div class="cell num">1 天前</div>
+          <div class="cell mono">31fe77a0…</div>
+          <div><span class="status" style="color:var(--warn)"><span class="dot warn"></span>恢复</span></div>
+        </div>
+        <div class="tr" data-row="8">
+          <div class="check-cell"><span class="box" data-check></span></div>
+          <div class="cell">设计\海报 final.psd</div>
+          <div class="cell num" style="text-align:right">148 MB</div>
+          <div class="cell num">2026-02-11 16:55</div>
+          <div class="cell num">4 天前</div>
+          <div class="cell mono">cd19b3e2…</div>
+          <div><span class="status dot idle-text"><span class="dot idle"></span>未变</span></div>
+        </div>
+        <div class="tr diff-rehash" data-row="9">
+          <div class="check-cell"><span class="box" data-check></span></div>
+          <div class="cell">下载\安装包.exe</div>
+          <div class="cell num" style="text-align:right">64 MB</div>
+          <div class="cell num">2026-10-01 08:30</div>
+          <div class="cell num">6 天前</div>
+          <div class="cell mono">77e0a1c9…</div>
+          <div><span class="status" style="color:var(--warn)"><span class="dot warn"></span>补哈希</span></div>
+        </div>
+        <div class="tr" data-row="10">
+          <div class="check-cell"><span class="box" data-check></span></div>
+          <div class="cell">资料\电子书\Rust 程序设计.pdf</div>
+          <div class="cell num" style="text-align:right">24 MB</div>
+          <div class="cell num">2026-05-19 10:06</div>
+          <div class="cell num">2 天前</div>
+          <div class="cell mono">6c2f8b0d…</div>
+          <div><span class="status dot idle-text"><span class="dot idle"></span>未变</span></div>
+        </div>
+      </div>
+
+      <div class="pager">
+        <span>共 419,232 条 · 1–500 · <span class="js-selected-count">已选 0 项</span></span>
+        <div class="pager-btns">
+          <span class="pg-btn">‹</span>
+          <span class="pg-label">第 1 / 839 页</span>
+          <span class="pg-btn">›</span>
+          <span style="margin-left:10px;color:var(--text-2)">每页 500</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="log-strip">
+      <span class="log-title">运行日志</span>
+      <span class="log-last js-log-idle">最近：完成：文件 419,232｜失败 0</span>
+      <span class="log-last js-log-run">扫描中：已处理 176,077 个文件，失败 0</span>
+      <div class="grow"></div>
+      <button class="btn btn-ghost">展开</button>
+      <button class="btn btn-ghost">复制</button>
+      <button class="btn btn-ghost">清空</button>
+    </div>
+
+    <div class="footer">
+      <div>只读扫描不修改文件；写回前二次确认。</div>
+    </div>
+  </main>
+</div>
+
+<script>
+  (function () {
+    var allowed = ['normal', 'selected', 'running', 'menu', 'sample', 'modes'];
+    var state = location.hash ? location.hash.slice(1) : 'normal';
+    if (allowed.indexOf(state) < 0) state = 'normal';
+    document.body.classList.remove('state-normal', 'state-selected', 'state-running', 'state-menu', 'state-sample', 'state-modes');
+    document.body.classList.add('state-' + state);
+    if (state === 'selected') {
+      document.querySelectorAll('[data-row="1"] [data-check], [data-row="3"] [data-check]').forEach(function (el) {
+        el.classList.add('checked');
+      });
+      var row = document.querySelector('[data-row="3"]');
+      if (row) row.classList.add('selected');
+      var count = document.querySelector('.js-selected-count');
+      if (count) count.textContent = '已选 2 项';
+    }
+  })();
+</script>
+</body>
+</html>

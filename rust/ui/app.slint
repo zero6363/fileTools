@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { NavEntry, LogLine, RenameRow, MergeRow, VideoItem, ImageItem, HashRow, HashRoot, HashMirrorRow, HashDupRow, PathDropBridge } from "models.slint";
+import { NavEntry, LogLine, RenameRow, MergeRow, VideoItem, ImageItem, HashRow, HashRoot, HashMirrorRow, HashDupRow, HashHistoryRow, PathDropBridge } from "models.slint";
 import { Sidebar } from "components/sidebar.slint";
 import { GroupingPage } from "pages/grouping.slint";
 import { PathRenamePage } from "pages/path-rename.slint";
@@ -12,6 +12,9 @@ import { VideoMergePage } from "pages/video-merge.slint";
 import { ImageCompressPage } from "pages/image-compress-page.slint";
 import { ResoBackupPage } from "pages/resobackup.slint";
 import { HashScanPage } from "pages/hash-scan-page.slint";
+import { HashRootDialog } from "components/hash-root-dialog.slint";
+import { HashDupDialog } from "components/hash-dup-dialog.slint";
+import { HashHistoryDialog } from "components/hash-history-dialog.slint";
 import { AppDialog } from "components/app-dialog.slint";
 import { FolderDrop, FileDrop } from "components/folder-drop.slint";
 export { FolderDrop, FileDrop, PathDropBridge }
@@ -37,8 +40,11 @@ export component AppWindow inherits Window {
     in-out property <bool> dialog-show-cancel: false;
     in-out property <string> dialog-primary-label: "知道了";
     in-out property <string> dialog-cancel-label: "取消";
+    in-out property <bool> dialog-show-tertiary: false;
+    in-out property <string> dialog-tertiary-label: "更多";
     callback dialog-primary();
     callback dialog-secondary();
+    callback dialog-tertiary();
 
     in-out property <string> group-source: "";
     in-out property <bool> group-recursive: false;
@@ -173,17 +179,31 @@ export component AppWindow inherits Window {
     // ⑳ 硬盘哈希扫描
     in-out property <[HashRow]> hash-rows: [];
     in-out property <[HashRoot]> hash-roots: [];
+    /// 扫描根目录可编辑下拉的候选 = 管理扫描目录列表
+    in-out property <[string]> hash-root-options: [];
     in-out property <string> hash-search: "";
+    in-out property <int> hash-search-kind: 0;
     in-out property <bool> hash-include-missing: true;
     in-out property <int> hash-filter: 0;
+    in-out property <int> hash-all-count: 0;
+    in-out property <int> hash-new-count: 0;
+    in-out property <int> hash-changed-count: 0;
+    in-out property <int> hash-missing-count: 0;
+    in-out property <int> hash-computed-count: 0;
+    in-out property <int> hash-uncomputed-count: 0;
+    in-out property <bool> hash-has-pending: false;
+    in-out property <bool> hash-rows-writable: false;
     in-out property <int> hash-total: 0;
     in-out property <int> hash-page: 1;
     in-out property <int> hash-pages: 1;
     in-out property <string> hash-range-text: "共 0 条";
     in-out property <string> hash-db-info: "尚无数据库";
     in-out property <string> hash-scan-summary: "";
+    in-out property <bool> hash-done-sound: false;
+    in-out property <string> hash-list-summary: "";
     in-out property <string> hash-root-config: "";
     in-out property <bool> hash-manage-open: false;
+    in-out property <bool> hash-manage-menu-two: false;
     in-out property <int> hash-manage-selected: -1;
     in-out property <bool> hash-mirror-open: false;
     in-out property <string> hash-mirror-left: "";
@@ -198,6 +218,9 @@ export component AppWindow inherits Window {
     in-out property <string> hash-dup-root: "";
     in-out property <string> hash-dup-summary: "";
     in-out property <[HashDupRow]> hash-dup-rows: [];
+    in-out property <bool> hash-history-open: false;
+    in-out property <[HashHistoryRow]> hash-history-rows: [];
+    in-out property <string> hash-history-summary: "";
     /// 所有页面日志默认折叠；由 apply_tool_defaults 在切页时重置。
     in-out property <bool> tool-log-expanded: false;
 
@@ -252,10 +275,9 @@ export component AppWindow inherits Window {
     callback rs-browse-restore-output();
     callback rs-start-backup();
     callback rs-start-restore();
+    callback hash-source-edited();
     callback hash-browse-source();
     callback hash-paste-source();
-    callback hash-browse-db();
-    callback hash-paste-db();
     callback hash-open-manage();
     callback hash-start();
     callback hash-stop();
@@ -264,6 +286,7 @@ export component AppWindow inherits Window {
     callback hash-merge();
     callback hash-parent();
     callback hash-search-run();
+    callback hash-search-kind-set(int);
     callback hash-include-missing-changed(bool);
     callback hash-export();
     callback hash-page-prev();
@@ -279,6 +302,9 @@ export component AppWindow inherits Window {
     callback hash-root-refresh();
     callback hash-root-set-current();
     callback hash-root-select-all(bool);
+    callback hash-root-select(int, bool, bool);
+    callback hash-root-context(int);
+    callback hash-root-check(int, bool);
     callback hash-root-check-duplicates();
     callback hash-root-check-mirror();
     callback hash-root-scan-history();
@@ -292,6 +318,7 @@ export component AppWindow inherits Window {
     callback hash-dup-close();
     callback hash-dup-copy(int);
     callback hash-dup-reveal(int);
+    callback hash-history-close();
     callback hash-select-page();
     callback hash-select-all();
     callback hash-select-none();
@@ -429,57 +456,57 @@ export component AppWindow inherits Window {
     ];
 
     property <[string]> titles: [
-        "文件分组",
-        "文件名添加路径",
-        "移动到根目录",
-        "删除空文件夹",
-        "实况图分组",
+        "01 文件分组",
+        "02 文件名添加路径",
+        "03 移动到根目录",
+        "04 删除空文件夹",
+        "05 实况图分组",
         "序号重命名",
-        "文件名处理",
-        "视频常用压制",
-        "视频合并",
-        "视频横竖屏识别",
-        "音轨提取",
-        "视频字幕清理",
-        "WebP 转 JPG",
-        "图片压缩",
-        "图片生成 MD",
-        "TXT 转图片",
-        "TXT 合并",
-        "TXT 重命名",
-        "加密包分类",
-        "ReSoBackup 备份",
-        "硬盘哈希扫描",
-        "Robocopy 极速复制",
+        "06 文件名处理",
+        "08 视频常用压制",
+        "09 视频合并",
+        "10 视频横竖屏识别",
+        "11 音轨提取",
+        "14 视频字幕清理",
+        "12 WebP 转 JPG",
+        "13 图片压缩",
+        "15 图片生成 MD",
+        "16 TXT 转图片",
+        "17 TXT 合并",
+        "18 TXT 重命名",
+        "19 加密包分类",
+        "20 ReSoBackup 备份",
+        "21 硬盘哈希扫描",
+        "22 Robocopy 极速复制",
     ];
 
     property <[string]> descriptions: [
-        "按数量或修改月份把文件分到子文件夹，原文件不覆盖、不丢失。",
-        "把完整路径写进文件名，便于检索与回溯。",
-        "将子文件夹里的文件统一上移到根目录。",
-        "递归清理空目录，保留用户选择的根目录本身。",
-        "识别 JPEG 内嵌视频，分流实况图与静态图，可提取 mp4。",
-        "按自然顺序批量加序号，可全部改序号或前加序号。",
-        "序号重命名 / 添加 / 替换 / 删除四种模式，默认只改主文件名。",
-        "FFmpeg 批量压制，支持极速转封装 / 640p / 高清 / 自定义。",
-        "同参数视频无损拼接，自动按编码参数分组。",
-        "只读容器头识别横竖屏，分别移入「横屏」「竖屏」。",
-        "音轨原样提取（-c:a copy），按编码自动选容器。",
-        "清理字幕与视频的配对残留：无视频字幕移到各自文件夹的 novideo，反向移无字幕视频到各自文件夹的 nosrt。",
-        "WebP 批量转 JPG，动图转 GIF；输出留空按图片所在目录。",
-        "把图片拖入列表，文件夹自动遍历；参数在「操作选项」，动图自动识别并跳过。",
-        "把目录中的图片整理成 Markdown，图片复制到 appdata/Image。",
-        "把 TXT 批量渲染为自动宽度的 PNG 长图（短句收窄、长句加宽、中文自动换行）。",
-        "多个文本按相对路径自然排序合并，带来源头与分隔线。",
-        "用每个 TXT 第一行作为文件名，自动清理非法字符。",
-        "识别 zip/7z/rar 是否加密，把加密包移入目标文件夹。",
-        "Reed-Solomon 分片备份 / 恢复，可选 AES-256-GCM 加密。",
-        "文件哈希库建档 / 预检 / 校验（SQLite，与 Python 版同库结构）。",
-        "封装系统 Robocopy，多线程、断点续传、限定重试。",
+        "按数量或修改月份分到子文件夹，原文件不覆盖。",
+        "把目录层级写进文件名，便于检索回溯。",
+        "把子文件夹里的文件统一上移到根目录。",
+        "递归清理空目录，保留所选根目录。",
+        "分流实况图与静态图，可提取内嵌 mp4。",
+        "按自然顺序批量加序号。",
+        "序号重命名、添加、替换、删除四种模式。",
+        "FFmpeg 批量压制，支持转封装与自定义。",
+        "同参数视频无损拼接，自动按硬参数分组。",
+        "按容器头识别横竖屏，分别移入对应目录。",
+        "原样提取音轨，按编码自动选择容器。",
+        "清理字幕与视频的配对残留，支持反向处理。",
+        "WebP 批量转 JPG，动图转 GIF。",
+        "拖入图片批量压缩，参数在「操作选项」。",
+        "把目录图片整理成 Markdown。",
+        "把 TXT 渲染为自动宽度的 PNG 长图。",
+        "按相对路径自然排序合并多个文本。",
+        "用每个 TXT 第一行作为文件名。",
+        "识别 zip/7z/rar 加密包并移动到目标目录。",
+        "Reed-Solomon 分片备份与恢复。",
+        "文件哈希库建档、预检与校验。",
+        "封装系统 Robocopy，多线程与断点续传。",
     ];
 
     property <[string]> tool-tips: [
-        "识别安卓实况图（JPEG 内嵌视频）：静态图可移入 StaticPhotos，实况图可移入 LivePhotos，并提取内嵌 mp4。只处理当前层。",
+        "静态图移入 StaticPhotos，实况图移入 LivePhotos，并提取内嵌 mp4；只处理当前层。",
         "按自然顺序生成序号：可全部改成 001、002，也可在原文件名前加序号；执行前会先列出预览并确认。",
         "四模式：序号重命名、添加文字（可指定第几位插入）、替换文字（留空即删除）、删除文字（1 起、可从末尾数）。默认只改主文件名。",
         "把视频拖到下方「待处理视频」列表（只收 mp4/mkv/ts/flv 等视频，非视频自动忽略），也可以填视频目录。极速转封装只换容器不重编码；640p 最长边压到 640；高清固定 CRF 18；自定义用填写的质量。勾选硬烧字幕会烧入内嵌文字轨（优先中文）或同名外挂字幕；杜比视界源用 libx265 时写回 DV 元数据。成功后源文件归档到 success/，失败归档 error/，成品比源大则进 oversize/。",
@@ -491,7 +518,7 @@ export component AppWindow inherits Window {
         "把图片或文件夹拖进列表；文件夹自动遍历子文件夹。保存路径、质量、编码器、失败收集等都在「操作选项」里设置。",
         "图片复制到 <输出文件夹>/appdata/Image，生成 <源目录名>.md；已有 md 时只追加新增图片，保留手写内容。",
         "每行字数到上限时优先在标点处断开；超长句再按像素宽度兜底折行；短句自动收窄、长句自动加宽（480–4096px）；空行保留；默认字体 C:/Windows/Fonts/simhei.ttf。",
-        "按相对路径自然排序；每块带「===== 文件：… 路径：… =====」来源头，块间 50 个等号；输出名 <首个文件名>_合并结果<suffix>。",
+        "每块带来源头，块间 50 个等号；输出名 <首个文件名>_合并结果<suffix>。",
         "只处理当前层 .txt；首行为空跳过；非法字符直接去掉，重名加 _1/_2。",
         "zip 读标志位；7z 读 next header；rar 只做保守判断，判不了会列出来。只移动加密包，绝不覆盖。",
         "备份：输入文件填要备份的文件，输出目录填分片存放位置；恢复：输入文件填 .rsmeta 或 .rs.NNN，密码填备份时的密码。与 Go/Python 版格式逐字节兼容。",
@@ -900,13 +927,24 @@ export component AppWindow inherits Window {
                 height: parent.height;
 
                 source-text <=> root.tool-source;
+                root-options: root.hash-root-options;
                 db-text <=> root.tool-output;
                 mode-index <=> root.tool-select;
-                sample-count <=> root.tool-number;
-                recursive <=> root.tool-check1;
+                sample-percent <=> root.tool-number;
+                done-sound <=> root.hash-done-sound;
                 search-text <=> root.hash-search;
+                search-kind-index <=> root.hash-search-kind;
                 include-missing <=> root.hash-include-missing;
                 filter-index <=> root.hash-filter;
+                all-count: root.hash-all-count;
+                new-count: root.hash-new-count;
+                changed-count: root.hash-changed-count;
+                missing-count: root.hash-missing-count;
+                computed-count: root.hash-computed-count;
+                uncomputed-count: root.hash-uncomputed-count;
+                has-pending: root.hash-has-pending;
+                rows-writable: root.hash-rows-writable;
+                list-summary: root.hash-list-summary;
                 rows: root.hash-rows;
                 total: root.hash-total;
                 page: root.hash-page;
@@ -920,10 +958,6 @@ export component AppWindow inherits Window {
                 logs <=> root.tool-logs;
                 status-note <=> root.tool-status;
                 log-expanded <=> root.tool-log-expanded;
-                roots: root.hash-roots;
-                root-config: root.hash-root-config;
-                manage-open: root.hash-manage-open;
-                manage-selected <=> root.hash-manage-selected;
                 mirror-open: root.hash-mirror-open;
                 mirror-left: root.hash-mirror-left;
                 mirror-right: root.hash-mirror-right;
@@ -937,11 +971,13 @@ export component AppWindow inherits Window {
                 dup-root: root.hash-dup-root;
                 dup-summary: root.hash-dup-summary;
                 dup-rows: root.hash-dup-rows;
+                history-open: root.hash-history-open;
+                history-rows: root.hash-history-rows;
+                history-summary: root.hash-history-summary;
 
+                source-edited => { root.hash-source-edited(); }
                 browse-source => { root.hash-browse-source(); }
                 paste-source => { root.hash-paste-source(); }
-                browse-db => { root.hash-browse-db(); }
-                paste-db => { root.hash-paste-db(); }
                 open-manage => { root.hash-open-manage(); }
                 start => { root.hash-start(); }
                 stop => { root.hash-stop(); }
@@ -950,6 +986,7 @@ export component AppWindow inherits Window {
                 merge-db => { root.hash-merge(); }
                 parent-db => { root.hash-parent(); }
                 search => { root.hash-search-run(); }
+                search-kind-set(index) => { root.hash-search-kind-set(index); }
                 include-missing-changed(value) => { root.hash-include-missing-changed(value); }
                 export-csv => { root.hash-export(); }
                 page-prev => { root.hash-page-prev(); }
@@ -961,17 +998,6 @@ export component AppWindow inherits Window {
                 reveal(index) => { root.hash-reveal(index); }
                 log-clear => { root.logs-clear(); }
                 log-copy => { root.logs-copy(); }
-                root-add => { root.hash-root-add(); }
-                root-remove => { root.hash-root-remove(); }
-                root-toggle => { root.hash-root-toggle(); }
-                root-refresh => { root.hash-root-refresh(); }
-                root-set-current => { root.hash-root-set-current(); }
-                root-select-all(checked) => { root.hash-root-select-all(checked); }
-                root-check-duplicates => { root.hash-root-check-duplicates(); }
-                root-check-mirror => { root.hash-root-check-mirror(); }
-                root-scan-history => { root.hash-root-scan-history(); }
-                root-open-folder => { root.hash-root-open-folder(); }
-                root-close => { root.hash-root-close(); }
                 mirror-close => { root.hash-mirror-close(); }
                 mirror-set-mode(mode) => { root.hash-mirror-set-mode(mode); }
                 mirror-set-filter(filter) => { root.hash-mirror-set-filter(filter); }
@@ -980,6 +1006,7 @@ export component AppWindow inherits Window {
                 dup-close => { root.hash-dup-close(); }
                 dup-copy(index) => { root.hash-dup-copy(index); }
                 dup-reveal(index) => { root.hash-dup-reveal(index); }
+                history-close => { root.hash-history-close(); }
                 select-page => { root.hash-select-page(); }
                 select-all => { root.hash-select-all(); }
                 select-none => { root.hash-select-none(); }
@@ -1212,6 +1239,45 @@ export component AppWindow inherits Window {
         }
     }
 
+    HashRootDialog {
+        open: root.hash-manage-open;
+        roots: root.hash-roots;
+        config-path: root.hash-root-config;
+        menu-two: root.hash-manage-menu-two;
+        selected-index <=> root.hash-manage-selected;
+        add-root => { root.hash-root-add(); }
+        remove-root => { root.hash-root-remove(); }
+        toggle-root => { root.hash-root-toggle(); }
+        refresh => { root.hash-root-refresh(); }
+        set-current => { root.hash-root-set-current(); }
+        select-all(checked) => { root.hash-root-select-all(checked); }
+        select-row(index, ctrl, shift) => { root.hash-root-select(index, ctrl, shift); }
+        context-menu(index) => { root.hash-root-context(index); }
+        check-row(index, checked) => { root.hash-root-check(index, checked); }
+        check-duplicates => { root.hash-root-check-duplicates(); }
+        check-mirror => { root.hash-root-check-mirror(); }
+        scan-history => { root.hash-root-scan-history(); }
+        open-folder => { root.hash-root-open-folder(); }
+        close => { root.hash-root-close(); }
+    }
+
+    HashDupDialog {
+        open: root.hash-dup-open;
+        root-path: root.hash-dup-root;
+        summary-text: root.hash-dup-summary;
+        rows: root.hash-dup-rows;
+        close => { root.hash-dup-close(); }
+        copy-path(index) => { root.hash-dup-copy(index); }
+        reveal(index) => { root.hash-dup-reveal(index); }
+    }
+
+    HashHistoryDialog {
+        open: root.hash-history-open;
+        rows: root.hash-history-rows;
+        summary-text: root.hash-history-summary;
+        close => { root.hash-history-close(); }
+    }
+
     AppDialog {
         opened: root.dialog-open;
         title: root.dialog-title;
@@ -1220,11 +1286,16 @@ export component AppWindow inherits Window {
         show-cancel: root.dialog-show-cancel;
         primary-label: root.dialog-primary-label;
         cancel-label: root.dialog-cancel-label;
+        show-tertiary: root.dialog-show-tertiary;
+        tertiary-label: root.dialog-tertiary-label;
         primary => {
             root.dialog-primary();
         }
         secondary => {
             root.dialog-secondary();
+        }
+        tertiary => {
+            root.dialog-tertiary();
         }
     }
 }

@@ -201,11 +201,38 @@ def page_hashscan(args):
     from toolbox import tab_hashscan
 
     db = args.out or os.path.join(args.src, "filehash.db")
+    # 与 Rust --select 对齐：0 快速建档 / 1 快速预检 / 2 完整建档 / 3 完整检查 / 4 随机抽查
+    modes = {
+        0: tab_hashscan.MODE_QUICK,
+        1: tab_hashscan.MODE_PRECHECK,
+        2: tab_hashscan.MODE_FULL,
+        3: tab_hashscan.MODE_VERIFY,
+        4: tab_hashscan.MODE_SAMPLE,
+    }
+    mode = modes.get(args.select, tab_hashscan.MODE_FULL)
     scanner = tab_hashscan.Scanner(
-        args.src, db, "", tab_hashscan.MODE_FULL, None, None
+        args.src, db, "", mode, None, None,
+        sample_pct=args.number or tab_hashscan.DEFAULT_SAMPLE_PCT,
     )
     stats = scanner.run() or {}
-    return "files=%s hashed=%s" % (stats.get("hashed"), stats.get("bytes"))
+    # 界面在扫描结束后会补一条 scan_history；CLI 这里复用同一个业务函数，
+    # 让两版数据库具备可比性（否则 Python 侧永远少一条历史记录）。
+    if mode in tab_hashscan.WRITABLE_MODES:
+        total = int(scanner.ui.get("total") or 0)
+        tab_hashscan.record_history(
+            db, "scan", "done",
+            total=total, processed=total,
+            added=stats.get("new", 0),
+            updated=(stats.get("changed", 0) + stats.get("restored", 0)
+                     + stats.get("filled", 0)),
+            removed=stats.get("removed", 0),
+            failed=stats.get("errors", 0),
+            detail=tab_hashscan.MODE_NAMES.get(mode, mode),
+            started_at=scanner.started_at,
+        )
+    return "files=%s new=%s same=%s nohash=%s" % (
+        scanner.ui.get("total"), stats.get("new"), stats.get("same"),
+        stats.get("nohash"))
 
 
 PAGES = {

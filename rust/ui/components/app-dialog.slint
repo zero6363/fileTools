@@ -9,9 +9,12 @@ export component AppDialog inherits Rectangle {
     in property <bool> show-cancel: false;
     in property <string> primary-label: "知道了";
     in property <string> cancel-label: "取消";
+    in property <bool> show-tertiary: false;
+    in property <string> tertiary-label: "更多";
 
     callback primary();
     callback secondary();
+    callback tertiary();
 
     // 弹窗打开时把焦点交给键盘作用域；用 changed 而非绑定，避免反复抢焦点。
     changed opened => {
@@ -55,8 +58,8 @@ export component AppDialog inherits Rectangle {
         }
 
         card := Rectangle {
-            width: min(640px, parent.width - 48px);
-            height: min(540px, max(220px, msg.height + 196px));
+            width: min(720px, parent.width - 48px);
+            height: min(680px, max(220px, msg.height + 196px));
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: Theme.radius-modal + 4px;
@@ -126,7 +129,7 @@ export component AppDialog inherits Rectangle {
 
                 msg := Text {
                     width: 100%;
-                    height: min(280px, self.preferred-height);
+                    height: min(400px, self.preferred-height);
                     text: root.message;
                     font-size: Theme.font-body;
                     color: Theme.text-2;
@@ -144,6 +147,14 @@ export component AppDialog inherits Rectangle {
                     height: 40px;
                     spacing: 10px;
                     alignment: end;
+
+                    if root.show-tertiary : AppButton {
+                        label: root.tertiary-label;
+                        kind: ButtonKind.secondary;
+                        clicked => {
+                            root.tertiary();
+                        }
+                    }
 
                     if root.show-cancel : AppButton {
                         label: root.cancel-label;

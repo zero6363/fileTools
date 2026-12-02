@@ -69,13 +69,13 @@ export component ImageCompressPage inherits Rectangle {
         spacing: 0;
 
         PageHeader {
-            title: "图片压缩";
+            title: "13 图片压缩";
             description: "把图片或文件夹拖进列表；文件夹会自动遍历子文件夹。";
         }
 
         Text {
             height: 30px;
-            text: "支持 jpg / jpeg / png / webp / bmp / tif / tiff；动图（WebP、TIFF 等）会自动识别并跳过。参数在「操作选项」里设置。";
+            text: "支持 jpg / png / webp / bmp / tif；动图自动跳过，参数在「操作选项」设置。";
             font-size: 14.5px;
             color: Theme.muted;
             vertical-alignment: center;
@@ -119,6 +119,7 @@ export component ImageCompressPage inherits Rectangle {
 
         ImagePendingList {
             vertical-stretch: 1;
+            max-height: 520px;
             items: root.items;
             summary: root.summary;
             loading: root.loading;

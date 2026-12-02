@@ -4,12 +4,43 @@ import { Checkbox } from "./checkbox.slint";
 import { AppButton, ButtonKind } from "./app-button.slint";
 import { ScrollView } from "std-widgets.slint";
 
+/// 管理列表的右键菜单项：悬停高亮，点击后由外层关闭菜单再执行动作。
+component RootMenuEntry inherits Rectangle {
+    in property <string> label: "";
+    callback clicked();
+
+    height: 30px;
+    background: touch.has-hover ? Theme.hover : transparent;
+
+    touch := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.label;
+        font-size: 13.5px;
+        color: Theme.text-2;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
 /// ⑳ 管理扫描目录：与 Python 版对应的目录 / 数据库 / 记录 / 最后扫描 / 模式 / 状态列表。
 export component HashRootDialog inherits Rectangle {
     in property <bool> open: false;
     in property <[HashRoot]> roots: [];
     in property <string> config-path: "";
+    in property <bool> menu-two: false;
     in-out property <int> selected-index: -1;
+    in-out property <bool> menu-open: false;
+    in-out property <length> menu-x: 0px;
+    in-out property <length> menu-y: 0px;
+    in-out property <int> menu-index: -1;
 
     callback add-root();
     callback remove-root();
@@ -17,6 +48,9 @@ export component HashRootDialog inherits Rectangle {
     callback refresh();
     callback set-current();
     callback select-all(bool);
+    callback select-row(int, bool, bool);
+    callback context-menu(int);
+    callback check-row(int, bool);
     callback check-duplicates();
     callback check-mirror();
     callback scan-history();
@@ -26,6 +60,12 @@ export component HashRootDialog inherits Rectangle {
     visible: root.open;
     background: #00000066;
     z: 100;
+
+    changed open => {
+        if (!root.open) {
+            root.menu-open = false;
+        }
+    }
 
     TouchArea {
         width: parent.width;
@@ -73,12 +113,12 @@ export component HashRootDialog inherits Rectangle {
             }
 
             Text {
-                height: 20px;
-                text: "配置：\{root.config-path}　（目录可多选）";
+                height: 40px;
+                text: "配置：\{root.config-path}　点最左列的勾选框 / Ctrl / Shift 多选：「检查重复」找重复文件，「检查不重复」比对两个目录的镜像差异；「禁用」的目录不参与「全部已管理目录」跨库检索";
                 font-size: 13px;
                 color: Theme.muted;
                 vertical-alignment: center;
-                overflow: elide;
+                wrap: word-wrap;
             }
 
             Rectangle { height: 1px; background: Theme.line-soft; }
@@ -106,11 +146,11 @@ export component HashRootDialog inherits Rectangle {
 
                             Text { width: 24px; text: ""; }
                             Text { horizontal-stretch: 1; text: "扫描目录"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-                            Text { width: 140px; text: "数据库"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-                            Text { width: 116px; text: "记录"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-                            Text { width: 146px; text: "最后扫描"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-                            Text { width: 64px; text: "模式"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-                            Text { width: 52px; text: "状态"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 110px; text: "数据库"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 106px; text: "记录"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 200px; text: "最后扫描"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 128px; text: "模式"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 44px; text: "状态"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
                         }
                     }
                     Rectangle { height: 1px; background: Theme.line-soft; }
@@ -128,12 +168,29 @@ export component HashRootDialog inherits Rectangle {
 
                             for row[index] in root.roots : Rectangle {
                                 height: 32px;
-                                background: index == root.selected-index ? Theme.accent-soft : (Math.mod(index, 2) == 0 ? Theme.white : Theme.surface-subtle);
+                                background: row.checked ? Theme.accent-soft : (Math.mod(index, 2) == 0 ? Theme.white : Theme.surface-subtle);
 
-                                TouchArea {
+                                row-touch := TouchArea {
                                     width: parent.width;
                                     height: parent.height;
-                                    clicked => { root.selected-index = index; }
+                                    double-clicked => {
+                                        root.selected-index = index;
+                                        root.set-current();
+                                    }
+                                    pointer-event(event) => {
+                                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                            root.selected-index = index;
+                                            root.select-row(index, event.modifiers.control, event.modifiers.shift);
+                                        }
+                                        if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
+                                            root.selected-index = index;
+                                            root.menu-index = index;
+                                            root.menu-x = row-touch.absolute-position.x + row-touch.mouse-x - root.absolute-position.x;
+                                            root.menu-y = row-touch.absolute-position.y + row-touch.mouse-y - root.absolute-position.y;
+                                            root.menu-open = true;
+                                            root.context-menu(index);
+                                        }
+                                    }
                                 }
 
                                 HorizontalLayout {
@@ -144,17 +201,17 @@ export component HashRootDialog inherits Rectangle {
                                     Checkbox {
                                         width: 24px;
                                         checked: row.checked;
-                                        toggled => {
+                                        toggled(value) => {
                                             root.selected-index = index;
-                                            root.toggle-root();
+                                            root.check-row(index, value);
                                         }
                                     }
-                                    Text { horizontal-stretch: 1; text: row.path; font-size: 13px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
-                                    Text { width: 140px; text: row.db; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
-                                    Text { width: 116px; text: row.records; font-size: 12.5px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
-                                    Text { width: 146px; text: row.last; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
-                                    Text { width: 64px; text: row.mode; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; }
-                                    Text { width: 52px; text: row.enabled ? "启用" : "禁用"; font-size: 12.5px; color: row.enabled ? Theme.success : Theme.faint; vertical-alignment: center; }
+                                    Text { horizontal-stretch: 1; text: row.path; font-size: 13px; color: row.db-missing ? Theme.danger : Theme.text-2; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 110px; text: row.db; font-size: 12.5px; color: row.db-missing ? Theme.danger : Theme.muted; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 106px; text: row.records; font-size: 12.5px; color: row.db-missing ? Theme.danger : Theme.text-2; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 200px; text: row.last; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 128px; text: row.mode; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 44px; text: row.enabled ? "启用" : "禁用"; font-size: 12.5px; color: row.enabled ? Theme.success : Theme.faint; vertical-alignment: center; }
                                 }
                             }
 
@@ -174,7 +231,7 @@ export component HashRootDialog inherits Rectangle {
             HorizontalLayout {
                 height: 34px;
                 spacing: 6px;
-                AppButton { label: "添加目录"; compact: true; kind: ButtonKind.primary; clicked => { root.add-root(); } }
+                AppButton { label: "添加目录"; compact: true; kind: ButtonKind.secondary; clicked => { root.add-root(); } }
                 AppButton { label: "移除选中"; compact: true; kind: ButtonKind.ghost; clicked => { root.remove-root(); } }
                 AppButton { label: "禁用 / 启用"; compact: true; kind: ButtonKind.secondary; clicked => { root.toggle-root(); } }
                 AppButton { label: "刷新"; compact: true; kind: ButtonKind.secondary; clicked => { root.refresh(); } }
@@ -188,12 +245,51 @@ export component HashRootDialog inherits Rectangle {
                 height: 34px;
                 spacing: 6px;
                 AppButton { label: "检查重复"; compact: true; kind: ButtonKind.secondary; clicked => { root.check-duplicates(); } }
-                AppButton { label: "检查不重复（镜像）"; compact: true; kind: ButtonKind.secondary; clicked => { root.check-mirror(); } }
+                AppButton { label: "检查不重复"; compact: true; kind: ButtonKind.secondary; clicked => { root.check-mirror(); } }
                 AppButton { label: "扫描记录"; compact: true; kind: ButtonKind.secondary; clicked => { root.scan-history(); } }
                 AppButton { label: "打开文件夹"; compact: true; kind: ButtonKind.secondary; clicked => { root.open-folder(); } }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
                 AppButton { label: "关闭"; kind: ButtonKind.primary; clicked => { root.close(); } }
             }
+        }
+    }
+
+    // 右键菜单：空白处点击关闭；菜单项按当前选中数量切换「设为扫描目录 / 检查不重复」等项。
+    if root.menu-open : TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.menu-open = false; }
+    }
+
+    if root.menu-open : Rectangle {
+        x: Math.max(8px, Math.min(root.menu-x, root.width - 304px));
+        y: Math.max(8px, Math.min(root.menu-y, root.height - (root.menu-two ? 284px : 314px)));
+        width: 300px;
+        height: root.menu-two ? 280px : 310px;
+        z: 200;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.line-soft;
+        background: Theme.white;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #22000000;
+        drop-shadow-offset-y: 3px;
+
+        VerticalLayout {
+            padding: 4px;
+            spacing: 0;
+
+            RootMenuEntry { label: "移除选中"; clicked => { root.menu-open = false; root.remove-root(); } }
+            RootMenuEntry { label: "启用 / 禁用"; clicked => { root.menu-open = false; root.toggle-root(); } }
+            RootMenuEntry { label: "刷新"; clicked => { root.menu-open = false; root.refresh(); } }
+            RootMenuEntry { label: "添加目录"; clicked => { root.menu-open = false; root.add-root(); } }
+            if !root.menu-two : RootMenuEntry { label: "设为扫描目录"; clicked => { root.menu-open = false; root.set-current(); } }
+            RootMenuEntry { label: "全选"; clicked => { root.menu-open = false; root.select-all(true); } }
+            RootMenuEntry { label: "全不选"; clicked => { root.menu-open = false; root.select-all(false); } }
+            RootMenuEntry { label: "扫描记录（筛选选中目录）"; clicked => { root.menu-open = false; root.scan-history(); } }
+            RootMenuEntry { label: "检查重复"; clicked => { root.menu-open = false; root.check-duplicates(); } }
+            if root.menu-two : RootMenuEntry { label: "检查不重复"; clicked => { root.menu-open = false; root.check-mirror(); } }
+            if !root.menu-two : RootMenuEntry { label: "打开文件夹"; clicked => { root.menu-open = false; root.open-folder(); } }
         }
     }
 }

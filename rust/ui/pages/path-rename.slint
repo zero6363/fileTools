@@ -48,17 +48,8 @@ export component PathRenamePage inherits Rectangle {
         spacing: 0px;
 
         PageHeader {
-            title: "② 文件名添加路径";
-            description: "";
-        }
-
-        Text {
-            height: 38px;
-            width: parent.width;
-            text: "把文件名改成带目录层级的名称（如 根目录-子目录-原名），先预览确认后再执行。\n重命名后路径超过 255 字符的文件会被跳过，不会做截断。";
-            font-size: 14.5px;
-            color: Theme.muted;
-            vertical-alignment: top;
+            title: "02 文件名添加路径";
+            description: "改成目录层级文件名，先预览；路径超 255 字符会跳过。";
         }
 
         Rectangle {
@@ -147,7 +138,7 @@ export component PathRenamePage inherits Rectangle {
             }
 
             Rectangle {
-                height: 320px;
+                height: max(320px, root.height - 330px);
 
                 HorizontalLayout {
                     width: parent.width;

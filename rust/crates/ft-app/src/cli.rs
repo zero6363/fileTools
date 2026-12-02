@@ -3,6 +3,7 @@
 //! 用法：
 //!   ft-app --cli <页码> --src <路径> [--out <路径>] [--text <s>] [--text2 <s>]
 //!          [--number N] [--select N] [--check1] [--check2] [--check3]
+//!          [--quiet]
 //!
 //! 输出（制表符分隔，机器可读）：
 //!   LOG\t<0|1|2>\t<消息>
@@ -31,6 +32,7 @@ struct Args {
     check3: bool,
     check4: bool,
     check5: bool,
+    quiet: bool,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -41,6 +43,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let (mut number, mut select) = (0i64, 0i64);
     let (mut check1, mut check2, mut check3, mut check4, mut check5) =
         (false, false, false, false, false);
+    let mut quiet = false;
 
     let mut index = 0usize;
     while index < args.len() {
@@ -64,6 +67,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--check3" => check3 = true,
             "--check4" => check4 = true,
             "--check5" => check5 = true,
+            "--quiet" => quiet = true,
             other => return Err(format!("未知参数：{other}")),
         }
         index += 1;
@@ -82,6 +86,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         check3,
         check4,
         check5,
+        quiet,
     })
 }
 
@@ -175,7 +180,13 @@ fn run_tool(args: &Args, page: usize) -> Result<String, String> {
         files: &[],
     };
     let log = |message: String, level: i32| emit(level.max(0).min(2) as u8, &message);
-    tools::run(params, &log)
+    if args.quiet {
+        // 基准 / 脚本场景：不逐文件打印，避免 stdout 开销污染扫描耗时。
+        let quiet = |_: String, _: i32| {};
+        tools::run(params, &quiet)
+    } else {
+        tools::run(params, &log)
+    }
 }
 
 pub fn run(argv: &[String]) -> i32 {

@@ -5,6 +5,8 @@ export component TextField inherits Rectangle {
     in property <string> placeholder: "";
     /// 未聚焦时从开头显示，适合“格式列表”等非路径文本。
     in property <bool> show-start: false;
+    /// 只读：仍可聚焦、选择和复制，但不接受修改。
+    in property <bool> read-only: false;
     /// 密码框：以圆点显示输入内容。
     in property <bool> mask: false;
     callback edited(string);
@@ -16,7 +18,7 @@ export component TextField inherits Rectangle {
     border-radius: Theme.radius-control;
     border-width: 1px;
     border-color: input.has-focus ? Theme.accent : Theme.field-border;
-    background: Theme.white;
+    background: root.read-only ? Theme.surface-subtle : Theme.white;
     clip: true;
 
     Rectangle {
@@ -51,9 +53,10 @@ export component TextField inherits Rectangle {
         width: max(parent.width - 20px - self.text-cursor-width, self.preferred-width);
         height: parent.height;
         text <=> root.text;
+        read-only: root.read-only;
         input-type: root.mask ? InputType.password : InputType.text;
         font-size: Theme.font-control;
-        color: Theme.ink;
+        color: root.read-only ? Theme.text-2 : Theme.ink;
         vertical-alignment: center;
 
         cursor-position-changed(position) => {

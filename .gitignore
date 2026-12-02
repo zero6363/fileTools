@@ -32,10 +32,15 @@ hashscan_roots.json
 
 # Rust / Slint 构建产物
 /rust/target/
+/rust/target-*/
 /rust/build.log
 /rust/build-release.log
+/rust/cargo-*.log
 /output/
 *.pdb
+
+# 基准测试生成的数据库 / 结果（体积大，可重跑）
+/bench/results/
 
 # 编辑器 / 系统杂项
 .vscode/

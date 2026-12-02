@@ -84,13 +84,13 @@ impl Mode {
         matches!(self, Mode::Full | Mode::Verify | Mode::Sample)
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
-            Mode::Quick => "快速建档",
-            Mode::Precheck => "快速预检",
-            Mode::Full => "完整建档",
-            Mode::Verify => "完整检查",
-            Mode::Sample => "随机完整检查",
+            Mode::Quick => "快速建档·改库",
+            Mode::Precheck => "快速预检·只读",
+            Mode::Full => "完整建档·改库校验",
+            Mode::Verify => "完整检查·只读校验",
+            Mode::Sample => "随机完整检查·只读抽查",
         }
     }
 
@@ -109,8 +109,8 @@ pub struct Options {
     pub db: PathBuf,
     pub mode: Mode,
     pub recursive: bool,
-    /// 随机抽查条数（sample 模式）
-    pub sample: usize,
+    /// 随机抽查体积百分比（sample 模式，1–100）
+    pub sample_percent: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -181,6 +181,12 @@ pub struct DbInfo {
     pub missing: usize,
     pub total_bytes: u64,
     pub last_scan: f64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct MissingHashStats {
+    pub count: usize,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +287,170 @@ pub fn db_info(db_path: &Path) -> DbInfo {
     info
 }
 
+/// 统计有效记录中还没有 SHA256 的条数与库内记录体积。
+pub fn missing_hash_stats(db_path: &Path) -> Result<MissingHashStats, String> {
+    if !db_path.is_file() {
+        return Err(format!("库不存在：{}", db_path.display()));
+    }
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("打开数据库失败：{error}"))?;
+    let mut stats = MissingHashStats::default();
+    conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(file_size),0) FROM file_records
+         WHERE (sha256 IS NULL OR sha256='')
+           AND (status IS NULL OR status='active')",
+        [],
+        |row| {
+            stats.count = row.get::<_, i64>(0)?.max(0) as usize;
+            stats.bytes = row.get::<_, i64>(1)?.max(0) as u64;
+            Ok(())
+        },
+    )
+    .map_err(|error| format!("统计缺失哈希失败：{error}"))?;
+    Ok(stats)
+}
+
+/// 目标库里是否存在指定目录前缀的记录（`prefix` 使用 `/` 分隔）。
+fn like_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 4);
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn db_has_prefix(db_path: &Path, prefix: &str) -> Result<bool, String> {
+    if !db_path.is_file() {
+        return Err(format!("库不存在：{}", db_path.display()));
+    }
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("打开数据库失败：{error}"))?;
+    let had_separator = prefix.ends_with('/') || prefix.ends_with('\\');
+    let prefix = prefix.trim_matches(&['/', '\\'][..]).replace('\\', "/");
+    if prefix.is_empty() {
+        return Ok(true);
+    }
+    // 不能写 substr(replace(lower(rel_path),...))：那会让 SQLite 全表扫描。
+    // rel_path 有 NOCASE 唯一索引，直接用 LIKE 前缀查询可以走索引。
+    // 带结尾分隔符时只匹配该目录下的记录；不带时才允许精确匹配同名文件。
+    let backslash = prefix.replace('/', "\\");
+    for (base, separator) in [(backslash, '\\'), (prefix, '/')] {
+        let exact = like_escape(&base);
+        let child = format!("{}%", like_escape(&format!("{base}{separator}")));
+        let patterns = if had_separator {
+            vec![child]
+        } else {
+            vec![exact, child]
+        };
+        for pattern in patterns {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM file_records
+                     WHERE rel_path LIKE ?1 ESCAPE '\\'
+                     LIMIT 1",
+                    params![pattern],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| format!("查询上级库失败：{error}"))?;
+            if found.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// 扫描记录：存在各扫描根目录的 filehash.db 的 scan_history 表里。
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub started_at: f64,
+    pub finished_at: f64,
+    pub op: String,
+    pub status: String,
+    pub total: i64,
+    pub processed: i64,
+    pub added: i64,
+    pub updated: i64,
+    pub removed: i64,
+    pub failed: i64,
+    pub detail: String,
+}
+
+/// 读扫描记录（新→旧）。老库没有 scan_history 表时返回空列表，不报错。
+pub fn read_history(db_path: &Path, limit: usize) -> Result<Vec<HistoryEntry>, String> {
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let connection = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("打开数据库失败：{error}"))?;
+    let mut statement = match connection.prepare(
+        "SELECT id, started_at, finished_at, op, status, total, processed,
+                added, updated, removed, failed, detail
+         FROM scan_history ORDER BY finished_at DESC, id DESC LIMIT ?1",
+    ) {
+        Ok(statement) => statement,
+        // 兼容没有 scan_history 表的老库
+        Err(_) => return Ok(Vec::new()),
+    };
+    let rows = statement
+        .query_map(params![limit.max(1) as i64], |row| {
+            Ok(HistoryEntry {
+                id: row.get(0)?,
+                started_at: row.get(1)?,
+                finished_at: row.get(2)?,
+                op: row.get::<_, String>(3)?,
+                status: row.get::<_, String>(4)?,
+                total: row.get(5)?,
+                processed: row.get(6)?,
+                added: row.get(7)?,
+                updated: row.get(8)?,
+                removed: row.get(9)?,
+                failed: row.get(10)?,
+                detail: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+            })
+        })
+        .map_err(|error| format!("读取扫描记录失败：{error}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|error| format!("读取扫描记录失败：{error}"))?);
+    }
+    Ok(out)
+}
+
+/// 补记一条扫描记录（失败 / 中断等没有走到正常收尾的路径）。
+pub fn append_history(
+    db_path: &Path,
+    op: &str,
+    status: &str,
+    total: i64,
+    processed: i64,
+    added: i64,
+    updated: i64,
+    removed: i64,
+    failed: i64,
+    detail: &str,
+) -> Result<(), String> {
+    if !db_path.is_file() {
+        return Ok(());
+    }
+    let connection = Connection::open(db_path).map_err(|error| format!("打开数据库失败：{error}"))?;
+    let _ = connection.execute_batch(SCHEMA);
+    let now = now_secs();
+    connection
+        .execute(
+            "INSERT INTO scan_history(started_at, finished_at, op, status, total, processed,
+             added, updated, removed, failed, detail) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            params![now, now, op, status, total, processed, added, updated, removed, failed, detail],
+        )
+        .map_err(|error| format!("写扫描历史失败：{error}"))?;
+    Ok(())
+}
+
 /// 读取整库记录，供“查看当前库”和初始列表使用。
 pub fn load_records(db_path: &Path) -> Result<Vec<DiffRow>, String> {
     if !db_path.is_file() {
@@ -327,6 +497,15 @@ pub fn fill_missing(
     root: &Path,
     log: &mut impl FnMut(String, u8),
 ) -> Result<Summary, String> {
+    fill_missing_with_progress(db_path, root, log, &mut |_, _| {})
+}
+
+pub fn fill_missing_with_progress(
+    db_path: &Path,
+    root: &Path,
+    log: &mut impl FnMut(String, u8),
+    progress: &mut impl FnMut(usize, usize),
+) -> Result<Summary, String> {
     let connection = open_db(db_path, true)?;
     probe_write(&connection)?;
     let mut stmt = connection
@@ -351,33 +530,25 @@ pub fn fill_missing(
         return Ok(summary);
     }
     log(format!("需要补齐 {} 条记录…", pending.len()), 0);
-    let transaction = connection
-        .unchecked_transaction()
-        .map_err(|error| format!("开启事务失败：{error}"))?;
-    for (id, rel, size) in pending {
+    let total_pending = pending.len();
+    progress(0, total_pending);
+    for (index, (id, rel, size)) in pending.into_iter().enumerate() {
+        progress(index + 1, total_pending);
         let absolute = root.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
         if !absolute.is_file() {
             summary.missing += 1;
             summary.errors += 1;
-            log(format!("缺失　{rel}"), 2);
+            log(format!("跳过（文件不存在）　{rel}"), 2);
             continue;
         }
         match sha256_file(&absolute) {
             Ok(digest) => {
-                let metadata = fs::metadata(&absolute).ok();
-                let actual_size = metadata.as_ref().map(|value| value.len()).or(size.map(|v| v.max(0) as u64));
-                let mtime = metadata.as_ref().map(mtime_secs);
-                transaction
+                // 只补哈希与校验时间：文件大小 / 修改时间 / 状态一概不动。
+                // 每条立即入库，中途停止也不丢已算完的结果。
+                connection
                     .execute(
-                        "UPDATE file_records SET sha256=?, file_size=?, mtime=?, last_hash_time=?
-                         WHERE id=?",
-                        params![
-                            digest,
-                            actual_size.map(|value| value as i64),
-                            mtime,
-                            now_secs(),
-                            id
-                        ],
+                        "UPDATE file_records SET sha256=?, last_hash_time=? WHERE id=?",
+                        params![digest, now_secs(), id],
                     )
                     .map_err(|error| format!("写记录失败：{error}"))?;
                 summary.filled += 1;
@@ -385,8 +556,8 @@ pub fn fill_missing(
                 summary.rows.push(DiffRow {
                     kind: DiffKind::Filled,
                     rel_path: rel,
-                    size: actual_size,
-                    mtime,
+                    size: size.map(|value| value.max(0) as u64),
+                    mtime: None,
                     last_hash_time: Some(now_secs()),
                     sha256: Some(digest),
                     note: "补齐 SHA256".into(),
@@ -398,9 +569,18 @@ pub fn fill_missing(
             }
         }
     }
-    transaction
-        .commit()
-        .map_err(|error| format!("提交失败：{error}"))?;
+    let _ = append_history(
+        db_path,
+        "fill",
+        if summary.errors > 0 { "partial" } else { "done" },
+        summary.files as i64,
+        summary.filled as i64,
+        0,
+        summary.filled as i64,
+        0,
+        summary.errors as i64,
+        "补齐哈希",
+    );
     log(
         format!(
             "补齐完成：{} 条｜成功 {}｜缺失/失败 {}",
@@ -439,7 +619,11 @@ pub fn find_duplicates(db_path: &Path, limit_groups: usize) -> Result<Vec<DupGro
     let mut result = Vec::new();
     for (sha, size) in groups {
         let mut paths_stmt = conn
-            .prepare("SELECT rel_path FROM file_records WHERE sha256=?1 ORDER BY rel_path LIMIT 20")
+            .prepare(
+                "SELECT rel_path FROM file_records
+                 WHERE sha256=?1 AND (status IS NULL OR status='active')
+                 ORDER BY rel_path LIMIT 20",
+            )
             .map_err(|error| format!("查询失败：{error}"))?;
         let paths = paths_stmt
             .query_map(params![sha], |row| row.get::<_, String>(0))
@@ -799,15 +983,136 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// 与 Python 版保持一致：库里的 rel_path 统一用 `/` 分隔（见 tab_hashscan.py 文档）。
+/// Windows 下 Path::join 同时接受 `/` 和 `\`，所以读取侧不需要额外转换。
 fn rel_path(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
-        .replace('/', "\\")
+        .replace('\\', "/")
 }
 
 /// 遍历文件，返回 (rel, abs, size, mtime)。
 fn walk(root: &Path, recursive: bool) -> Vec<(String, PathBuf, u64, f64)> {
+    let mut result = walk_entries(root, recursive);
+    // 自然排序键只算一次；原来的 sort_by(natural_cmp) 会在每次比较时
+    // 重新 lower/chunks，10 万文件会退化成几十秒的纯 CPU 开销。
+    result.sort_by_cached_key(|(rel, _, _, _)| fsops::natural_key(rel));
+    result
+}
+
+/// Windows 下直接走 FindFirstFileW/FindNextFileW：目录枚举一次就把
+/// 大小、mtime、属性都带回来，避免对 10 万个文件逐个 open/stat。
+/// Python 的 os.scandir 快，靠的也是这套 API。
+#[cfg(windows)]
+fn walk_entries(root: &Path, recursive: bool) -> Vec<(String, PathBuf, u64, f64)> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct Win32FindDataW {
+        attributes: u32,
+        creation: FileTime,
+        access: FileTime,
+        write: FileTime,
+        size_high: u32,
+        size_low: u32,
+        reserved0: u32,
+        reserved1: u32,
+        name: [u16; 260],
+        alt_name: [u16; 14],
+    }
+
+    unsafe extern "system" {
+        fn FindFirstFileW(pattern: *const u16, data: *mut Win32FindDataW) -> isize;
+        fn FindNextFileW(handle: isize, data: *mut Win32FindDataW) -> i32;
+        fn FindClose(handle: isize) -> i32;
+    }
+
+    struct FindGuard(isize);
+    impl Drop for FindGuard {
+        fn drop(&mut self) {
+            unsafe {
+                FindClose(self.0);
+            }
+        }
+    }
+
+    fn filetime_secs(value: FileTime) -> f64 {
+        let ticks = ((value.high as u64) << 32) | value.low as u64;
+        // 与 CPython 的 _PyTime_AsSecondsDouble 对齐：先拆成整秒 + 纳秒，
+        // 再分别转 f64 相加。直接 (ticks-epoch)/1e7 会在部分值上差 1 ULP。
+        let delta = ticks as i128 - 116_444_736_000_000_000i128;
+        let secs = delta.div_euclid(10_000_000);
+        let nanos = delta.rem_euclid(10_000_000) * 100;
+        secs as f64 + nanos as f64 / 1_000_000_000.0
+    }
+
+    let mut result = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let pattern = dir.join("*");
+        let wide: Vec<u16> = pattern
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut data = unsafe { std::mem::zeroed::<Win32FindDataW>() };
+        let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+        if handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        let _guard = FindGuard(handle);
+        loop {
+            let name_len = data
+                .name
+                .iter()
+                .position(|&value| value == 0)
+                .unwrap_or(data.name.len());
+            let name = OsString::from_wide(&data.name[..name_len]);
+            let name_text = name.to_string_lossy();
+            let skip = name_text == "."
+                || name_text == ".."
+                || name_text.eq_ignore_ascii_case("filehash.db-wal")
+                || name_text.eq_ignore_ascii_case("filehash.db-shm")
+                || data.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+            if !skip {
+                let path = dir.join(&name);
+                if data.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    if recursive {
+                        stack.push(path);
+                    }
+                } else {
+                    let size = ((data.size_high as u64) << 32) | data.size_low as u64;
+                    result.push((
+                        rel_path(root, &path),
+                        path,
+                        size,
+                        filetime_secs(data.write),
+                    ));
+                }
+            }
+            if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+                break;
+            }
+        }
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn walk_entries(root: &Path, recursive: bool) -> Vec<(String, PathBuf, u64, f64)> {
     let mut result = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -815,6 +1120,11 @@ fn walk(root: &Path, recursive: bool) -> Vec<(String, PathBuf, u64, f64)> {
             continue;
         };
         for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            // SQLite 的 WAL / SHM 边车文件不是用户数据，扫描与建档都忽略。
+            if name == "filehash.db-wal" || name == "filehash.db-shm" {
+                continue;
+            }
             let path = entry.path();
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;
@@ -836,30 +1146,35 @@ fn walk(root: &Path, recursive: bool) -> Vec<(String, PathBuf, u64, f64)> {
             }
         }
     }
-    result.sort_by(|a, b| fsops::natural_cmp(&a.0, &b.0));
     result
 }
 
-struct Stored {
-    id: i64,
+/// 一行待处理文件：来自 TEMP todo 表，磁盘侧字段 + 库里旧记录字段。
+struct TodoRow {
+    rel: String,
+    size: i64,
+    mtime: f64,
+    id: Option<i64>,
     sha256: Option<String>,
-    size: Option<i64>,
-    mtime: Option<f64>,
+    old_size: Option<i64>,
+    old_mtime: Option<f64>,
+    status: Option<String>,
     last: Option<f64>,
-    status: String,
 }
 
 fn open_db(path: &Path, writable: bool) -> Result<Connection, String> {
+    let empty_readonly = !writable && !path.is_file();
     let connection = if writable {
         Connection::open(path)
+    } else if empty_readonly {
+        // 库还不存在时，只读扫描按“空库”比对：所有实际文件都显示为新增，
+        // 但不创建 filehash.db，仍保持只读语义。
+        Connection::open_in_memory()
     } else {
-        if !path.is_file() {
-            return Err(format!("库不存在：{}", path.display()));
-        }
         Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
     }
     .map_err(|error| format!("打开数据库失败：{error}"))?;
-    if writable {
+    if writable || empty_readonly {
         connection
             .execute_batch(SCHEMA)
             .map_err(|error| format!("初始化表失败：{error}"))?;
@@ -875,27 +1190,6 @@ fn probe_write(connection: &Connection) -> Result<(), String> {
                 "数据库不可写（只读/占用/磁盘满）：{error}\n请换一个有写权限的位置，或先关闭占用该库的其它程序。"
             )
         })
-}
-
-fn get_stored(connection: &Connection, rel: &str) -> Result<Option<Stored>, String> {
-    connection
-        .query_row(
-            "SELECT id, sha256, file_size, mtime, last_hash_time, status
-             FROM file_records WHERE rel_path = ?1",
-            params![rel],
-            |row| {
-                Ok(Stored {
-                    id: row.get(0)?,
-                    sha256: row.get(1)?,
-                    size: row.get(2)?,
-                    mtime: row.get(3)?,
-                    last: row.get(4)?,
-                    status: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                })
-            },
-        )
-        .optional()
-        .map_err(|error| format!("查询记录失败：{error}"))
 }
 
 fn record_history(
@@ -1113,6 +1407,11 @@ pub struct MergePlan {
     pub target_root: PathBuf,
     pub target_db: PathBuf,
     pub sources: Vec<(String, PathBuf)>,
+    /// 只接收来源库里位于该相对目录下的记录（`/` 分隔，空 = 全部）。
+    /// 「用上级库」把上级库裁剪成目标目录这一支时使用。
+    pub filter_prefix: String,
+    /// 合并成功后是否删除来源库；向下合并为 true，用上级库为 false。
+    pub delete_sources: bool,
     pub upward: bool,
 }
 
@@ -1175,45 +1474,33 @@ pub fn plan_merge(root: &Path, _deep: bool) -> Result<MergePlan, String> {
         return Err(format!("目录不存在：{}", root.display()));
     }
     let own_db = root.join("filehash.db");
-    let mut parent: Option<(PathBuf, PathBuf)> = None;
-    let mut cursor = root.parent();
-    while let Some(dir) = cursor {
-        let candidate = dir.join("filehash.db");
-        if candidate.is_file() {
-            parent = Some((dir.to_path_buf(), candidate));
-            break;
-        }
-        cursor = dir.parent();
-    }
-    let mut sources: Vec<(String, PathBuf)> = Vec::new();
-    if let Some((target_root, target_db)) = parent {
-        let base = rel_prefix(&target_root, &root);
-        if own_db.is_file() {
-            sources.push((base.clone(), own_db.clone()));
-        }
-        for (rel, path) in sub_dbs(&root, &own_db) {
-            let prefix = if base.is_empty() {
-                rel
-            } else if rel.is_empty() {
-                base.clone()
-            } else {
-                format!("{base}/{rel}")
-            };
-            sources.push((prefix, path));
-        }
-        return Ok(MergePlan {
-            target_root: plain_path(&target_root),
-            target_db,
-            sources,
-            upward: true,
-        });
-    }
     Ok(MergePlan {
         target_root: root.clone(),
         target_db: own_db.clone(),
-        upward: false,
         sources: sub_dbs(&root, &own_db),
+        filter_prefix: String::new(),
+        delete_sources: true,
+        upward: false,
     })
+}
+
+/// 大小写不敏感地去掉 `prefix/`；不匹配返回 None。
+fn strip_rel_prefix(rel: &str, prefix: &str) -> Option<String> {
+    let prefix = prefix.trim_matches('/').replace('\\', "/");
+    if prefix.is_empty() {
+        return Some(rel.replace('\\', "/"));
+    }
+    let rel_norm = rel.replace('\\', "/");
+    let needle = format!("{prefix}/");
+    if rel_norm.len() < needle.len() {
+        return None;
+    }
+    let (head, tail) = rel_norm.split_at(needle.len());
+    if head.eq_ignore_ascii_case(&needle) {
+        Some(tail.to_string())
+    } else {
+        None
+    }
 }
 
 fn upsert_row(
@@ -1265,7 +1552,8 @@ fn upsert_row(
     let old_last = old_last.unwrap_or(0.0);
     let src_last = last.unwrap_or(0.0);
     let src_mtime = mtime.unwrap_or(0.0);
-    let old_mtime = old_mtime.unwrap_or(0.0);
+    let old_mtime_opt = old_mtime;
+    let old_mtime = old_mtime_opt.unwrap_or(0.0);
     let newer = if (src_last - old_last).abs() > f64::EPSILON {
         src_last > old_last
     } else if (src_mtime - old_mtime).abs() > f64::EPSILON {
@@ -1283,17 +1571,121 @@ fn upsert_row(
         (sha.to_string(), last)
     };
     let new_size = size.or(old_size);
+    let new_mtime = mtime.or(old_mtime_opt);
     target
         .execute(
             "UPDATE file_records SET sha256=?1, file_size=?2, mtime=?3, last_hash_time=?4, status=?5
              WHERE id=?6",
-            params![new_sha, new_size, mtime, new_last, status, id],
+            params![new_sha, new_size, new_mtime, new_last, status, id],
         )
         .map_err(|error| error.to_string())?;
     Ok(2)
 }
 
+fn merge_like_patterns(prefix: &str) -> Option<(String, String)> {
+    let normalized = prefix.trim_matches(&['/', '\\'][..]).replace('\\', "/");
+    if normalized.is_empty() {
+        return None;
+    }
+    let backslash = normalized.replace('/', "\\");
+    Some((
+        format!("{}%", like_escape(&format!("{backslash}\\"))),
+        format!("{}%", like_escape(&format!("{normalized}/"))),
+    ))
+}
+
+type MergeSourceRow = (
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<f64>,
+    Option<f64>,
+    Option<String>,
+);
+
+fn read_merge_source_rows(
+    source: &Connection,
+    filter_prefix: &str,
+) -> Result<Vec<MergeSourceRow>, String> {
+    let mut sql = String::from(
+        "SELECT rel_path, sha256, file_size, mtime, last_hash_time, status
+         FROM file_records",
+    );
+    let values = merge_like_patterns(filter_prefix);
+    if values.is_some() {
+        sql.push_str(
+            " WHERE rel_path LIKE ?1 ESCAPE '\\'
+              OR rel_path LIKE ?2 ESCAPE '\\'",
+        );
+    }
+    let mut statement = source
+        .prepare(&sql)
+        .map_err(|error| error.to_string())?;
+    let mapped = if let Some((backslash, slash)) = values {
+        statement
+            .query_map(params![backslash, slash], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<f64>>(3)?,
+                    row.get::<_, Option<f64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    } else {
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<f64>>(3)?,
+                    row.get::<_, Option<f64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    };
+    mapped
+}
+
+fn merge_source_row_count(source_path: &Path, filter_prefix: &str) -> usize {
+    let Ok(connection) =
+        Connection::open_with_flags(source_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return 0;
+    };
+    let mut sql = String::from("SELECT COUNT(*) FROM file_records");
+    let values = merge_like_patterns(filter_prefix);
+    if values.is_some() {
+        sql.push_str(
+            " WHERE rel_path LIKE ?1 ESCAPE '\\'
+              OR rel_path LIKE ?2 ESCAPE '\\'",
+        );
+    }
+    let count = if let Some((backslash, slash)) = values {
+        connection.query_row(&sql, params![backslash, slash], |row| row.get::<_, i64>(0))
+    } else {
+        connection.query_row(&sql, [], |row| row.get::<_, i64>(0))
+    };
+    count.unwrap_or(0).max(0) as usize
+}
+
 pub fn merge_dbs(plan: &MergePlan, log: &mut impl FnMut(String, u8)) -> Result<MergeSummary, String> {
+    merge_dbs_with_progress(plan, log, &mut |_, _| {})
+}
+
+pub fn merge_dbs_with_progress(
+    plan: &MergePlan,
+    log: &mut impl FnMut(String, u8),
+    progress: &mut impl FnMut(usize, usize),
+) -> Result<MergeSummary, String> {
     if plan.sources.is_empty() {
         return Err("没有找到可合并的库（本级没有 filehash.db，子目录里也没有）。".into());
     }
@@ -1303,6 +1695,16 @@ pub fn merge_dbs(plan: &MergePlan, log: &mut impl FnMut(String, u8)) -> Result<M
         .execute_batch(SCHEMA)
         .map_err(|error| format!("初始化目标库失败：{error}"))?;
     let target_scan = db_scan_time(&target);
+    let total_rows: usize = plan
+        .sources
+        .iter()
+        .filter(|(_, source_path)| source_path != &plan.target_db)
+        .map(|(_, source_path)| {
+            merge_source_row_count(source_path, &plan.filter_prefix)
+        })
+        .sum();
+    let mut done_rows = 0usize;
+    progress(0, total_rows);
     let mut summary = MergeSummary::default();
     for (prefix, source_path) in &plan.sources {
         if source_path == &plan.target_db {
@@ -1325,39 +1727,24 @@ pub fn merge_dbs(plan: &MergePlan, log: &mut impl FnMut(String, u8)) -> Result<M
             }
         };
         let source_scan = db_scan_time(&source);
-        let rows: Vec<(String, Option<String>, Option<i64>, Option<f64>, Option<f64>, Option<String>)> = {
-            let mut statement = source
-                .prepare(
-                    "SELECT rel_path, sha256, file_size, mtime, last_hash_time, status
-                     FROM file_records",
-                )
-                .map_err(|error| error.to_string())?;
-            let mapped = statement
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<f64>>(3)?,
-                        row.get::<_, Option<f64>>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                    ))
-                })
-                .map_err(|error| error.to_string())?;
-            mapped
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?
-        };
+        let rows = read_merge_source_rows(&source, &plan.filter_prefix)?;
         drop(source);
         let mut local = (0usize, 0usize, 0usize);
+        let mut outside = 0usize;
         let transaction = target
             .transaction()
             .map_err(|error| format!("开启事务失败：{error}"))?;
         for (rel, sha, size, mtime, last, status) in rows {
+            done_rows += 1;
+            progress(done_rows, total_rows);
+            let Some(mapped_rel) = strip_rel_prefix(&rel, &plan.filter_prefix) else {
+                outside += 1;
+                continue;
+            };
             match upsert_row(
                 &transaction,
                 prefix,
-                &rel,
+                &mapped_rel,
                 &sha.unwrap_or_default(),
                 size,
                 mtime,
@@ -1376,7 +1763,10 @@ pub fn merge_dbs(plan: &MergePlan, log: &mut impl FnMut(String, u8)) -> Result<M
             .map_err(|error| format!("提交失败：{error}"))?;
         summary.inserted += local.0;
         summary.updated += local.1;
-        summary.skipped += local.2;
+        summary.skipped += local.2 + outside;
+        if outside > 0 {
+            log(format!("  范围外 {} 条（不属于目标目录，跳过）", outside), 0);
+        }
         log(
             format!(
                 "  新增 {}｜更新 {}｜跳过 {}",
@@ -1384,17 +1774,21 @@ pub fn merge_dbs(plan: &MergePlan, log: &mut impl FnMut(String, u8)) -> Result<M
             ),
             0,
         );
-        // 合并完删除来源库（-wal / -shm / -journal 一起删）
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let path = PathBuf::from(format!("{}{suffix}", source_path.display()));
-            let _ = fs::remove_file(path);
+        if plan.delete_sources {
+            // 合并完删除来源库（-wal / -shm / -journal 一起删）
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let path = PathBuf::from(format!("{}{suffix}", source_path.display()));
+                let _ = fs::remove_file(path);
+            }
+            summary.removed += 1;
+        } else {
+            log("  保留来源库（用上级库不删除上级库）".into(), 0);
         }
-        summary.removed += 1;
     }
     let started = now_secs();
     let _ = target.execute(
         "INSERT INTO scan_history(started_at, finished_at, op, status, total, processed, added, updated, removed, failed)
-         VALUES(?1, ?2, 'merge', 'ok', ?3, ?4, ?5, ?6, ?7, 0)",
+         VALUES(?1, ?2, 'merge', 'done', ?3, ?4, ?5, ?6, ?7, 0)",
         params![
             started,
             now_secs(),
@@ -1416,6 +1810,14 @@ pub fn merge_dbs(plan: &MergePlan, log: &mut impl FnMut(String, u8)) -> Result<M
 }
 
 pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary, String> {
+    run_with_progress(options, log, &mut |_, _| {})
+}
+
+pub fn run_with_progress(
+    options: Options,
+    log: &mut impl FnMut(String, u8),
+    progress: &mut impl FnMut(usize, usize),
+) -> Result<Summary, String> {
     if !options.source.is_dir() {
         return Err(format!("源目录不存在：{}", options.source.display()));
     }
@@ -1451,10 +1853,22 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
         ),
         0,
     );
+    if !writable && !db_path.is_file() {
+        log(
+            "库不存在：按空库比对（只读，不会创建 filehash.db）。".into(),
+            0,
+        );
+    }
 
     let mut summary = Summary::default();
     if options.mode == Mode::Sample {
-        return sample(&connection, &options.source, options.sample.max(1), log);
+        return sample(
+            &connection,
+            &options.source,
+            options.sample_percent.max(1),
+            log,
+            progress,
+        );
     }
 
     let mut files = walk(&options.source, options.recursive);
@@ -1463,11 +1877,97 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
     summary.files = files.len();
     if files.is_empty() {
         log("未找到文件。".into(), 0);
+        progress(0, 0);
         return Ok(summary);
     }
     log(format!("共 {} 个文件，开始比对…", files.len()), 0);
+    let total_files = files.len();
+    progress(0, total_files);
 
-    let mut seen = std::collections::HashSet::new();
+    // ---- 阶段 2：枚举结果先写 TEMP seen，再用一条 LEFT JOIN 生成 todo ----
+    // 对齐 Python 版：不再对每个文件执行一次 SELECT，而是让 SQLite 一次算完。
+    connection
+        .execute_batch(
+            "PRAGMA temp_store=FILE;
+             PRAGMA cache_size=-32000;
+             DROP TABLE IF EXISTS seen;
+             DROP TABLE IF EXISTS todo;
+             CREATE TEMP TABLE seen(
+                 rel_path TEXT COLLATE NOCASE PRIMARY KEY,
+                 file_size INTEGER,
+                 mtime REAL
+             );",
+        )
+        .map_err(|error| format!("创建临时表失败：{error}"))?;
+
+    {
+        let tx = connection
+            .unchecked_transaction()
+            .map_err(|error| format!("开启临时表事务失败：{error}"))?;
+        {
+            let mut insert_seen = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO seen(rel_path, file_size, mtime)
+                     VALUES(?1,?2,?3)",
+                )
+                .map_err(|error| format!("准备临时表写入失败：{error}"))?;
+            for (rel, _, size, mtime) in &files {
+                insert_seen
+                    .execute(params![rel, *size as i64, mtime])
+                    .map_err(|error| format!("写临时表失败：{error}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|error| format!("提交临时表失败：{error}"))?;
+    }
+
+    let seen_count: usize = connection
+        .query_row("SELECT COUNT(*) FROM seen", [], |row| row.get::<_, i64>(0))
+        .map_err(|error| format!("统计临时表失败：{error}"))? as usize;
+
+    let mut todo_filter = String::new();
+    if !hashing {
+        // 和逐文件处理时的 size+mtime 判定严格对齐；库为空/字段为空也纳入处理。
+        todo_filter.push_str(
+            " WHERE r.id IS NULL
+                OR r.status IS NULL OR r.status <> 'active'
+                OR r.file_size IS NULL OR r.file_size <> s.file_size
+                OR r.mtime IS NULL OR ABS(r.mtime - s.mtime) >= 1e-6",
+        );
+    }
+    connection
+        .execute_batch(&format!(
+            "DROP TABLE IF EXISTS todo;
+             CREATE TEMP TABLE todo AS
+             SELECT s.rel_path AS p, s.file_size AS sz, s.mtime AS mt,
+                    r.id AS rid, r.sha256 AS sha, r.file_size AS osz,
+                    r.mtime AS omt, r.status AS st, r.last_hash_time AS lst
+             FROM seen s LEFT JOIN file_records r
+               ON r.rel_path = s.rel_path{todo_filter};"
+        ))
+        .map_err(|error| format!("创建比对临时表失败：{error}"))?;
+
+    let todo_n: usize = connection
+        .query_row("SELECT COUNT(*) FROM todo", [], |row| row.get::<_, i64>(0))
+        .map_err(|error| format!("统计比对结果失败：{error}"))? as usize;
+    if hashing {
+        log(format!("比对完成：{todo_n} 个文件要读"), 0);
+    } else {
+        summary.same = seen_count.saturating_sub(todo_n);
+        log(
+            format!("比对完成：{todo_n} 条有差异，{} 条一致", summary.same),
+            0,
+        );
+    }
+    let progress_base = if hashing {
+        0
+    } else {
+        seen_count.saturating_sub(todo_n)
+    };
+
+    // 临时表已拿到全部元数据，files 先释放（10 万条路径也要占内存）。
+    drop(files);
+
     let mut transaction = if writable {
         Some(
             connection
@@ -1479,61 +1979,83 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
     };
     let mut pending = 0usize;
 
-    for (rel, absolute, size, mtime) in &files {
-        seen.insert(rel.to_lowercase());
-        let stored = get_stored(&connection, rel)?;
-        let Some(row) = stored else {
-            // 新增
-            let mut digest: Option<String> = None;
-            if hashing {
-                match sha256_file(absolute) {
-                    Ok(value) => {
-                        summary.hashed += 1;
-                        digest = Some(value);
-                    }
-                    Err(error) => {
-                        summary.errors += 1;
-                        log(format!("[跳过文件] {rel}：{error}"), 2);
-                        continue;
-                    }
-                }
-            }
-            summary.new += 1;
-            let last = if digest.is_some() { Some(now_secs()) } else { None };
-            summary.rows.push(DiffRow {
-                kind: DiffKind::New,
-                rel_path: rel.clone(),
-                size: Some(*size),
-                mtime: Some(*mtime),
-                last_hash_time: last,
-                sha256: digest.clone(),
-                note: if digest.is_some() { "已计算哈希" } else { "未算哈希" }.into(),
-            });
-            if let Some(tx) = transaction.as_ref() {
-                let last = if digest.is_some() { Some(now_secs()) } else { None };
-                tx.execute(
+    let mut insert_stmt = if writable {
+        Some(
+            connection
+                .prepare_cached(
                     "INSERT OR REPLACE INTO file_records
                      (rel_path, sha256, file_size, mtime, last_hash_time, status)
-                     VALUES(?,?,?,?,?,'active')",
-                    params![rel, digest, *size as i64, mtime, last],
+                     VALUES(?1,?2,?3,?4,?5,'active')",
                 )
-                .map_err(|error| format!("写记录失败：{error}"))?;
-                pending += 1;
-            }
-            log(
-                format!(
-                    "新增　{rel}（{}）",
-                    if let Some(value) = &digest {
-                        format!("sha256 {}", short_sha(value))
-                    } else {
-                        "未算哈希".to_string()
-                    }
-                ),
-                0,
-            );
+                .map_err(|error| format!("准备写入语句失败：{error}"))?,
+        )
+    } else {
+        None
+    };
+    let mut restore_stmt = if writable {
+        Some(
+            connection
+                .prepare_cached(
+                    "UPDATE file_records SET status='active', sha256=?1, file_size=?2,
+                     mtime=?3, last_hash_time=?4 WHERE id=?5",
+                )
+                .map_err(|error| format!("准备恢复语句失败：{error}"))?,
+        )
+    } else {
+        None
+    };
+    let mut update_hash_stmt = if writable {
+        Some(
+            connection
+                .prepare_cached(
+                    "UPDATE file_records SET sha256=?1, file_size=?2, mtime=?3,
+                     last_hash_time=?4 WHERE id=?5",
+                )
+                .map_err(|error| format!("准备更新语句失败：{error}"))?,
+        )
+    } else {
+        None
+    };
+    let mut update_quick_stmt = if writable {
+        Some(
+            connection
+                .prepare_cached(
+                    "UPDATE file_records SET sha256=NULL, file_size=?1, mtime=?2,
+                     last_hash_time=NULL WHERE id=?3",
+                )
+                .map_err(|error| format!("准备更新语句失败：{error}"))?,
+        )
+    } else {
+        None
+    };
+    let mut update_meta_stmt = if writable {
+        Some(
+            connection
+                .prepare_cached(
+                    "UPDATE file_records SET file_size=?1, mtime=?2, last_hash_time=?3
+                     WHERE id=?4",
+                )
+                .map_err(|error| format!("准备更新语句失败：{error}"))?,
+        )
+    } else {
+        None
+    };
+    let mut delete_stmt = if writable {
+        Some(
+            connection
+                .prepare_cached("DELETE FROM file_records WHERE id=?1")
+                .map_err(|error| format!("准备删除语句失败：{error}"))?,
+        )
+    } else {
+        None
+    };
+
+    macro_rules! maybe_commit {
+        () => {{
             if pending >= 2000 {
                 if let Some(tx) = transaction.take() {
-                    tx.commit().map_err(|error| format!("提交失败：{error}"))?;
+                    tx.commit()
+                        .map_err(|error| format!("提交失败：{error}"))?;
                 }
                 transaction = Some(
                     connection
@@ -1542,223 +2064,317 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
                 );
                 pending = 0;
             }
-            continue;
-        };
+        }};
+    }
 
-        let same = row.size.map(|value| value as u64) == Some(*size)
-            && row
-                .mtime
-                .map(|value| (value - mtime).abs() < 1e-6)
-                .unwrap_or(false);
-        if row.status != "active" {
-            // 旧版遗留的 deleted 记录：文件又出现 → 恢复
-            summary.restored += 1;
-            let mut digest = row.sha256.clone();
+    let mut last_rowid = 0i64;
+    let mut processed = 0usize;
+    loop {
+        let chunk: Vec<(i64, TodoRow)> = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT rowid, p, sz, mt, rid, sha, osz, omt, st, lst
+                     FROM todo WHERE rowid > ?1 ORDER BY rowid LIMIT 2000",
+                )
+                .map_err(|error| format!("读取比对结果失败：{error}"))?;
+            let rows = statement
+                .query_map(params![last_rowid], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        TodoRow {
+                            rel: row.get(1)?,
+                            size: row.get(2)?,
+                            mtime: row.get(3)?,
+                            id: row.get(4)?,
+                            sha256: row.get(5)?,
+                            old_size: row.get(6)?,
+                            old_mtime: row.get(7)?,
+                            status: row.get(8)?,
+                            last: row.get(9)?,
+                        },
+                    ))
+                })
+                .map_err(|error| format!("读取比对结果失败：{error}"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|error| format!("读取比对结果失败：{error}"))?);
+            }
+            out
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        last_rowid = chunk
+            .last()
+            .map(|(rowid, _)| *rowid)
+            .unwrap_or(last_rowid);
+
+        for (_, row) in chunk {
+            processed += 1;
+            progress(progress_base + processed, total_files);
+            let rel = row.rel.as_str();
+            let size = row.size;
+            let mtime = row.mtime;
+            let same = row.old_size == Some(size)
+                && row
+                    .old_mtime
+                    .map(|value| (value - mtime).abs() < 1e-6)
+                    .unwrap_or(false);
+
+            if row.id.is_none() {
+                // 新增
+                let mut digest: Option<String> = None;
+                if hashing {
+                    match sha256_file(&options.source.join(rel)) {
+                        Ok(value) => {
+                            summary.hashed += 1;
+                            digest = Some(value);
+                        }
+                        Err(error) => {
+                            summary.errors += 1;
+                            log(format!("[跳过文件] {rel}：{error}"), 2);
+                            continue;
+                        }
+                    }
+                }
+                summary.new += 1;
+                let last = if digest.is_some() { Some(now_secs()) } else { None };
+                summary.rows.push(DiffRow {
+                    kind: DiffKind::New,
+                    rel_path: rel.to_string(),
+                    size: Some(size as u64),
+                    mtime: Some(mtime),
+                    last_hash_time: last,
+                    sha256: digest.clone(),
+                    note: if digest.is_some() { "已计算哈希" } else { "未算哈希" }.into(),
+                });
+                if let Some(statement) = insert_stmt.as_mut() {
+                    statement
+                        .execute(params![rel, digest, size, mtime, last])
+                        .map_err(|error| format!("写记录失败：{error}"))?;
+                    pending += 1;
+                }
+                log(
+                    format!(
+                        "新增　{rel}（{}）",
+                        if let Some(value) = &digest {
+                            format!("sha256 {}", short_sha(value))
+                        } else {
+                            "未算哈希".to_string()
+                        }
+                    ),
+                    0,
+                );
+                maybe_commit!();
+                continue;
+            }
+
+            let id = row.id.unwrap_or_default();
+            let status = row.status.as_deref().unwrap_or("");
+            if status != "active" {
+                // 旧版遗留的 deleted 记录：文件又出现 → 恢复
+                summary.restored += 1;
+                let mut digest = row.sha256.clone();
+                if hashing {
+                    match sha256_file(&options.source.join(rel)) {
+                        Ok(value) => {
+                            summary.hashed += 1;
+                            digest = Some(value);
+                        }
+                        Err(error) => {
+                            summary.errors += 1;
+                            log(format!("[跳过文件] {rel}：{error}"), 2);
+                            continue;
+                        }
+                    }
+                }
+                let last = if hashing { Some(now_secs()) } else { row.last };
+                if let Some(statement) = restore_stmt.as_mut() {
+                    statement
+                        .execute(params![digest.clone(), size, mtime, last, id])
+                        .map_err(|error| format!("写记录失败：{error}"))?;
+                    pending += 1;
+                }
+                summary.rows.push(DiffRow {
+                    kind: DiffKind::Restored,
+                    rel_path: rel.to_string(),
+                    size: Some(size as u64),
+                    mtime: Some(mtime),
+                    last_hash_time: last,
+                    sha256: digest,
+                    note: "文件重新出现".into(),
+                });
+                log(format!("恢复　{rel}"), 0);
+                maybe_commit!();
+                continue;
+            }
+
             if hashing {
-                match sha256_file(absolute) {
+                let digest = match sha256_file(&options.source.join(rel)) {
                     Ok(value) => {
                         summary.hashed += 1;
-                        digest = Some(value);
+                        value
                     }
                     Err(error) => {
                         summary.errors += 1;
                         log(format!("[跳过文件] {rel}：{error}"), 2);
                         continue;
                     }
-                }
-            }
-            if let Some(tx) = transaction.as_ref() {
-                tx.execute(
-                    "UPDATE file_records SET status='active', sha256=?, file_size=?, mtime=?,
-                     last_hash_time=? WHERE id=?",
-                    params![
-                        digest.clone(),
-                        *size as i64,
-                        mtime,
-                        if hashing { Some(now_secs()) } else { row.last },
-                        row.id
-                    ],
-                )
-                .map_err(|error| format!("写记录失败：{error}"))?;
-                pending += 1;
-            }
-            summary.rows.push(DiffRow {
-                kind: DiffKind::Restored,
-                rel_path: rel.clone(),
-                size: Some(*size),
-                mtime: Some(*mtime),
-                last_hash_time: if hashing { Some(now_secs()) } else { row.last },
-                sha256: digest,
-                note: "文件重新出现".into(),
-            });
-            log(format!("恢复　{rel}"), 0);
-            continue;
-        }
-
-        if hashing {
-            let digest = match sha256_file(absolute) {
-                Ok(value) => {
-                    summary.hashed += 1;
-                    value
-                }
-                Err(error) => {
-                    summary.errors += 1;
-                    log(format!("[跳过文件] {rel}：{error}"), 2);
+                };
+                if row.sha256.is_none() {
+                    summary.filled += 1;
+                    if let Some(statement) = update_hash_stmt.as_mut() {
+                        statement
+                            .execute(params![digest.clone(), size, mtime, now_secs(), id])
+                            .map_err(|error| format!("写记录失败：{error}"))?;
+                        pending += 1;
+                    }
+                    summary.rows.push(DiffRow {
+                        kind: DiffKind::Filled,
+                        rel_path: rel.to_string(),
+                        size: Some(size as u64),
+                        mtime: Some(mtime),
+                        last_hash_time: Some(now_secs()),
+                        sha256: Some(digest.clone()),
+                        note: "补齐 SHA256".into(),
+                    });
+                    log(format!("补哈希　{rel}"), 0);
+                    maybe_commit!();
                     continue;
                 }
-            };
-            if row.sha256.is_none() {
-                summary.filled += 1;
-                if let Some(tx) = transaction.as_ref() {
-                    tx.execute(
-                        "UPDATE file_records SET sha256=?, file_size=?, mtime=?, last_hash_time=?
-                         WHERE id=?",
-                        params![digest.clone(), *size as i64, mtime, now_secs(), row.id],
-                    )
-                    .map_err(|error| format!("写记录失败：{error}"))?;
+                if row.sha256.as_deref() == Some(digest.as_str()) {
+                    summary.same += 1;
+                    if !same {
+                        // 内容一致，只是复制/恢复导致大小或时间变了：静默刷新
+                        if let Some(statement) = update_meta_stmt.as_mut() {
+                            statement
+                                .execute(params![size, mtime, now_secs(), id])
+                                .map_err(|error| format!("写记录失败：{error}"))?;
+                            pending += 1;
+                        }
+                    }
+                    maybe_commit!();
+                    continue;
+                }
+                summary.changed += 1;
+                if let Some(statement) = update_hash_stmt.as_mut() {
+                    statement
+                        .execute(params![digest.clone(), size, mtime, now_secs(), id])
+                        .map_err(|error| format!("写记录失败：{error}"))?;
                     pending += 1;
                 }
                 summary.rows.push(DiffRow {
-                    kind: DiffKind::Filled,
-                    rel_path: rel.clone(),
-                    size: Some(*size),
-                    mtime: Some(*mtime),
+                    kind: DiffKind::Changed,
+                    rel_path: rel.to_string(),
+                    size: Some(size as u64),
+                    mtime: Some(mtime),
                     last_hash_time: Some(now_secs()),
                     sha256: Some(digest.clone()),
-                    note: "补齐 SHA256".into(),
+                    note: "SHA256 已变化".into(),
                 });
-                log(format!("补哈希　{rel}"), 0);
+                log(
+                    format!(
+                        "变更　{rel}（sha256 {} → {}）",
+                        row.sha256
+                            .as_deref()
+                            .map(short_sha)
+                            .unwrap_or_else(|| "无".into()),
+                        short_sha(&digest)
+                    ),
+                    2,
+                );
+                maybe_commit!();
                 continue;
             }
-            if row.sha256.as_deref() == Some(digest.as_str()) {
-                summary.same += 1;
-                if let Some(tx) = transaction.as_ref() {
-                    if !same {
-                        // 内容一致，只是复制/恢复导致大小或时间变了：静默刷新
-                        tx.execute(
-                            "UPDATE file_records SET file_size=?, mtime=?, last_hash_time=?
-                             WHERE id=?",
-                            params![*size as i64, mtime, now_secs(), row.id],
-                        )
-                        .map_err(|error| format!("写记录失败：{error}"))?;
-                        pending += 1;
-                    }
-                }
+
+            // 不算哈希：size + mtime 判断。todo 里只会有差异行，这里的 same
+            // 理论上不会命中；保留判断是为了防止浮点/空值边界漏网。
+            if same {
                 continue;
             }
             summary.changed += 1;
-            if let Some(tx) = transaction.as_ref() {
-                tx.execute(
-                    "UPDATE file_records SET sha256=?, file_size=?, mtime=?, last_hash_time=?
-                     WHERE id=?",
-                    params![digest.clone(), *size as i64, mtime, now_secs(), row.id],
-                )
-                .map_err(|error| format!("写记录失败：{error}"))?;
+            if let Some(statement) = update_quick_stmt.as_mut() {
+                statement
+                    .execute(params![size, mtime, id])
+                    .map_err(|error| format!("写记录失败：{error}"))?;
                 pending += 1;
             }
             summary.rows.push(DiffRow {
                 kind: DiffKind::Changed,
-                rel_path: rel.clone(),
-                size: Some(*size),
-                mtime: Some(*mtime),
-                last_hash_time: Some(now_secs()),
-                sha256: Some(digest.clone()),
-                note: "SHA256 已变化".into(),
+                rel_path: rel.to_string(),
+                size: Some(size as u64),
+                mtime: Some(mtime),
+                last_hash_time: None,
+                sha256: None,
+                note: "大小或修改时间不同".into(),
             });
-            log(
-                format!(
-                    "变更　{rel}（sha256 {} → {}）",
-                    row.sha256
-                        .as_deref()
-                        .map(short_sha)
-                        .unwrap_or_else(|| "无".into()),
-                    short_sha(&digest)
-                ),
-                2,
-            );
-            continue;
+            log(format!("变更　{rel}（大小或修改时间不同）"), 2);
+            maybe_commit!();
         }
+    }
+    progress(total_files, total_files);
 
-        // 不算哈希：size + mtime 判断
-        if same {
-            summary.same += 1;
-            continue;
-        }
-        summary.changed += 1;
-        if let Some(tx) = transaction.as_ref() {
-            // 旧哈希已不可信，清空等完整建档补
-            tx.execute(
-                "UPDATE file_records SET sha256=NULL, file_size=?, mtime=?,
-                 last_hash_time=NULL WHERE id=?",
-                params![*size as i64, mtime, row.id],
+    // 库里存在、磁盘上已没有的记录（用 TEMP seen 做反连接，不再全表装 HashSet）
+    let mut missing_rows = Vec::new();
+    {
+        let mut statement = connection
+            .prepare(
+                "SELECT id, rel_path, sha256, file_size, mtime, last_hash_time
+                 FROM file_records
+                 WHERE (status IS NULL OR status<>'deleted')
+                   AND rel_path NOT IN (SELECT rel_path FROM seen)",
             )
-            .map_err(|error| format!("写记录失败：{error}"))?;
-            pending += 1;
+            .map_err(|error| format!("查询库记录失败：{error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<f64>>(4)?,
+                    row.get::<_, Option<f64>>(5)?,
+                ))
+            })
+            .map_err(|error| format!("读取库记录失败：{error}"))?;
+        for row in rows.flatten() {
+            missing_rows.push(row);
         }
+    }
+    for (id, rel, sha, size, mtime, last) in missing_rows {
+        summary.missing += 1;
         summary.rows.push(DiffRow {
-            kind: DiffKind::Changed,
+            kind: DiffKind::Missing,
             rel_path: rel.clone(),
-            size: Some(*size),
-            mtime: Some(*mtime),
-            last_hash_time: None,
-            sha256: None,
-            note: "大小或修改时间不同".into(),
+            size: size.map(|value| value as u64),
+            mtime,
+            last_hash_time: last,
+            sha256: sha,
+            note: "磁盘上已不存在".into(),
         });
-        log(format!("变更　{rel}（大小或修改时间不同）"), 2);
+        log(format!("缺失　{rel}"), 2);
+        if writable {
+            if let Some(statement) = delete_stmt.as_mut() {
+                statement
+                    .execute(params![id])
+                    .map_err(|error| format!("删除记录失败：{error}"))?;
+                pending += 1;
+            }
+        }
     }
 
-    // 库里存在、磁盘上已没有的记录
-    let mut statement = connection
-        .prepare(
-            "SELECT id, rel_path, sha256, file_size, mtime, last_hash_time
-             FROM file_records WHERE status IS NULL OR status<>'deleted'",
-        )
-        .map_err(|error| format!("查询库记录失败：{error}"))?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<f64>>(4)?,
-                row.get::<_, Option<f64>>(5)?,
-            ))
-        })
-        .map_err(|error| format!("读取库记录失败：{error}"))?;
-    let mut missing_ids = Vec::new();
-    for row in rows.flatten() {
-        let (id, rel, sha, size, mtime, last) = row;
-        if !seen.contains(&rel.to_lowercase()) {
-            summary.missing += 1;
-            summary.rows.push(DiffRow {
-                kind: DiffKind::Missing,
-                rel_path: rel.clone(),
-                size: size.map(|value| value as u64),
-                mtime,
-                last_hash_time: last,
-                sha256: sha,
-                note: "磁盘上已不存在".into(),
-            });
-            log(format!("缺失　{rel}"), 2);
-            missing_ids.push(id);
-        }
-    }
-    drop(statement);
-    if writable && !missing_ids.is_empty() {
-        if let Some(tx) = transaction.as_ref() {
-            for id in &missing_ids {
-                tx.execute("DELETE FROM file_records WHERE id=?", params![id])
-                    .map_err(|error| format!("删除记录失败：{error}"))?;
-            }
-            pending += missing_ids.len();
-        }
-    }
+    drop(insert_stmt);
+    drop(restore_stmt);
+    drop(update_hash_stmt);
+    drop(update_quick_stmt);
+    drop(update_meta_stmt);
+    drop(delete_stmt);
 
     if let Some(tx) = transaction.take() {
         tx.commit().map_err(|error| format!("提交失败：{error}"))?;
         let _ = pending;
-        let _ = record_history(&connection, options.mode, &summary, "done");
+        let status = if summary.errors > 0 { "partial" } else { "done" };
+        let _ = record_history(&connection, options.mode, &summary, status);
     }
 
     log(
@@ -1777,12 +2393,13 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
     Ok(summary)
 }
 
-/// 随机完整检查：从库里已算哈希的记录按文件大小均匀抽样，逐条重算比对。
+/// 随机完整检查：从库里已算哈希的记录随机抽取，按文件体积百分比近似选样。
 fn sample(
     connection: &Connection,
     root: &Path,
-    count: usize,
+    percent: usize,
     log: &mut impl FnMut(String, u8),
+    progress: &mut impl FnMut(usize, usize),
 ) -> Result<Summary, String> {
     let mut statement = connection
         .prepare(
@@ -1799,20 +2416,62 @@ fn sample(
     if rows.is_empty() {
         return Err("库里没有已计算哈希的记录，请先做一次完整建档。".into());
     }
-    let count = count.min(rows.len());
-    let step = rows.len() as f64 / count as f64;
+    let percent = percent.clamp(1, 100);
+    let total_bytes: u64 = rows
+        .iter()
+        .map(|(_, _, size)| (*size).max(0) as u64)
+        .sum();
+    let target_bytes = ((total_bytes as u128 * percent as u128 + 99) / 100) as u64;
+
+    // 用时间做种子的 xorshift 洗牌，避免额外依赖；同一批记录不会总抽到固定位置。
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    let mut state = (now_secs().to_bits() ^ (rows.len() as u64).rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15)
+        .max(1);
+    for index in (1..order.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let swap = (state % (index as u64 + 1)) as usize;
+        order.swap(index, swap);
+    }
+
+    let mut picked: Vec<usize> = Vec::new();
+    let mut picked_bytes = 0u64;
+    if total_bytes == 0 {
+        // 全是 0 字节文件时按条数近似，至少抽一条。
+        let count = ((rows.len() * percent + 99) / 100).max(1);
+        picked.extend(order.into_iter().take(count));
+    } else {
+        for index in order {
+            if !picked.is_empty() && picked_bytes >= target_bytes.max(1) {
+                break;
+            }
+            picked_bytes = picked_bytes.saturating_add(rows[index].2.max(0) as u64);
+            picked.push(index);
+        }
+    }
+    if picked.is_empty() {
+        picked.push(0);
+        picked_bytes = rows[0].2.max(0) as u64;
+    }
+
     let mut summary = Summary::default();
     log(
         format!(
-            "从 {} 条已哈希记录中抽取 {} 条（按体积均匀分布）…",
+            "从 {} 条已哈希记录中抽取 {} 条（按体积 {}%，约 {} / {}）…",
             rows.len(),
-            count
+            picked.len(),
+            percent,
+            sample_size_text(picked_bytes),
+            sample_size_text(total_bytes)
         ),
         0,
     );
-    for index in 0..count {
-        let position = ((index as f64 + 0.5) * step) as usize;
-        let (rel, expected, size) = &rows[position.min(rows.len() - 1)];
+    let picked_total = picked.len();
+    progress(0, picked_total);
+    for (done, position) in picked.into_iter().enumerate() {
+        progress(done + 1, picked_total);
+        let (rel, expected, size) = &rows[position];
         let absolute = root.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
         summary.files += 1;
         match sha256_file(&absolute) {
@@ -1877,6 +2536,21 @@ fn sample(
     Ok(summary)
 }
 
+fn sample_size_text(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1906,7 +2580,7 @@ mod tests {
                     db: PathBuf::new(),
                     mode: Mode::Quick,
                     recursive: false,
-                    sample: 0,
+                    sample_percent: 0,
                 },
                 quiet,
             )
@@ -1933,6 +2607,127 @@ mod tests {
     }
 
     #[test]
+    fn parent_merge_filters_subtree_and_keeps_hash() {
+        let dir = temp_dir("parent-merge");
+        let parent = dir.join("parent");
+        let child = parent.join("sub");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(parent.join("unrelated.txt"), b"outside").unwrap();
+        fs::write(child.join("a.txt"), b"hello").unwrap();
+        fs::write(child.join("extra.txt"), b"extra").unwrap();
+        let quiet = &mut |_: String, _: u8| {};
+        run(
+            Options {
+                source: parent.clone(),
+                db: PathBuf::new(),
+                mode: Mode::Full,
+                recursive: true,
+                sample_percent: 0,
+            },
+            quiet,
+        )
+        .unwrap();
+        run(
+            Options {
+                source: child.clone(),
+                db: PathBuf::new(),
+                mode: Mode::Full,
+                recursive: true,
+                sample_percent: 0,
+            },
+            quiet,
+        )
+        .unwrap();
+        let child_db = child.join("filehash.db");
+        let original: String = Connection::open(&child_db)
+            .unwrap()
+            .query_row(
+                "SELECT sha256 FROM file_records WHERE rel_path='a.txt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // 上级库里的 a.txt 更新但没算哈希；合并后不能用空值盖掉目标库哈希。
+        Connection::open(parent.join("filehash.db"))
+            .unwrap()
+            .execute(
+                "UPDATE file_records SET sha256='', file_size=999, last_hash_time=9999999999
+                 WHERE rel_path='sub/a.txt'",
+                [],
+            )
+            .unwrap();
+        let plan = MergePlan {
+            target_root: child.clone(),
+            target_db: child_db.clone(),
+            sources: vec![(String::new(), parent.join("filehash.db"))],
+            filter_prefix: "sub".into(),
+            delete_sources: false,
+            upward: true,
+        };
+        merge_dbs(&plan, quiet).unwrap();
+        let conn = Connection::open(&child_db).unwrap();
+        let sha: String = conn
+            .query_row(
+                "SELECT sha256 FROM file_records WHERE rel_path='a.txt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sha, original, "空哈希不能覆盖已有哈希");
+        let outside: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_records WHERE rel_path='unrelated.txt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outside, 0, "上级库里目标目录之外的记录不能进来");
+        assert!(parent.join("filehash.db").is_file(), "用上级库不能删除上级库");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_only_scans_work_without_db() {
+        let dir = temp_dir("readonly-nodb");
+        fs::write(dir.join("a.txt"), b"hello").unwrap();
+        let db = dir.join("filehash.db");
+        let log = &mut |_: String, _: u8| {};
+
+        let precheck = run(
+            Options {
+                source: dir.clone(),
+                db: db.clone(),
+                mode: Mode::Precheck,
+                recursive: false,
+                sample_percent: 0,
+            },
+            log,
+        )
+        .unwrap();
+        assert_eq!(precheck.files, 1);
+        assert_eq!(precheck.new, 1);
+        assert!(precheck.rows[0].sha256.is_none());
+        assert!(!db.exists(), "只读扫描不能创建库文件");
+
+        let verify = run(
+            Options {
+                source: dir.clone(),
+                db: db.clone(),
+                mode: Mode::Verify,
+                recursive: false,
+                sample_percent: 0,
+            },
+            log,
+        )
+        .unwrap();
+        assert_eq!(verify.new, 1);
+        assert!(verify.rows[0].sha256.is_some());
+        assert!(!db.exists(), "只读扫描不能创建库文件");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn creates_db_and_detects_changes() {
         let dir = temp_dir("scan");
         fs::write(dir.join("a.txt"), b"hello").unwrap();
@@ -1945,7 +2740,7 @@ mod tests {
                 db: PathBuf::new(),
                 mode: Mode::Full,
                 recursive: true,
-                sample: 10,
+                sample_percent: 10,
             },
             log,
         )
@@ -1961,7 +2756,7 @@ mod tests {
                 db: PathBuf::new(),
                 mode: Mode::Full,
                 recursive: true,
-                sample: 10,
+                sample_percent: 10,
             },
             log,
         )
@@ -1977,7 +2772,7 @@ mod tests {
                 db: PathBuf::new(),
                 mode: Mode::Verify,
                 recursive: true,
-                sample: 10,
+                sample_percent: 10,
             },
             log,
         )
@@ -1992,7 +2787,7 @@ mod tests {
                 db: PathBuf::new(),
                 mode: Mode::Precheck,
                 recursive: true,
-                sample: 10,
+                sample_percent: 10,
             },
             log,
         )
@@ -2013,7 +2808,7 @@ mod tests {
                 db: db.clone(),
                 mode: Mode::Full,
                 recursive: false,
-                sample: 10,
+                sample_percent: 10,
             },
             log,
         )
@@ -2025,7 +2820,7 @@ mod tests {
                 db: db.clone(),
                 mode: Mode::Quick,
                 recursive: false,
-                sample: 10,
+                sample_percent: 10,
             },
             log,
         )
@@ -2055,7 +2850,7 @@ mod tests {
                 db: db.clone(),
                 mode: Mode::Full,
                 recursive: false,
-                sample: 10,
+                sample_percent: 10,
             },
             log,
         )
@@ -2067,7 +2862,7 @@ mod tests {
                 db,
                 mode: Mode::Sample,
                 recursive: false,
-                sample: 20,
+                sample_percent: 100,
             },
             log,
         )
@@ -2092,7 +2887,7 @@ mod tests {
                     db: dir.join("filehash.db"),
                     mode: Mode::Full,
                     recursive: false,
-                    sample: 0,
+                    sample_percent: 0,
                 },
                 log,
             )
@@ -2117,6 +2912,33 @@ mod tests {
         assert_eq!(by_hash.rows.len(), 3);
         let _ = fs::remove_dir_all(left);
         let _ = fs::remove_dir_all(right);
+    }
+
+    #[test]
+    fn scan_reports_progress_to_last_file() {
+        let dir = temp_dir("scan-progress");
+        fs::create_dir_all(&dir).unwrap();
+        for index in 0..20 {
+            fs::write(dir.join(format!("f{index:02}.txt")), b"progress").unwrap();
+        }
+        let db = dir.join("filehash.db");
+        let mut updates = Vec::new();
+        run_with_progress(
+            Options {
+                source: dir.clone(),
+                db: db.clone(),
+                mode: Mode::Full,
+                recursive: false,
+                sample_percent: 0,
+            },
+            &mut |_: String, _: u8| {},
+            &mut |done: usize, total: usize| updates.push((done, total)),
+        )
+        .unwrap();
+        assert_eq!(updates.first().copied(), Some((0, 20)));
+        assert_eq!(updates.last().copied(), Some((20, 20)));
+        assert!(updates.len() >= 21, "每个文件都应推进进度");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2150,6 +2972,139 @@ mod tests {
         let summary = write_selected(&db, &missing).unwrap();
         assert_eq!(summary.removed, 1);
         assert_eq!(load_records(&db).unwrap()[0].kind, DiffKind::Missing);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fill_missing_only_touches_hash_and_time() {
+        let dir = temp_dir("fill-only");
+        fs::write(dir.join("a.txt"), b"abc").unwrap();
+        let db = dir.join("filehash.db");
+        let quiet = &mut |_: String, _: u8| {};
+        run(
+            Options {
+                source: dir.clone(),
+                db: db.clone(),
+                mode: Mode::Full,
+                recursive: false,
+                sample_percent: 0,
+            },
+            quiet,
+        )
+        .unwrap();
+        {
+            let connection = Connection::open(&db).unwrap();
+            connection
+                .execute(
+                    "UPDATE file_records SET sha256=NULL, file_size=999, mtime=123.5,
+                     status='active' WHERE rel_path='a.txt'",
+                    [],
+                )
+                .unwrap();
+        }
+        let stats = missing_hash_stats(&db).unwrap();
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.bytes, 999);
+        let summary = fill_missing(&db, &dir, quiet).unwrap();
+        assert_eq!(summary.filled, 1);
+        let connection = Connection::open(&db).unwrap();
+        let (sha, size, mtime, status, last): (String, i64, f64, String, f64) = connection
+            .query_row(
+                "SELECT sha256, file_size, mtime, status, last_hash_time
+                 FROM file_records WHERE rel_path='a.txt'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(sha.len(), 64);
+        assert_eq!(size, 999);
+        assert_eq!(mtime, 123.5);
+        assert_eq!(status, "active");
+        assert!(last > 0.0);
+        assert_eq!(missing_hash_stats(&db).unwrap().count, 0);
+        assert!(db_has_prefix(&db, "a.txt").unwrap());
+        assert!(!db_has_prefix(&db, "b/").unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn db_has_prefix_handles_both_separators() {
+        let dir = temp_dir("prefix-separator");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::create_dir_all(dir.join("submarine")).unwrap();
+        fs::write(dir.join("sub").join("a.txt"), b"a").unwrap();
+        fs::write(dir.join("submarine").join("b.txt"), b"b").unwrap();
+        let db = dir.join("filehash.db");
+        let quiet = &mut |_: String, _: u8| {};
+        run(
+            Options {
+                source: dir.clone(),
+                db: db.clone(),
+                mode: Mode::Full,
+                recursive: true,
+                sample_percent: 0,
+            },
+            quiet,
+        )
+        .unwrap();
+        // 兼容历史库里用反斜杠保存的 rel_path。
+        Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE file_records SET rel_path='sub\\a.txt'
+                 WHERE rel_path='sub/a.txt'",
+                [],
+            )
+            .unwrap();
+        assert!(db_has_prefix(&db, "sub/").unwrap());
+        assert!(db_has_prefix(&db, "sub\\").unwrap());
+        assert!(db_has_prefix(&db, "SUB/").unwrap());
+        assert!(!db_has_prefix(&db, "su/").unwrap());
+        assert!(!db_has_prefix(&db, "other/").unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scan_skips_sqlite_sidecar_files() {
+        let dir = temp_dir("sidecar");
+        fs::write(dir.join("a.txt"), b"a").unwrap();
+        fs::write(dir.join("filehash.db-wal"), b"wal").unwrap();
+        fs::write(dir.join("filehash.db-shm"), b"shm").unwrap();
+        let db = dir.join("filehash.db");
+        let quiet = &mut |_: String, _: u8| {};
+        run(
+            Options {
+                source: dir.clone(),
+                db: db.clone(),
+                mode: Mode::Full,
+                recursive: false,
+                sample_percent: 0,
+            },
+            quiet,
+        )
+        .unwrap();
+        let records = load_records(&db).unwrap();
+        assert!(
+            records.iter().all(|row| !row.rel_path.ends_with(".db-wal")
+                && !row.rel_path.ends_with(".db-shm")),
+            "WAL / SHM 不应进入扫描结果"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn history_records_are_readable_for_managed_db() {
+        let dir = temp_dir("history");
+        let db = dir.join("filehash.db");
+        let connection = Connection::open(&db).unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        drop(connection);
+        append_history(&db, "scan", "done", 10, 10, 2, 1, 0, 0, "快速建档").unwrap();
+        append_history(&db, "scan", "partial", 10, 8, 1, 0, 0, 2, "完整检查 · 出错").unwrap();
+        let rows = read_history(&db, 100).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status, "partial");
+        assert_eq!(rows[1].status, "done");
         let _ = fs::remove_dir_all(dir);
     }
 }

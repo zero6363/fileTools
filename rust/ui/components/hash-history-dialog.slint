@@ -1,0 +1,163 @@
+import { Theme } from "../theme.slint";
+import { HashHistoryRow } from "../models.slint";
+import { AppButton, ButtonKind } from "./app-button.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// ⑳ 扫描记录：读取各扫描目录 filehash.db 里的 scan_history，与 Python 版表格对应。
+export component HashHistoryDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <[HashHistoryRow]> rows: [];
+    in property <string> summary-text: "";
+
+    callback close();
+
+    visible: root.open;
+    background: #00000066;
+    z: 500;
+
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => {}
+    }
+
+    card := Rectangle {
+        width: min(1280px, parent.width - 48px);
+        height: min(520px, parent.height - 40px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-modal + 4px;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.white;
+        clip: true;
+        drop-shadow-blur: 32px;
+        drop-shadow-color: #00000044;
+        drop-shadow-offset-y: 10px;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 12px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "扫描记录";
+                    font-size: 21px;
+                    font-weight: 600;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    width: 30px;
+                    height: 30px;
+                    clicked => { root.close(); }
+                    Text { text: "✕"; font-size: 16px; color: Theme.faint; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+
+            Text {
+                height: 22px;
+                text: root.summary-text;
+                font-size: 13.5px;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle { height: 1px; background: Theme.line-soft; }
+
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 220px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.line-soft;
+                background: Theme.white;
+                clip: true;
+
+                VerticalLayout {
+                    spacing: 0;
+
+                    Rectangle {
+                        height: 30px;
+                        background: Theme.surface-subtle;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 10px;
+                            spacing: 6px;
+
+                            Text { width: 200px; text: "时间"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 80px; text: "操作"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 70px; text: "状态"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 95px; text: "处理 / 总数"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 135px; text: "新增 / 更新 / 删除"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 44px; text: "失败"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: "说明"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                            Text { width: 190px; text: "扫描目录"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.line-soft; }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: max(records-body.preferred-height, self.height);
+                        vertical-scrollbar-policy: as-needed;
+                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                        records-body := VerticalLayout {
+                            width: parent.width;
+                            spacing: 0;
+
+                            for row[index] in root.rows : Rectangle {
+                                height: 30px;
+                                background: Math.mod(index, 2) == 0 ? Theme.white : Theme.surface-subtle;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
+
+                                    Text { width: 200px; text: row.time; font-size: 12.5px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 80px; text: row.op; font-size: 12.5px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
+                                    Text {
+                                        width: 70px;
+                                        text: row.status;
+                                        font-size: 12.5px;
+                                        color: row.kind == 2 ? Theme.danger : (row.kind == 0 ? Theme.success : Theme.warning);
+                                        vertical-alignment: center;
+                                    }
+                                    Text { width: 95px; text: row.count; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 135px; text: row.changes; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 44px; text: row.failed; font-size: 12.5px; color: row.kind == 2 ? Theme.danger : Theme.muted; vertical-alignment: center; }
+                                    Text { horizontal-stretch: 1; text: row.detail; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+                                    Text { width: 190px; text: row.root-path; font-size: 12px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+                                }
+                            }
+
+                            if root.rows.length == 0 : Text {
+                                height: 90px;
+                                text: "还没有扫描记录。先做一次扫描或补齐哈希，记录会写进各扫描目录的 filehash.db。";
+                                font-size: 13.5px;
+                                color: Theme.faint;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                AppButton { label: "关闭"; kind: ButtonKind.primary; clicked => { root.close(); } }
+            }
+        }
+    }
+}

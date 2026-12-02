@@ -124,7 +124,7 @@ export component GenericToolPage inherits Rectangle {
         }
 
         Text {
-            height: 52px;
+            height: min(52px, self.preferred-height);
             text: root.tip;
             font-size: 14.5px;
             color: Theme.muted;
@@ -431,7 +431,14 @@ export component GenericToolPage inherits Rectangle {
             if root.show-progress : HorizontalLayout {
                 height: 24px;
                 spacing: 10px;
-                padding-left: Theme.label-column + 12px;
+
+                Text {
+                    width: Theme.label-column;
+                    text: "进度：";
+                    font-size: 15.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
 
                 Rectangle {
                     horizontal-stretch: 1;

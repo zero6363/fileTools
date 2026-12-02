@@ -56,17 +56,8 @@ export component GroupingPage inherits Rectangle {
         spacing: 0px;
 
         PageHeader {
-            title: "① 文件分组";
-            description: "";
-        }
-
-        Text {
-            height: 54px;
-            width: parent.width;
-            text: "按数量：按后缀分组（.jpg / .txt / .mp4，* = 所有文件、任意后缀），每组数量可自定义；\n可先按文件名或文件大小升/降序排列，再依次切分每组（默认文件名升序）；\n按年月：按修改时间归入 年-月 文件夹。同名文件自动跳过，不覆盖。";
-            font-size: 14.5px;
-            color: Theme.muted;
-            vertical-alignment: top;
+            title: "01 文件分组";
+            description: "按数量或年月分组，可先排序再切分。";
         }
 
         Rectangle {
@@ -325,7 +316,7 @@ export component GroupingPage inherits Rectangle {
         }
 
         LogPanel {
-            height: root.log-expanded ? 200px : 48px;
+            height: root.log-expanded ? max(200px, root.height - 480px) : 48px;
             panel-min-height: 200px;
             lines: root.logs;
             clear => { root.log-clear(); }

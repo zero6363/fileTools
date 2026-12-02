@@ -7,6 +7,8 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Chunk<'a> {
@@ -71,6 +73,25 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
         }
     }
     left.len().cmp(&right.len())
+}
+
+/// 一次性算好的自然排序键：文本段 (0,0,text)，数字段 (1,位数,去前导零的数字)。
+/// 海量文件排序时用 `sort_by_cached_key` 调它，避免每次比较都重新 lower/chunks。
+pub type NaturalKey = Vec<(u8, usize, String)>;
+
+pub fn natural_key(text: &str) -> NaturalKey {
+    let lower = text.to_lowercase();
+    chunks(&lower)
+        .into_iter()
+        .map(|chunk| match chunk {
+            Chunk::Text(value) => (0, 0, value.to_string()),
+            Chunk::Num(value) => {
+                let digits = value.trim_start_matches('0');
+                let digits = if digits.is_empty() { "0" } else { digits };
+                (1, digits.len(), digits.to_string())
+            }
+        })
+        .collect()
 }
 
 /// 只判断路径是否占用：Windows 上比 `Path::exists()` 轻得多，
@@ -201,6 +222,20 @@ pub struct ApplyResult {
     pub errors: Vec<String>,
 }
 
+/// 本次批量改名的临时名标识：进程号 + 启动纳秒 + 批次序号。
+/// 不再复用「索引 + 原文件名」，避免上一次中断留下的 `.__tb_tmp_*`
+/// 让 `while path_exists` 在同名路径上反复试探。
+static TEMP_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn new_temp_run_id() -> String {
+    let seq = TEMP_RUN_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{:x}_{nanos:x}_{seq:x}", std::process::id())
+}
+
 /// 两阶段批量改名：先全部改到唯一临时名，再改成正式名。
 ///
 /// 第二阶段发现目标名被计划外文件占用时，把该项还原回原名并跳过，
@@ -208,9 +243,31 @@ pub struct ApplyResult {
 pub fn apply_two_phase(changes: &[Change], log: &mut impl FnMut(String)) -> ApplyResult {
     let mut result = ApplyResult::default();
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+    let total = changes.len();
+    // 整批共用一个唯一标识，正常情况下临时名一次就能命中空闲路径；
+    // 少量历史残留也只会多试一次，不再逐个下划线试探。
+    let run_id = new_temp_run_id();
+    let phase_started = Instant::now();
 
-    for (index, change) in changes.iter().enumerate() {
-        if !path_exists(&change.old) {
+    'changes: for (index, change) in changes.iter().enumerate() {
+        if total <= 50 {
+            log(format!(
+                "第一阶段 {}/{}：{}",
+                index + 1,
+                total,
+                change.old.display()
+            ));
+        }
+        let old_check_started = Instant::now();
+        let old_exists = path_exists(&change.old);
+        if old_check_started.elapsed().as_millis() >= 500 {
+            log(format!(
+                "诊断：检查原路径耗时 {:.2} 秒：{}",
+                old_check_started.elapsed().as_secs_f64(),
+                change.old.display()
+            ));
+        }
+        if !old_exists {
             result.skipped += 1;
             log(format!("跳过（原文件不存在）：{}", change.old.display()));
             continue;
@@ -220,18 +277,63 @@ pub fn apply_two_phase(changes: &[Change], log: &mut impl FnMut(String)) -> Appl
             .file_name()
             .map(|value| value.to_string_lossy().to_string())
             .unwrap_or_else(|| "item".to_string());
-        let mut temp = change
-            .old
-            .with_file_name(format!(".__tb_tmp_{index}_{name}"));
-        while path_exists(&temp) {
-            let current = temp
-                .file_name()
-                .map(|value| value.to_string_lossy().to_string())
-                .unwrap_or_default();
-            temp = temp.with_file_name(format!("{current}_"));
+        // 保留原名的前 32 个字符，崩溃后仍能看出临时项对应谁；批次 ID 保证不撞历史残留。
+        let mut hint: String = name.chars().take(32).collect();
+        while hint.ends_with('.') || hint.ends_with(' ') {
+            hint.pop();
         }
+        let temp_base = if hint.is_empty() {
+            format!(".__tb_tmp_{run_id}_{index}")
+        } else {
+            format!(".__tb_tmp_{run_id}_{index}_{hint}")
+        };
+        let mut temp_name = temp_base.clone();
+        let mut collisions = 0u32;
+        let temp_check_started = Instant::now();
+        while path_exists(&change.old.with_file_name(&temp_name)) {
+            collisions += 1;
+            if collisions > 1000 {
+                result.failed += 1;
+                let message = format!(
+                    "失败（第一阶段）：{} 临时名连续冲突超过 1000 次，未改名",
+                    change.old.display()
+                );
+                log(message.clone());
+                result.errors.push(message);
+                continue 'changes;
+            }
+            temp_name = format!("{temp_base}_{collisions}");
+        }
+        let temp = change.old.with_file_name(&temp_name);
+        if temp_check_started.elapsed().as_millis() >= 500 {
+            log(format!(
+                "诊断：检查临时名耗时 {:.2} 秒（冲突 {} 次）：{}",
+                temp_check_started.elapsed().as_secs_f64(),
+                collisions,
+                change.old.display()
+            ));
+        }
+        if collisions > 0 {
+            log(format!(
+                "提示：第 {} 项临时名冲突 {} 次，已避开为 {}",
+                index + 1,
+                collisions,
+                temp.display()
+            ));
+        }
+        let rename_started = Instant::now();
         match rename_light(&change.old, &temp) {
-            Ok(()) => staged.push((temp, change.new.clone(), change.old.clone())),
+            Ok(()) => {
+                let elapsed = rename_started.elapsed();
+                if elapsed.as_millis() >= 500 {
+                    log(format!(
+                        "诊断：第一阶段改名耗时 {:.2} 秒：{}",
+                        elapsed.as_secs_f64(),
+                        change.old.display()
+                    ));
+                }
+                staged.push((temp, change.new.clone(), change.old.clone()));
+            }
             Err(error) => {
                 result.failed += 1;
                 let message = format!("失败（第一阶段）：{} -> {error}", change.old.display());
@@ -240,9 +342,25 @@ pub fn apply_two_phase(changes: &[Change], log: &mut impl FnMut(String)) -> Appl
             }
         }
     }
+    if phase_started.elapsed().as_millis() >= 2_000 {
+        log(format!(
+            "诊断：第一阶段完成，用时 {:.2} 秒；已暂存 {} 项",
+            phase_started.elapsed().as_secs_f64(),
+            staged.len()
+        ));
+    }
 
     for (temp, target, original) in staged {
-        if path_exists(&target) {
+        let target_check_started = Instant::now();
+        let target_exists = path_exists(&target);
+        if target_check_started.elapsed().as_millis() >= 500 {
+            log(format!(
+                "诊断：检查目标名耗时 {:.2} 秒：{}",
+                target_check_started.elapsed().as_secs_f64(),
+                target.display()
+            ));
+        }
+        if target_exists {
             // 目标名被计划外文件占用：还原并跳过，绝不覆盖。
             let _ = rename_light(&temp, &original);
             result.failed += 1;
@@ -254,9 +372,18 @@ pub fn apply_two_phase(changes: &[Change], log: &mut impl FnMut(String)) -> Appl
             result.errors.push(message);
             continue;
         }
+        let rename_started = Instant::now();
         match rename_light(&temp, &target) {
             Ok(()) => {
                 result.success += 1;
+                let elapsed = rename_started.elapsed();
+                if elapsed.as_millis() >= 500 {
+                    log(format!(
+                        "诊断：第二阶段改名耗时 {:.2} 秒：{}",
+                        elapsed.as_secs_f64(),
+                        original.display()
+                    ));
+                }
                 log(format!(
                     "成功：{} -> {}",
                     original.display(),
@@ -346,6 +473,28 @@ mod tests {
         assert_eq!((result.success, result.failed), (0, 1));
         assert_eq!(fs::read(&a).unwrap(), b"A");
         assert_eq!(fs::read(&b).unwrap(), b"B");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_phase_is_not_blocked_by_stale_temp_names() {
+        let dir = temp_dir("stale");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, b"A").unwrap();
+        // 模拟上次中断留下的旧临时项：旧命名依赖索引和原名，可能大量堆积。
+        for index in 0..30 {
+            fs::write(dir.join(format!(".__tb_tmp_{index}_a.txt")), b"stale").unwrap();
+        }
+        let started = Instant::now();
+        let result = apply_two_phase(
+            &[Change { old: a.clone(), new: b.clone() }],
+            &mut |_| {},
+        );
+        assert_eq!((result.success, result.failed), (1, 0));
+        assert_eq!(fs::read(&b).unwrap(), b"A");
+        assert!(started.elapsed().as_secs() < 5);
+        assert_eq!(fs::read(dir.join(".__tb_tmp_0_a.txt")).unwrap(), b"stale");
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -90,7 +90,7 @@ export component VideoCompressPage inherits Rectangle {
             spacing: 0px;
 
         PageHeader {
-            title: "⑧ 视频常用压制";
+            title: "08 视频常用压制";
             description: "把视频批量压到 640p / 高清，或只换 mp4 容器；可直接拖入视频和文件夹。";
         }
 
@@ -467,7 +467,7 @@ export component VideoCompressPage inherits Rectangle {
         }
 
         Rectangle {
-            height: 380px;
+            height: min(380px, max(260px, root.height - 560px));
 
             VideoPendingList {
                 width: parent.width;

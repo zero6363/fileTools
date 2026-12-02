@@ -96,7 +96,7 @@ export component VideoPendingList inherits Rectangle {
             Text { width: 46px; text: "帧率"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
             Text { width: 104px; text: "编码"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
             Text { width: 58px; text: "字幕"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-            Text { width: 196px; text: "状态"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 150px; text: "状态"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
         }
 
         Rectangle { height: 1px; background: Theme.line-soft; }
@@ -201,7 +201,7 @@ export component VideoPendingList inherits Rectangle {
                         Text { width: 58px; text: item.subtitle; font-size: 14px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
 
                         Rectangle {
-                            width: 196px;
+                            width: 150px;
                             height: parent.height;
 
                             VerticalLayout {

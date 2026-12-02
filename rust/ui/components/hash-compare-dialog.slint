@@ -62,11 +62,11 @@ export component HashCompareDialog inherits Rectangle {
                     color: Theme.text;
                     vertical-alignment: center;
                 }
-                AppButton {
-                    label: "关闭";
-                    compact: true;
-                    kind: ButtonKind.ghost;
+                TouchArea {
+                    width: 30px;
+                    height: 30px;
                     clicked => { root.close(); }
+                    Text { text: "✕"; font-size: 16px; color: Theme.faint; horizontal-alignment: center; vertical-alignment: center; }
                 }
             }
 

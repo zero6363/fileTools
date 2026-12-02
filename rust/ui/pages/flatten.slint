@@ -43,17 +43,8 @@ export component FlattenPage inherits Rectangle {
         spacing: 0px;
 
         PageHeader {
-            title: "③ 移动到根目录";
-            description: "";
-        }
-
-        Text {
-            height: 54px;
-            width: parent.width;
-            text: "把子目录里的文件全部移动到根目录。默认遇到同名文件跳过不移动；\n勾选后自动改名移动，两种模式都不会覆盖已有文件。\n移动完成后默认删除变空的子文件夹（含嵌套空目录，根目录本身保留）。";
-            font-size: 14.5px;
-            color: Theme.muted;
-            vertical-alignment: top;
+            title: "03 移动到根目录";
+            description: "把子目录文件移到根目录，可递归并清理空目录。";
         }
 
         Rectangle {
@@ -147,7 +138,7 @@ export component FlattenPage inherits Rectangle {
         }
 
         LogPanel {
-            height: root.log-expanded ? 200px : 48px;
+            height: root.log-expanded ? max(200px, root.height - 330px) : 48px;
             panel-min-height: 200px;
             lines: root.logs;
             clear => { root.log-clear(); }
