@@ -10,11 +10,13 @@
 //! - `precheck` 快速预检：只读，不算哈希；
 //! - `full`     完整建档：改库，算 SHA-256；
 //! - `verify`   完整检查：只读，算 SHA-256；
-//! - `sample`   随机完整检查：只读，从库里按体积均匀抽样重算。
+//! - `sample`   库内抽查：只读，从库里按体积均匀抽样重算。
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::TimeZone;
@@ -90,7 +92,7 @@ impl Mode {
             Mode::Precheck => "快速预检·只读",
             Mode::Full => "完整建档·改库校验",
             Mode::Verify => "完整检查·只读校验",
-            Mode::Sample => "随机完整检查·只读抽查",
+            Mode::Sample => "库内抽查·只读",
         }
     }
 
@@ -124,8 +126,27 @@ pub struct Summary {
     pub same: usize,
     pub hashed: usize,
     pub errors: usize,
+    /// 用户中途点了「停止」：结果只包含停止前已处理的部分。
+    pub cancelled: bool,
+    /// 实际处理过的文件数；停止时用它说明“已扫描多少”，不是目录总数。
+    pub processed: usize,
     /// 本次扫描产生差异的行，直接供底部结果表使用。
     pub rows: Vec<DiffRow>,
+}
+
+/// 扫描线程的停止请求。同一时间只允许一个扫描任务，因此用进程级开关即可。
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+pub fn request_cancel() {
+    CANCEL.store(true, Ordering::SeqCst);
+}
+
+pub fn clear_cancel() {
+    CANCEL.store(false, Ordering::SeqCst);
+}
+
+fn cancelled() -> bool {
+    CANCEL.load(Ordering::SeqCst)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +177,7 @@ impl DiffKind {
             DiffKind::New => "新增",
             DiffKind::Changed => "变更",
             DiffKind::Missing => "缺失",
-            DiffKind::Restored => "恢复",
+            DiffKind::Restored => "新增",
             DiffKind::Filled => "补哈希",
         }
     }
@@ -166,6 +187,8 @@ impl DiffKind {
 pub struct DiffRow {
     pub kind: DiffKind,
     pub rel_path: String,
+    /// 跨库检索时记录所属扫描根目录；单库为空。
+    pub root: String,
     pub size: Option<u64>,
     pub mtime: Option<f64>,
     pub last_hash_time: Option<f64>,
@@ -467,7 +490,7 @@ pub fn load_records(db_path: &Path) -> Result<Vec<DiffRow>, String> {
     let rows = stmt
         .query_map([], |row| {
             Ok(DiffRow {
-                kind: DiffKind::Same,
+                root: String::new(), kind: DiffKind::Same,
                 rel_path: row.get(0)?,
                 sha256: row.get(1)?,
                 size: row.get::<_, Option<i64>>(2)?.map(|value| value.max(0) as u64),
@@ -489,6 +512,173 @@ pub fn load_records(db_path: &Path) -> Result<Vec<DiffRow>, String> {
             row
         })
         .collect())
+}
+
+/// 「所有管理目录」搜索：在单个库里按路径或 SHA256 前缀检索。
+/// SQL 先过滤，避免跨库时把整库记录全部搬进内存。
+pub fn search_records(
+    db_path: &Path,
+    keyword: &str,
+    by_sha: bool,
+    include_missing: bool,
+) -> Result<Vec<DiffRow>, String> {
+    if !db_path.is_file() {
+        return Err(format!("库不存在：{}", db_path.display()));
+    }
+    let keyword = keyword.trim().to_lowercase();
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("打开库失败：{error}"))?;
+    let mut sql = String::from(
+        "SELECT rel_path, sha256, file_size, mtime, last_hash_time, status
+         FROM file_records WHERE 1=1",
+    );
+    if !include_missing {
+        sql.push_str(" AND status <> 'deleted'");
+    }
+    if !keyword.is_empty() {
+        if by_sha {
+            sql.push_str(" AND lower(ifnull(sha256, '')) LIKE ?1 || '%'");
+        } else {
+            sql.push_str(" AND lower(rel_path) LIKE '%' || ?1 || '%'");
+        }
+    }
+    sql.push_str(" ORDER BY rel_path COLLATE NOCASE");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|error| format!("查询失败：{error}"))?;
+    let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DiffRow> {
+        Ok(DiffRow {
+            root: String::new(), kind: DiffKind::Same,
+            rel_path: row.get(0)?,
+            sha256: row.get(1)?,
+            size: row.get::<_, Option<i64>>(2)?.map(|value| value.max(0) as u64),
+            mtime: row.get(3)?,
+            last_hash_time: row.get(4)?,
+            note: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        })
+    };
+    let mapped = if keyword.is_empty() {
+        stmt.query_map([], mapper)
+    } else {
+        stmt.query_map(params![keyword], mapper)
+    }
+    .map_err(|error| format!("读取失败：{error}"))?;
+    Ok(mapped
+        .flatten()
+        .map(|mut row| {
+            if row.note.eq_ignore_ascii_case("deleted") {
+                row.kind = DiffKind::Missing;
+                row.note = "库里标记为缺失".into();
+            } else {
+                row.note = "库里记录".into();
+            }
+            row
+        })
+        .collect())
+}
+
+/// 「查看结果」里按选中的相对路径重新算哈希。只返回有差异的行；
+/// 一致的记录不返回，文件不存在的返回 Missing，库内标记 deleted 但文件仍在的返回 Restored。
+#[derive(Debug, Default, Clone)]
+pub struct SelectedCheck {
+    pub rows: Vec<DiffRow>,
+    pub checked: usize,
+    pub cancelled: bool,
+}
+
+pub fn check_selected(
+    db_path: &Path,
+    root: &Path,
+    rels: &[String],
+    log: &mut impl FnMut(String, u8),
+    progress: &mut impl FnMut(usize, usize),
+) -> Result<SelectedCheck, String> {
+    let records: HashMap<String, DiffRow> = load_records(db_path)?
+        .into_iter()
+        .map(|row| (row.rel_path.to_lowercase(), row))
+        .collect();
+    let total = rels.len();
+    let mut outcome = SelectedCheck::default();
+    for (position, rel) in rels.iter().enumerate() {
+        if cancelled() {
+            outcome.cancelled = true;
+            break;
+        }
+        progress(position, total);
+        let Some(record) = records.get(&rel.to_lowercase()) else {
+            log(format!("跳过（库内无记录）：{rel}"), 2);
+            continue;
+        };
+        let absolute = root.join(rel.replace('\\', "/"));
+        let metadata = match fs::metadata(&absolute) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => {
+                outcome.checked += 1;
+                outcome.rows.push(DiffRow {
+                    root: String::new(), kind: DiffKind::Missing,
+                    rel_path: record.rel_path.clone(),
+                    size: record.size,
+                    mtime: record.mtime,
+                    last_hash_time: record.last_hash_time,
+                    sha256: None,
+                    note: "文件不存在".into(),
+                });
+                log(format!("缺失  {}", record.rel_path), 2);
+                continue;
+            }
+        };
+        let digest = match sha256_file(&absolute) {
+            Ok(digest) => digest,
+            Err(error) => {
+                log(format!("跳过（读取失败）：{}：{error}", record.rel_path), 2);
+                continue;
+            }
+        };
+        outcome.checked += 1;
+        let stored = record.sha256.as_deref().unwrap_or("").trim();
+        let kind = if stored.is_empty() {
+            DiffKind::Filled
+        } else if stored.eq_ignore_ascii_case(&digest) {
+            if record.kind == DiffKind::Missing {
+                DiffKind::Restored
+            } else {
+                DiffKind::Same
+            }
+        } else {
+            DiffKind::Changed
+        };
+        if kind == DiffKind::Same {
+            continue;
+        }
+        let new_size = metadata.len();
+        let new_mtime = mtime_secs(&metadata);
+        let detail = change_detail(record.size, Some(new_size), record.mtime, Some(new_mtime));
+        let note = match kind {
+            DiffKind::Changed if detail.is_empty() => "内容变化".to_string(),
+            DiffKind::Changed => detail,
+            DiffKind::Filled => "库内缺哈希，已补算".to_string(),
+            DiffKind::Restored => "库内标记缺失，文件仍在".to_string(),
+            _ => "检查结果".to_string(),
+        };
+        outcome.rows.push(DiffRow {
+            kind,
+            root: String::new(),
+            rel_path: record.rel_path.clone(),
+            size: Some(new_size),
+            mtime: Some(new_mtime),
+            last_hash_time: Some(now_secs()),
+            sha256: Some(digest),
+            note,
+        });
+        log(
+            format!("{}  {}", kind.label(), record.rel_path),
+            if kind == DiffKind::Changed { 2 } else { 0 },
+        );
+    }
+    if !outcome.cancelled {
+        progress(total, total);
+    }
+    Ok(outcome)
 }
 
 /// 只补齐库里还没有 SHA256 的有效记录；不动已有哈希。
@@ -533,6 +723,10 @@ pub fn fill_missing_with_progress(
     let total_pending = pending.len();
     progress(0, total_pending);
     for (index, (id, rel, size)) in pending.into_iter().enumerate() {
+        if cancelled() {
+            summary.cancelled = true;
+            break;
+        }
         progress(index + 1, total_pending);
         let absolute = root.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
         if !absolute.is_file() {
@@ -554,7 +748,7 @@ pub fn fill_missing_with_progress(
                 summary.filled += 1;
                 summary.hashed += 1;
                 summary.rows.push(DiffRow {
-                    kind: DiffKind::Filled,
+                    root: String::new(), kind: DiffKind::Filled,
                     rel_path: rel,
                     size: size.map(|value| value.max(0) as u64),
                     mtime: None,
@@ -569,23 +763,43 @@ pub fn fill_missing_with_progress(
             }
         }
     }
+    summary.processed = summary.filled + summary.errors;
     let _ = append_history(
         db_path,
         "fill",
-        if summary.errors > 0 { "partial" } else { "done" },
+        if summary.cancelled {
+            "cancelled"
+        } else if summary.errors > 0 {
+            "partial"
+        } else {
+            "done"
+        },
         summary.files as i64,
         summary.filled as i64,
         0,
         summary.filled as i64,
         0,
         summary.errors as i64,
-        "补齐哈希",
+        if summary.cancelled {
+            "补齐哈希（已停止）"
+        } else {
+            "补齐哈希"
+        },
     );
     log(
-        format!(
-            "补齐完成：{} 条｜成功 {}｜缺失/失败 {}",
-            summary.files, summary.filled, summary.errors
-        ),
+        if summary.cancelled {
+            format!(
+                "补齐已停止：已处理 {} 条｜成功 {}｜缺失/失败 {}",
+                summary.filled + summary.errors,
+                summary.filled,
+                summary.errors
+            )
+        } else {
+            format!(
+                "补齐完成：{} 条｜成功 {}｜缺失/失败 {}",
+                summary.files, summary.filled, summary.errors
+            )
+        },
         1,
     );
     Ok(summary)
@@ -957,6 +1171,50 @@ fn now_secs() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// 差异状态里的简短明细，例如「大小-700 MB · 时间+2小时」。
+fn change_detail(
+    old_size: Option<u64>,
+    new_size: Option<u64>,
+    old_mtime: Option<f64>,
+    new_mtime: Option<f64>,
+) -> String {
+    let mut parts = Vec::new();
+    if let (Some(old), Some(new)) = (old_size, new_size) {
+        if old != new {
+            let (sign, diff) = if new > old {
+                ("+", new - old)
+            } else {
+                ("-", old - new)
+            };
+            parts.push(format!(
+                "大小{sign}{}",
+                sample_size_text(diff).replace(' ', "")
+            ));
+        }
+    }
+    if let (Some(old), Some(new)) = (old_mtime, new_mtime) {
+        let diff = new - old;
+        if diff.abs() >= 1.0 {
+            let sign = if diff > 0.0 { "+" } else { "-" };
+            parts.push(format!("时间{sign}{}", change_duration_text(diff.abs())));
+        }
+    }
+    parts.join(" · ")
+}
+
+fn change_duration_text(seconds: f64) -> String {
+    let seconds = seconds.round().max(1.0) as u64;
+    if seconds >= 86_400 {
+        format!("{}天", seconds / 86_400)
+    } else if seconds >= 3_600 {
+        format!("{}小时", seconds / 3_600)
+    } else if seconds >= 60 {
+        format!("{}分钟", seconds / 60)
+    } else {
+        format!("{seconds}秒")
+    }
 }
 
 fn mtime_secs(metadata: &fs::Metadata) -> f64 {
@@ -1810,6 +2068,7 @@ pub fn merge_dbs_with_progress(
 }
 
 pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary, String> {
+    clear_cancel();
     run_with_progress(options, log, &mut |_, _| {})
 }
 
@@ -1875,6 +2134,11 @@ pub fn run_with_progress(
     // 库文件本身不算扫描对象（它就在源目录里）。
     files.retain(|(_, absolute, _, _)| absolute != &db_path);
     summary.files = files.len();
+    if cancelled() {
+        summary.cancelled = true;
+        log("已停止：目录枚举阶段取消。".into(), 1);
+        return Ok(summary);
+    }
     if files.is_empty() {
         log("未找到文件。".into(), 0);
         progress(0, 0);
@@ -2070,6 +2334,10 @@ pub fn run_with_progress(
     let mut last_rowid = 0i64;
     let mut processed = 0usize;
     loop {
+        if cancelled() {
+            summary.cancelled = true;
+            break;
+        }
         let chunk: Vec<(i64, TodoRow)> = {
             let mut statement = connection
                 .prepare(
@@ -2140,7 +2408,7 @@ pub fn run_with_progress(
                 summary.new += 1;
                 let last = if digest.is_some() { Some(now_secs()) } else { None };
                 summary.rows.push(DiffRow {
-                    kind: DiffKind::New,
+                    root: String::new(), kind: DiffKind::New,
                     rel_path: rel.to_string(),
                     size: Some(size as u64),
                     mtime: Some(mtime),
@@ -2196,7 +2464,7 @@ pub fn run_with_progress(
                     pending += 1;
                 }
                 summary.rows.push(DiffRow {
-                    kind: DiffKind::Restored,
+                    root: String::new(), kind: DiffKind::Restored,
                     rel_path: rel.to_string(),
                     size: Some(size as u64),
                     mtime: Some(mtime),
@@ -2230,7 +2498,7 @@ pub fn run_with_progress(
                         pending += 1;
                     }
                     summary.rows.push(DiffRow {
-                        kind: DiffKind::Filled,
+                        root: String::new(), kind: DiffKind::Filled,
                         rel_path: rel.to_string(),
                         size: Some(size as u64),
                         mtime: Some(mtime),
@@ -2264,13 +2532,21 @@ pub fn run_with_progress(
                     pending += 1;
                 }
                 summary.rows.push(DiffRow {
-                    kind: DiffKind::Changed,
+                    root: String::new(), kind: DiffKind::Changed,
                     rel_path: rel.to_string(),
                     size: Some(size as u64),
                     mtime: Some(mtime),
                     last_hash_time: Some(now_secs()),
                     sha256: Some(digest.clone()),
-                    note: "SHA256 已变化".into(),
+                    note: {
+                        let detail = change_detail(
+                            row.old_size.map(|value| value.max(0) as u64),
+                            Some(size.max(0) as u64),
+                            row.old_mtime,
+                            Some(mtime),
+                        );
+                        if detail.is_empty() { "内容变化".into() } else { detail }
+                    },
                 });
                 log(
                     format!(
@@ -2300,23 +2576,43 @@ pub fn run_with_progress(
                 pending += 1;
             }
             summary.rows.push(DiffRow {
-                kind: DiffKind::Changed,
+                root: String::new(), kind: DiffKind::Changed,
                 rel_path: rel.to_string(),
                 size: Some(size as u64),
                 mtime: Some(mtime),
                 last_hash_time: None,
                 sha256: None,
-                note: "大小或修改时间不同".into(),
+                note: {
+                    let detail = change_detail(
+                        row.old_size.map(|value| value.max(0) as u64),
+                        Some(size.max(0) as u64),
+                        row.old_mtime,
+                        Some(mtime),
+                    );
+                    if detail.is_empty() { "内容变化".into() } else { detail }
+                },
             });
             log(format!("变更　{rel}（大小或修改时间不同）"), 2);
             maybe_commit!();
         }
     }
-    progress(total_files, total_files);
+    summary.processed = summary.same + processed;
+    if summary.cancelled {
+        log(
+            format!(
+                "已停止：已扫描 {}/{} 个文件，结果保留为部分数据。",
+                summary.processed, total_files
+            ),
+            1,
+        );
+    } else {
+        progress(total_files, total_files);
+    }
 
     // 库里存在、磁盘上已没有的记录（用 TEMP seen 做反连接，不再全表装 HashSet）
     let mut missing_rows = Vec::new();
-    {
+    if !summary.cancelled {
+        {
         let mut statement = connection
             .prepare(
                 "SELECT id, rel_path, sha256, file_size, mtime, last_hash_time
@@ -2344,7 +2640,7 @@ pub fn run_with_progress(
     for (id, rel, sha, size, mtime, last) in missing_rows {
         summary.missing += 1;
         summary.rows.push(DiffRow {
-            kind: DiffKind::Missing,
+            root: String::new(), kind: DiffKind::Missing,
             rel_path: rel.clone(),
             size: size.map(|value| value as u64),
             mtime,
@@ -2362,6 +2658,7 @@ pub fn run_with_progress(
             }
         }
     }
+    }
 
     drop(insert_stmt);
     drop(restore_stmt);
@@ -2373,27 +2670,44 @@ pub fn run_with_progress(
     if let Some(tx) = transaction.take() {
         tx.commit().map_err(|error| format!("提交失败：{error}"))?;
         let _ = pending;
-        let status = if summary.errors > 0 { "partial" } else { "done" };
+        let status = if summary.cancelled {
+            "cancelled"
+        } else if summary.errors > 0 {
+            "partial"
+        } else {
+            "done"
+        };
         let _ = record_history(&connection, options.mode, &summary, status);
     }
 
     log(
-        format!(
-            "完成：文件 {} 个｜新增 {}｜变更 {}｜缺失 {}｜补哈希 {}｜一致 {}｜失败 {}",
-            summary.files,
-            summary.new,
-            summary.changed,
-            summary.missing,
-            summary.filled,
-            summary.same,
-            summary.errors
-        ),
+        if summary.cancelled {
+            format!(
+                "已停止：文件 {} 个｜已处理差异 新增 {}｜变更 {}｜补哈希 {}｜失败 {}",
+                summary.files,
+                summary.new,
+                summary.changed,
+                summary.filled,
+                summary.errors
+            )
+        } else {
+            format!(
+                "完成：文件 {} 个｜新增 {}｜变更 {}｜缺失 {}｜补哈希 {}｜一致 {}｜失败 {}",
+                summary.files,
+                summary.new,
+                summary.changed,
+                summary.missing,
+                summary.filled,
+                summary.same,
+                summary.errors
+            )
+        },
         if summary.errors > 0 { 2 } else { 1 },
     );
     Ok(summary)
 }
 
-/// 随机完整检查：从库里已算哈希的记录随机抽取，按文件体积百分比近似选样。
+/// 库内抽查：从库里已算哈希的记录随机抽取，按文件体积百分比近似选样。
 fn sample(
     connection: &Connection,
     root: &Path,
@@ -2470,6 +2784,10 @@ fn sample(
     let picked_total = picked.len();
     progress(0, picked_total);
     for (done, position) in picked.into_iter().enumerate() {
+        if cancelled() {
+            summary.cancelled = true;
+            break;
+        }
         progress(done + 1, picked_total);
         let (rel, expected, size) = &rows[position];
         let absolute = root.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
@@ -2480,7 +2798,7 @@ fn sample(
                 if &digest == expected {
                     summary.same += 1;
                     summary.rows.push(DiffRow {
-                        kind: DiffKind::Same,
+                        root: String::new(), kind: DiffKind::Same,
                         rel_path: rel.clone(),
                         size: Some(*size as u64),
                         mtime: None,
@@ -2491,7 +2809,7 @@ fn sample(
                 } else {
                     summary.changed += 1;
                     summary.rows.push(DiffRow {
-                        kind: DiffKind::Changed,
+                        root: String::new(), kind: DiffKind::Changed,
                         rel_path: rel.clone(),
                         size: Some(*size as u64),
                         mtime: None,
@@ -2514,7 +2832,7 @@ fn sample(
                 summary.errors += 1;
                 summary.missing += 1;
                 summary.rows.push(DiffRow {
-                    kind: DiffKind::Missing,
+                    root: String::new(), kind: DiffKind::Missing,
                     rel_path: rel.clone(),
                     size: Some(*size as u64),
                     mtime: None,
@@ -2526,11 +2844,19 @@ fn sample(
             }
         }
     }
+    summary.processed = summary.files;
     log(
-        format!(
-            "抽查完成：{} 条｜一致 {}｜内容变化 {}｜读取失败 {}",
-            summary.files, summary.same, summary.changed, summary.errors
-        ),
+        if summary.cancelled {
+            format!(
+                "抽查已停止：已处理 {} 条｜一致 {}｜内容变化 {}｜读取失败 {}",
+                summary.files, summary.same, summary.changed, summary.errors
+            )
+        } else {
+            format!(
+                "抽查完成：{} 条｜一致 {}｜内容变化 {}｜读取失败 {}",
+                summary.files, summary.same, summary.changed, summary.errors
+            )
+        },
         1,
     );
     Ok(summary)
@@ -2946,7 +3272,7 @@ mod tests {
         let dir = temp_dir("write-selected");
         let db = dir.join("filehash.db");
         let rows = vec![DiffRow {
-            kind: DiffKind::New,
+            root: String::new(), kind: DiffKind::New,
             rel_path: "a.txt".into(),
             size: Some(3),
             mtime: Some(1.0),
@@ -2961,7 +3287,7 @@ mod tests {
         assert_eq!(records[0].sha256.as_deref(), Some("abc"));
 
         let missing = vec![DiffRow {
-            kind: DiffKind::Missing,
+            root: String::new(), kind: DiffKind::Missing,
             rel_path: "a.txt".into(),
             size: None,
             mtime: None,

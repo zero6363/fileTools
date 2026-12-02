@@ -166,6 +166,7 @@ export component AppWindow inherits Window {
     in-out property <bool> image-force: false;
     in-out property <bool> image-enable-log: false;
     // ⑳ ReSoBackup：备份 / 恢复两组独立参数
+    in-out property <int> rs-mode: 0;
     in-out property <string> rs-backup-source: "";
     in-out property <string> rs-backup-output: "";
     in-out property <string> rs-restore-source: "";
@@ -176,6 +177,17 @@ export component AppWindow inherits Window {
     in-out property <string> rs-restore-password: "";
     in-out property <bool> rs-encrypt: false;
     in-out property <bool> rs-encrypt-filename: false;
+    in-out property <string> rs-backup-source-note: "选择文件后显示大小";
+    in-out property <string> rs-backup-shard-note: "单片大小按文件大小 ÷ 阈值估算";
+    in-out property <string> rs-backup-estimate-main: "选择文件后计算分片命名";
+    in-out property <string> rs-backup-estimate-sub: "不会修改或删除源文件";
+    in-out property <string> rs-restore-summary: "选择 .rsmeta 或 .rs001 后自动识别";
+    in-out property <string> rs-restore-detail: "支持 .rsmeta / .rs001 · 恢复后校验 SHA-256";
+    in-out property <int> rs-restore-state: 0;
+    in-out property <bool> rs-restore-encrypted: false;
+    in-out property <bool> rs-restore-password-enabled: false;
+    in-out property <string> rs-restore-estimate-main: "选择分片后显示输出文件";
+    in-out property <string> rs-restore-estimate-sub: "目标已存在时自动加 _1";
     // ⑳ 硬盘哈希扫描
     in-out property <[HashRow]> hash-rows: [];
     in-out property <[HashRoot]> hash-roots: [];
@@ -183,6 +195,8 @@ export component AppWindow inherits Window {
     in-out property <[string]> hash-root-options: [];
     in-out property <string> hash-search: "";
     in-out property <int> hash-search-kind: 0;
+    /// 0=当前目录，1=所有管理目录（跨库只读检索）。
+    in-out property <int> hash-search-scope: 0;
     in-out property <bool> hash-include-missing: true;
     in-out property <int> hash-filter: 0;
     in-out property <int> hash-all-count: 0;
@@ -193,9 +207,16 @@ export component AppWindow inherits Window {
     in-out property <int> hash-uncomputed-count: 0;
     in-out property <bool> hash-has-pending: false;
     in-out property <bool> hash-rows-writable: false;
+    /// 跨库检索结果视图（只读，多显示所属目录列）。
+    in-out property <bool> hash-multi-view: false;
+    /// 查看库时允许勾选并可右键检查哈希；建档结果只读。
+    in-out property <bool> hash-selectable: false;
+    /// 当前跨页勾选的行数；页面据此在“筛选标签 / 选择上下文条”之间切换。
+    in-out property <int> hash-selected-count: 0;
     in-out property <int> hash-total: 0;
     in-out property <int> hash-page: 1;
     in-out property <int> hash-pages: 1;
+    in-out property <string> hash-page-input: "";
     in-out property <string> hash-range-text: "共 0 条";
     in-out property <string> hash-db-info: "尚无数据库";
     in-out property <string> hash-scan-summary: "";
@@ -275,6 +296,8 @@ export component AppWindow inherits Window {
     callback rs-browse-restore-output();
     callback rs-start-backup();
     callback rs-start-restore();
+    callback rs-refresh-info();
+    callback rs-reset();
     callback hash-source-edited();
     callback hash-browse-source();
     callback hash-paste-source();
@@ -287,14 +310,19 @@ export component AppWindow inherits Window {
     callback hash-parent();
     callback hash-search-run();
     callback hash-search-kind-set(int);
+    callback hash-search-scope-set(int);
     callback hash-include-missing-changed(bool);
     callback hash-export();
     callback hash-page-prev();
     callback hash-page-next();
+    callback hash-page-jump();
     callback hash-filter-set(int);
     callback hash-toggle-row(int);
+    callback hash-row-click(int, bool, bool);
+    callback hash-row-right-click(int);
     callback hash-row-menu(int, length, length);
     callback hash-copy-path(int);
+    callback hash-copy-rel(int);
     callback hash-reveal(int);
     callback hash-root-add();
     callback hash-root-remove();
@@ -323,6 +351,7 @@ export component AppWindow inherits Window {
     callback hash-select-all();
     callback hash-select-none();
     callback hash-write-db();
+    callback hash-check-selected();
     callback tool-files-dropped([string]);
     pure callback tool-dropped-files(data-transfer) -> [string];
 
@@ -522,7 +551,7 @@ export component AppWindow inherits Window {
         "只处理当前层 .txt；首行为空跳过；非法字符直接去掉，重名加 _1/_2。",
         "zip 读标志位；7z 读 next header；rar 只做保守判断，判不了会列出来。只移动加密包，绝不覆盖。",
         "备份：输入文件填要备份的文件，输出目录填分片存放位置；恢复：输入文件填 .rsmeta 或 .rs.NNN，密码填备份时的密码。与 Go/Python 版格式逐字节兼容。",
-        "快速=只比大小和时间；完整=算 SHA-256；随机完整检查从库里按体积均匀抽样。改库模式会写入 filehash.db，只读模式只列差异。",
+        "快速=只比大小和时间；完整=算 SHA-256；库内抽查从库里按体积均匀抽样。改库模式会写入 filehash.db，只读模式只列差异。",
         "直接调用 robocopy.exe：/E /MT:线程数 /R:1 /W:2 /XJ，不用 /MIR；返回码 0–7 算正常。线程数建议 8–16：机械硬盘或网络共享通常 4–16 更稳，SSD 可到 32；继续加大受磁盘/网络带宽限制，未必更快（上限 128）。",
     ];
 
@@ -598,7 +627,7 @@ export component AppWindow inherits Window {
         : root.current-page == 7 ? ["极速转封装", "640p", "高清", "自定义"]
         : root.current-page == 10 ? ["自动", "统一 mka"]
         : root.current-page == 19 ? ["备份", "恢复"]
-        : root.current-page == 20 ? ["快速建档", "快速预检", "完整建档", "完整检查", "随机完整检查", "合并库（向上/子目录）", "导出 CSV"]
+        : root.current-page == 20 ? ["快速建档", "快速预检", "完整建档", "完整检查", "库内抽查", "合并库（向上/子目录）", "导出 CSV"]
         : [];
 
     callback tool-page-changed(int);
@@ -893,6 +922,7 @@ export component AppWindow inherits Window {
             if root.current-page == 19 : ResoBackupPage {
                 width: parent.width;
                 height: parent.height;
+                mode <=> root.rs-mode;
                 backup-source <=> root.rs-backup-source;
                 backup-output <=> root.rs-backup-output;
                 restore-source <=> root.rs-restore-source;
@@ -903,6 +933,17 @@ export component AppWindow inherits Window {
                 restore-password <=> root.rs-restore-password;
                 encrypt <=> root.rs-encrypt;
                 encrypt-filename <=> root.rs-encrypt-filename;
+                backup-source-note <=> root.rs-backup-source-note;
+                backup-shard-note <=> root.rs-backup-shard-note;
+                backup-estimate-main <=> root.rs-backup-estimate-main;
+                backup-estimate-sub <=> root.rs-backup-estimate-sub;
+                restore-summary <=> root.rs-restore-summary;
+                restore-detail <=> root.rs-restore-detail;
+                restore-state <=> root.rs-restore-state;
+                restore-encrypted <=> root.rs-restore-encrypted;
+                restore-password-enabled <=> root.rs-restore-password-enabled;
+                restore-estimate-main <=> root.rs-restore-estimate-main;
+                restore-estimate-sub <=> root.rs-restore-estimate-sub;
                 logs <=> root.tool-logs;
                 status-note <=> root.tool-status;
                 running <=> root.tool-running;
@@ -918,6 +959,8 @@ export component AppWindow inherits Window {
                 browse-restore-output => { root.rs-browse-restore-output(); }
                 start-backup => { root.rs-start-backup(); }
                 start-restore => { root.rs-start-restore(); }
+                refresh-info => { root.rs-refresh-info(); }
+                reset => { root.rs-reset(); }
                 log-clear => { root.logs-clear(); }
                 log-copy => { root.logs-copy(); }
             }
@@ -934,6 +977,8 @@ export component AppWindow inherits Window {
                 done-sound <=> root.hash-done-sound;
                 search-text <=> root.hash-search;
                 search-kind-index <=> root.hash-search-kind;
+                search-scope-index <=> root.hash-search-scope;
+                multi-view: root.hash-multi-view;
                 include-missing <=> root.hash-include-missing;
                 filter-index <=> root.hash-filter;
                 all-count: root.hash-all-count;
@@ -944,11 +989,14 @@ export component AppWindow inherits Window {
                 uncomputed-count: root.hash-uncomputed-count;
                 has-pending: root.hash-has-pending;
                 rows-writable: root.hash-rows-writable;
+                selectable: root.hash-selectable;
+                selected-count: root.hash-selected-count;
                 list-summary: root.hash-list-summary;
                 rows: root.hash-rows;
                 total: root.hash-total;
                 page: root.hash-page;
                 pages: root.hash-pages;
+                page-input: root.hash-page-input;
                 range-text: root.hash-range-text;
                 db-info: root.hash-db-info;
                 scan-summary: root.hash-scan-summary;
@@ -987,14 +1035,19 @@ export component AppWindow inherits Window {
                 parent-db => { root.hash-parent(); }
                 search => { root.hash-search-run(); }
                 search-kind-set(index) => { root.hash-search-kind-set(index); }
+                search-scope-set(index) => { root.hash-search-scope-set(index); }
                 include-missing-changed(value) => { root.hash-include-missing-changed(value); }
                 export-csv => { root.hash-export(); }
                 page-prev => { root.hash-page-prev(); }
                 page-next => { root.hash-page-next(); }
+                page-jump => { root.hash-page-jump(); }
                 filter(kind) => { root.hash-filter-set(kind); }
                 toggle-row(index) => { root.hash-toggle-row(index); }
+                row-click(index, ctrl, shift) => { root.hash-row-click(index, ctrl, shift); }
+                row-right-click(index) => { root.hash-row-right-click(index); }
                 row-menu(index, x, y) => { root.hash-row-menu(index, x, y); }
                 copy-path(index) => { root.hash-copy-path(index); }
+                copy-rel(index) => { root.hash-copy-rel(index); }
                 reveal(index) => { root.hash-reveal(index); }
                 log-clear => { root.logs-clear(); }
                 log-copy => { root.logs-copy(); }
@@ -1011,6 +1064,7 @@ export component AppWindow inherits Window {
                 select-all => { root.hash-select-all(); }
                 select-none => { root.hash-select-none(); }
                 write-db => { root.hash-write-db(); }
+                check-selected => { root.hash-check-selected(); }
             }
 
             if root.current-page > 3 && root.current-page != 5 && root.current-page != 6 && root.current-page != 7 && root.current-page != 8 && root.current-page != 13 && root.current-page != 19 && root.current-page != 20 : GenericToolPage {

@@ -1,7 +1,6 @@
 import { Theme } from "../theme.slint";
 import { LogLine, HashRow, HashMirrorRow, HashDupRow, HashHistoryRow, PathDropBridge } from "../models.slint";
 import { PageHeader } from "../components/page-header.slint";
-import { TextField } from "../components/text-field.slint";
 import { SelectField } from "../components/select-field.slint";
 import { EditableCombo } from "../components/editable-combo.slint";
 import { NumberField } from "../components/number-field.slint";
@@ -9,7 +8,271 @@ import { Checkbox } from "../components/checkbox.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
 import { LogPanel } from "../components/log-panel.slint";
 import { HashCompareDialog } from "../components/hash-compare-dialog.slint";
-import { ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
+
+// 表头列宽拖拽手柄：6px 宽，拖动改变目标列宽。
+component ColumnResizer inherits Rectangle {
+    in-out property <length> target: 100px;
+    in property <length> minimum: 40px;
+    width: 6px;
+    height: 32px;
+    horizontal-stretch: 0;
+    background: transparent;
+
+    handle := TouchArea {
+        x: -2px;
+        width: 10px;
+        height: parent.height;
+        mouse-cursor: col-resize;
+        property <length> start-pointer: 0px;
+        property <length> start-width: 0px;
+
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                start-pointer = self.absolute-position.x + self.mouse-x;
+                start-width = root.target;
+            }
+        }
+        moved => {
+            root.target = Math.max(
+                root.minimum,
+                start-width + (self.absolute-position.x + self.mouse-x) - start-pointer
+            );
+        }
+    }
+
+    Rectangle {
+        x: 2px;
+        width: 1px;
+        height: parent.height;
+        background: handle.has-hover || handle.pressed ? Theme.accent : transparent;
+    }
+}
+
+// 状态行里的搜索框：输入框 + 右侧放大镜，Enter 与点击图标等价。
+component HashSearchBox inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "搜索路径 / SHA256…";
+    /// 当前目录可以边输边搜；跨库检索数据量大，只在回车 / 点搜索时触发。
+    in property <bool> live-search: true;
+    callback search();
+
+    height: 32px;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.field-border;
+    background: Theme.white;
+    clip: true;
+
+    Text {
+        visible: root.text == "";
+        x: 10px;
+        width: parent.width - 42px;
+        height: parent.height;
+        text: root.placeholder;
+        font-size: 15.5px;
+        color: Theme.faint;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 42px;
+        height: parent.height;
+        text <=> root.text;
+        font-size: 15.5px;
+        color: Theme.ink;
+        vertical-alignment: center;
+        edited => {
+            // 输入停顿 220ms 自动检索；跨库范围改为回车/点搜索，避免每个库反复查询。
+            search-timer.running = false;
+            if (root.live-search) {
+                search-timer.running = true;
+            }
+        }
+        accepted => {
+            search-timer.running = false;
+            root.search();
+        }
+    }
+
+    search-timer := Timer {
+        interval: 220ms;
+        running: false;
+        triggered => { root.search(); }
+    }
+
+    Path {
+        x: parent.width - 25px;
+        y: 9px;
+        width: 14px;
+        height: 14px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 1 6.5 A 5.5 5.5 0 1 0 12 6.5 A 5.5 5.5 0 1 0 1 6.5 M 11 11 L 15 15";
+        stroke: Theme.muted;
+        stroke-width: 1.6px;
+        fill: transparent;
+    }
+
+    TouchArea {
+        x: parent.width - 32px;
+        width: 32px;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => {
+            search-timer.running = false;
+            root.search();
+        }
+    }
+}
+
+// 结果卡顶部的分组筛选标签。
+component HashFilterTab inherits Rectangle {
+    in property <string> label: "";
+    in property <int> count: 0;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 28px;
+    width: label-text.preferred-width + count-box.width + 26px;
+    border-radius: 6px;
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.line-soft;
+    background: root.active ? Theme.white : (tab-touch.has-hover ? Theme.hover : transparent);
+    drop-shadow-blur: root.active ? 3px : 0px;
+    drop-shadow-color: #1f161814;
+    drop-shadow-offset-y: root.active ? 1px : 0px;
+
+    HorizontalLayout {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        spacing: 8px;
+        alignment: start;
+
+        label-text := Text {
+            width: self.preferred-width;
+            height: parent.height;
+            text: root.label;
+            font-size: 14.5px;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.accent-ink : Theme.text-2;
+            vertical-alignment: center;
+        }
+
+        count-wrap := Rectangle {
+            width: Math.max(20px, count-text.preferred-width + 8px);
+            height: parent.height;
+            background: transparent;
+
+            count-box := Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: parent.width;
+                height: 18px;
+                border-radius: 9px;
+                background: root.active ? Theme.accent-soft : transparent;
+
+                count-text := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "\{root.count}";
+                    font-size: 13px;
+                    font-weight: root.active ? 600 : 400;
+                    color: root.active ? Theme.accent : Theme.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    tab-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// 模式下拉里的单项：标题 + 右侧说明 + 可选“写库”标签 + 当前项勾选。
+component HashModeItem inherits Rectangle {
+    in property <string> label: "";
+    in property <string> hint: "";
+    in property <bool> build: false;
+    in property <bool> selected: false;
+    in property <bool> write-tag: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 40px;
+    border-radius: 5px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.selected
+        ? (root.build ? Theme.warning-soft : Theme.accent-soft)
+        : (item-touch.has-hover && root.enabled ? Theme.hover : transparent);
+
+    Text {
+        x: 12px;
+        width: 104px;
+        height: parent.height;
+        text: root.label;
+        font-size: 15.5px;
+        font-weight: root.selected ? 600 : 400;
+        color: root.selected ? (root.build ? Theme.warning : Theme.accent-ink) : Theme.text;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        x: parent.width - 154px;
+        width: 86px;
+        height: parent.height;
+        text: root.hint;
+        font-size: 13.5px;
+        color: Theme.faint;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if root.write-tag : Rectangle {
+        x: parent.width - 62px;
+        y: 12px;
+        width: 34px;
+        height: 18px;
+        border-radius: 4px;
+        background: Theme.warning-soft;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: "写库";
+            font-size: 12.5px;
+            color: Theme.warning;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.selected : Path {
+        x: parent.width - 22px;
+        y: 14px;
+        width: 11px;
+        height: 9px;
+        viewbox-width: 11;
+        viewbox-height: 9;
+        commands: "M 1 4.5 L 4 7.5 L 10 1";
+        stroke: root.build ? Theme.warning : Theme.accent;
+        stroke-width: 1.8px;
+        fill: transparent;
+    }
+
+    item-touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 
 export component HashScanPage inherits Rectangle {
     in-out property <string> source-text: "";
@@ -22,9 +285,13 @@ export component HashScanPage inherits Rectangle {
     in-out property <bool> done-sound: false;
     in-out property <string> search-text: "";
     in-out property <int> search-kind-index: 0;
+    /// 0=当前目录，1=所有管理目录（跨库只读检索）。
+    in-out property <int> search-scope-index: 0;
+    /// 跨库检索结果：表格多显示「所属目录」列，且行不可勾选/写库。
+    in-out property <bool> multi-view: false;
     in-out property <bool> include-missing: true;
     in-out property <int> filter-index: 0;
-    /// 表格底部分组筛选上的实时条数（随结果集刷新）。
+    /// 表格分组筛选上的实时条数（随结果集刷新）。
     in-out property <int> all-count: 0;
     in-out property <int> new-count: 0;
     in-out property <int> changed-count: 0;
@@ -32,13 +299,18 @@ export component HashScanPage inherits Rectangle {
     in-out property <int> computed-count: 0;
     in-out property <int> uncomputed-count: 0;
     in-out property <bool> has-pending: false;
+    /// 当前跨页勾选的行数；0 时显示筛选标签，>0 时切换为选择上下文条。
+    in property <int> selected-count: 0;
     /// 当前列表是否允许勾选并写回数据库；改库扫描和查看库时只读。
     in-out property <bool> rows-writable: false;
+    /// 查看库 / 只读检查结果允许勾选，但未检查出差异前不能写库。
+    in-out property <bool> selectable: false;
     in-out property <string> list-summary: "";
     in-out property <[HashRow]> rows: [];
     in-out property <int> total: 0;
     in-out property <int> page: 1;
     in-out property <int> pages: 1;
+    in-out property <string> page-input: "";
     in-out property <string> range-text: "共 0 条";
     in-out property <string> db-info: "尚无数据库";
     in-out property <string> scan-summary: "";
@@ -78,14 +350,20 @@ export component HashScanPage inherits Rectangle {
     callback parent-db();
     callback search();
     callback search-kind-set(int);
+    callback search-scope-set(int);
     callback include-missing-changed(bool);
     callback export-csv();
     callback page-prev();
     callback page-next();
+    callback page-jump();
     callback filter(int);
     callback toggle-row(int);
+    /// 行体左击：ctrl / shift 由 Slint 侧传入，Rust 侧按标准列表语义处理。
+    callback row-click(int, bool, bool);
+    callback row-right-click(int);
     callback row-menu(int, length, length);
     callback copy-path(int);
+    callback copy-rel(int);
     callback reveal(int);
     callback log-clear();
     callback log-copy();
@@ -104,11 +382,70 @@ export component HashScanPage inherits Rectangle {
     callback select-all();
     callback select-none();
     callback write-db();
+    callback check-selected();
 
+    // 右键菜单
     property <bool> menu-open: false;
     property <length> menu-x: 0px;
     property <length> menu-y: 0px;
     property <int> menu-index: -1;
+    property <bool> menu-has-write: root.has-pending && root.selected-count > 0;
+
+    // 结果表列宽：表头拖拽调整，所有列固定宽度，由横向滚动承接溢出。
+    property <length> col-check: 30px;
+    property <length> col-root: 108px;
+    property <length> col-path: 200px;
+    property <length> col-size: 54px;
+    property <length> col-mtime: 146px;
+    property <length> col-last: 72px;
+    property <length> col-sha: 80px;
+    property <length> col-status: 170px;
+    property <length> table-width: header-row.preferred-width;
+    property <length> table-view-width: table-flick.width;
+    property <length> table-max-offset: Math.max(0px, root.table-width - root.table-view-width);
+    property <length> table-offset: 0px;
+    // 列宽缩回 / 切换跨库列后，把旧的横向偏移夹回合法范围，避免表头跑出视口。
+    changed table-max-offset => {
+        root.table-offset = Math.max(-root.table-max-offset, Math.min(0px, root.table-offset));
+    }
+
+    // 模式下拉 / 模式说明浮层
+    property <bool> mode-menu-open: false;
+    property <length> mode-menu-x: 0px;
+    property <length> mode-menu-y: 0px;
+    property <bool> help-open: false;
+    property <length> help-x: 0px;
+    property <length> help-y: 0px;
+
+    /// 0 / 2 是建档（会写库），1 / 3 / 4 是检查（只读）。
+    property <bool> build-mode: root.mode-index == 0 || root.mode-index == 2;
+    property <string> mode-label: root.mode-index == 0
+        ? "快速建档 · 写库"
+        : root.mode-index == 1
+        ? "快速预检 · 只读"
+        : root.mode-index == 2
+        ? "完整建档 · 写库"
+        : root.mode-index == 3
+        ? "完整校验 · 只读"
+        : "库内抽查 · 只读";
+    property <string> mode-short-label: root.mode-index == 0
+        ? "快速建档"
+        : root.mode-index == 1
+        ? "快速预检"
+        : root.mode-index == 2
+        ? "完整建档"
+        : root.mode-index == 3
+        ? "完整校验"
+        : "库内抽查";
+    property <string> mode-description: root.mode-index == 0
+        ? "快速建档 · 写库：只比大小和修改时间，不计算哈希；差异直接写进 filehash.db，结果仅查看。"
+        : root.mode-index == 1
+        ? "快速预检 · 只读：只比大小和修改时间，不计算哈希；只列出差异，勾选后再写入数据库。"
+        : root.mode-index == 2
+        ? "完整建档 · 写库：计算 SHA-256，差异直接写进 filehash.db，结果仅查看。"
+        : root.mode-index == 3
+        ? "完整校验 · 只读：计算 SHA-256，慢但能发现同大小同时间的内容变化；只列出差异。"
+        : "库内抽查 · 只读：不遍历目录，只从库里已算过哈希的记录按体积抽检；只列出差异。";
 
     background: Theme.white;
 
@@ -122,237 +459,335 @@ export component HashScanPage inherits Rectangle {
 
         body := VerticalLayout {
             width: parent.width;
-            padding-top: Theme.page-pad-top;
-            padding-bottom: 10px;
-            padding-left: Theme.page-pad-x;
-            padding-right: Theme.page-pad-x;
-            spacing: 0;
+            padding-top: 24px;
+        padding-bottom: 10px;
+        padding-left: Theme.page-pad-x;
+        padding-right: Theme.page-pad-x;
+        spacing: 8px;
 
-        PageHeader {
-            title: "21 硬盘哈希扫描";
-            description: "递归扫描目录建立 SHA-256 索引，数据库自动跟随扫描目录。";
+        // 页头：沿用 PageHeader，右侧补一个当前模式的只读 / 写库提示。
+        Rectangle {
+            height: 66px;
+            background: transparent;
+
+            PageHeader {
+                width: parent.width;
+                title: "21 硬盘哈希扫描";
+                description: "递归扫描目录，建立 SHA-256 索引；只读模式不改库。";
+            }
+
+            Rectangle {
+                x: parent.width - pill-text.preferred-width - 34px;
+                y: 8px;
+                width: pill-text.preferred-width + 28px;
+                height: 24px;
+                border-radius: 12px;
+                background: root.build-mode ? Theme.warning-soft : Theme.accent-soft;
+
+                Rectangle {
+                    x: 9px;
+                    y: 9px;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: root.build-mode ? Theme.warning : Theme.accent;
+                }
+
+                pill-text := Text {
+                    x: 21px;
+                    width: self.preferred-width;
+                    height: parent.height;
+                    text: root.running
+                        ? "扫描中"
+                        : root.build-mode
+                        ? "建档模式 · 会写库"
+                        : "检查模式 · 只读";
+                    font-size: 14px;
+                    color: root.build-mode ? Theme.warning : Theme.accent-ink;
+                    vertical-alignment: center;
+                }
+            }
         }
 
-        Rectangle {
-            height: 268px;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Theme.line-soft;
-            background: Theme.white;
+        // 工具条 40px：目录、浏览、粘贴、管理目录 —— 模式、说明、开始/停止。
+        HorizontalLayout {
+            height: 40px;
+            spacing: 8px;
 
-            VerticalLayout {
-                padding: 12px;
-                spacing: 7px;
+            source-box := Rectangle {
+                horizontal-stretch: 1;
+                min-width: 220px;
+                height: 32px;
+                opacity: root.running ? 0.55 : 1.0;
+                property <bool> drop-registered: false;
 
-                HorizontalLayout {
-                    height: 32px;
-                    spacing: 8px;
-
-                    Text { width: 100px; text: "扫描根目录："; font-size: 15px; color: Theme.text-2; vertical-alignment: center; }
-                    source-box := Rectangle {
-                        width: 360px;
-                        height: 32px;
-                        property <bool> drop-registered: false;
-
-                        // 与 PathRow 一样把输入框位置注册给原生拖放路由。
-                        init => {
-                            PathDropBridge.register(20, 0, source-box.absolute-position.x,
-                                source-box.absolute-position.y, source-box.width, source-box.height);
-                        }
-                        Timer {
-                            interval: 150ms;
-                            running: !source-box.drop-registered;
-                            triggered => {
-                                source-box.drop-registered = true;
-                                PathDropBridge.register(20, 0, source-box.absolute-position.x,
-                                    source-box.absolute-position.y, source-box.width, source-box.height);
-                            }
-                        }
-
-                        EditableCombo {
-                            width: parent.width;
-                            text <=> root.source-text;
-                            options: root.root-options;
-                            placeholder: "选择或输入扫描目录";
-                            edited => { root.source-edited(); }
-                        }
+                // 与 PathRow 一样把输入框位置注册给原生拖放路由。
+                init => {
+                    PathDropBridge.register(20, 0, source-box.absolute-position.x,
+                        source-box.absolute-position.y, source-box.width, source-box.height);
+                }
+                Timer {
+                    interval: 150ms;
+                    running: !source-box.drop-registered;
+                    triggered => {
+                        source-box.drop-registered = true;
+                        PathDropBridge.register(20, 0, source-box.absolute-position.x,
+                            source-box.absolute-position.y, source-box.width, source-box.height);
                     }
-                    AppButton { label: "粘贴"; compact: true; kind: ButtonKind.link; clicked => { root.paste-source(); } }
-                    AppButton { label: "浏览..."; compact: true; clicked => { root.browse-source(); } }
-                    AppButton { label: "管理扫描目录"; compact: true; kind: ButtonKind.secondary; clicked => { root.open-manage(); } }
-                    Rectangle { horizontal-stretch: 1; background: transparent; }
                 }
 
-                HorizontalLayout {
-                    height: 32px;
-                    spacing: 8px;
-
-                    Text { width: 100px; text: "当前数据库："; font-size: 15px; color: Theme.text-2; vertical-alignment: center; }
-                    TextField {
-                        width: 360px;
-                        text <=> root.db-text;
-                        read-only: true;
-                        placeholder: "选择扫描根目录后自动定位数据库";
-                    }
-                    AppButton { label: "查看"; compact: true; kind: ButtonKind.secondary; clicked => { root.view(); } }
-                    AppButton { label: "补全哈希"; compact: true; kind: ButtonKind.secondary; clicked => { root.fill-hash(); } }
-                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                EditableCombo {
+                    width: parent.width;
+                    height: parent.height;
+                    text <=> root.source-text;
+                    options: root.root-options;
+                    placeholder: "选择或输入扫描目录";
+                    edited => { root.source-edited(); }
                 }
+            }
 
-                HorizontalLayout {
-                    height: 32px;
-                    spacing: 8px;
+            AppButton {
+                label: "粘贴";
+                kind: ButtonKind.link;
+                enabled: !root.running;
+                clicked => { root.paste-source(); }
+            }
+            AppButton {
+                label: "浏览...";
+                kind: ButtonKind.secondary;
+                enabled: !root.running;
+                clicked => { root.browse-source(); }
+            }
+            AppButton {
+                label: "管理目录";
+                kind: ButtonKind.ghost;
+                enabled: !root.running;
+                clicked => { root.open-manage(); }
+            }
 
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.db-info;
-                        font-size: 13.5px;
-                        color: Theme.muted;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    AppButton { label: "合并数据库"; compact: true; kind: ButtonKind.secondary; clicked => { root.merge-db(); } }
-                    AppButton { label: "用上级库"; compact: true; kind: ButtonKind.ghost; clicked => { root.parent-db(); } }
-                }
-
-                VerticalLayout {
-                    spacing: 4px;
-
-                    HorizontalLayout {
-                        height: 32px;
-                        spacing: 5px;
-
-                        Text { width: 100px; text: "扫描模式："; font-size: 15px; color: Theme.text-2; vertical-alignment: center; }
-                        AppButton { label: "快速预检·只读"; compact: true; kind: root.mode-index == 1 ? ButtonKind.primary : ButtonKind.secondary; clicked => { root.mode-index = 1; } }
-                        AppButton { label: "快速建档·改库"; compact: true; kind: root.mode-index == 0 ? ButtonKind.primary : ButtonKind.secondary; clicked => { root.mode-index = 0; } }
-                        AppButton { label: "完整检查·只读校验"; compact: true; kind: root.mode-index == 3 ? ButtonKind.primary : ButtonKind.secondary; clicked => { root.mode-index = 3; } }
-                        AppButton { label: "完整建档·改库校验"; compact: true; kind: root.mode-index == 2 ? ButtonKind.primary : ButtonKind.secondary; clicked => { root.mode-index = 2; } }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
-                    }
-
-                    HorizontalLayout {
-                        height: 32px;
-                        spacing: 5px;
-
-                        Rectangle { width: 100px; background: transparent; }
-                        AppButton { label: "随机完整检查·只读抽查"; compact: true; kind: root.mode-index == 4 ? ButtonKind.primary : ButtonKind.secondary; clicked => { root.mode-index = 4; } }
-                        Text { text: "抽检"; font-size: 13.5px; color: Theme.muted; vertical-alignment: center; }
-                        NumberField { width: 82px; value <=> root.sample-percent; minimum: 1; maximum: 100; step: 5; }
-                        Text { text: "%（按体积，默认 20%）"; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
-                    }
-                }
+            mode-btn := Rectangle {
+                width: 132px;
+                height: 32px;
+                border-radius: Theme.radius-control;
+                border-width: 0px;
+                background: root.build-mode ? Theme.warning-soft : Theme.accent-soft;
+                opacity: root.running ? 0.45 : 1.0;
 
                 Text {
-                    height: 32px;
-                    text: root.mode-index == 1
-                        ? "快速预检·只读：不计算哈希，扫描后列表出现数据库与实际文件的差异项目，不修改数据库"
-                        : root.mode-index == 0
-                        ? "快速建档·改库：不计算哈希，扫描后列表出现数据库项目，并将更新数据库到目前实际文件"
-                        : root.mode-index == 3
-                        ? "完整检查·只读校验：计算哈希，扫描后列表出现数据库与实际文件的差异项目，不修改数据库"
-                        : root.mode-index == 2
-                        ? "完整建档·改库校验：计算哈希，扫描后列表出现数据库与实际文件的差异项目，并将更新数据库到目前实际文件"
-                        : "随机完整检查·只读抽查：随机挑选文件计算哈希，按体积抽检约 20%（默认值，可调；不必特别精确，如目录 100GB 约抽 20GB）；扫描后列表出现差异项目，不修改数据库";
-                    font-size: 12.5px;
-                    color: Theme.muted;
-                    wrap: word-wrap;
-                    vertical-alignment: top;
+                    x: 12px;
+                    width: 76px;
+                    height: parent.height;
+                    text: root.mode-short-label;
+                    font-size: 15.5px;
+                    font-weight: 600;
+                    color: root.build-mode ? Theme.warning : Theme.accent-ink;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Path {
+                    x: 94px;
+                    y: 13px;
+                    width: 11px;
+                    height: 6px;
+                    viewbox-width: 11;
+                    viewbox-height: 6;
+                    commands: "M 0 0 L 5.5 6 L 11 0";
+                    stroke: root.build-mode ? Theme.warning : Theme.accent;
+                    stroke-width: 1.8px;
+                    fill: transparent;
                 }
 
-                HorizontalLayout {
-                    height: 36px;
-                    spacing: 8px;
-
-                    AppButton {
-                        label: root.running ? "扫描中…" : "开始扫描";
-                        kind: ButtonKind.primary;
-                        enabled: !root.running;
-                        clicked => { root.start(); }
+                TouchArea {
+                    enabled: !root.running;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.mode-menu-x = mode-btn.absolute-position.x - root.absolute-position.x;
+                        root.mode-menu-y = mode-btn.absolute-position.y - root.absolute-position.y + 36px;
+                        root.mode-menu-open = !root.mode-menu-open;
+                        root.help-open = false;
                     }
+                }
+            }
+
+            AppButton {
+                width: 96px;
+                label: root.running ? "停止" : (root.build-mode ? "开始建档" : "开始扫描");
+                kind: root.running ? ButtonKind.danger : ButtonKind.primary;
+                clicked => {
+                    if root.running {
+                        root.stop();
+                    } else {
+                        root.start();
+                    }
+                }
+            }
+        }
+
+        // 运行态进度条：提示音只在运行中出现，空闲不占一行。
+        if root.running : Rectangle {
+            height: 36px;
+            border-radius: Theme.radius-panel;
+            border-width: 1px;
+            border-color: Theme.line-soft;
+            background: Theme.surface-subtle;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: root.build-mode ? Theme.warning : Theme.accent;
+                    visible: false;
+                }
+                Text {
+                    text: root.build-mode ? "正在建档" : "正在扫描";
+                    font-size: 14.5px;
+                    font-weight: 600;
+                    color: root.build-mode ? Theme.warning : Theme.accent-ink;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.mode-short-label;
+                    font-size: 14.5px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 240px;
+                    height: 36px;
+                    background: transparent;
 
                     Rectangle {
-                        width: 220px;
-                        height: 8px;
-                        y: 14px;
-                        border-radius: 4px;
+                        x: 0px;
+                        y: 16px;
+                        width: parent.width;
+                        height: 4px;
+                        border-radius: 2px;
                         background: Theme.line-soft;
                         clip: true;
 
                         Rectangle {
-                            x: 0;
+                            x: 0px;
+                            y: 0px;
                             width: parent.width * root.progress / 100;
                             height: parent.height;
-                            border-radius: 4px;
-                            background: Theme.accent;
+                            border-radius: 2px;
+                            background: root.build-mode ? Theme.warning : Theme.accent;
                         }
                     }
-                    Text { width: 62px; text: root.progress-text; font-size: 13px; color: Theme.muted; vertical-alignment: center; }
-                    Checkbox { label: "扫描完成后提示音"; checked <=> root.done-sound; }
-                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                }
+
+                Text {
+                    width: 230px;
+                    text: root.progress-text;
+                    font-size: 14.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                Checkbox {
+                    height: 36px;
+                    label: "提示音";
+                    checked <=> root.done-sound;
                 }
             }
         }
 
-        Rectangle { height: 6px; background: transparent; }
+        // 库操作一行，搜索一行：避免四个库操作和搜索/范围下拉挤在一行。
+        VerticalLayout {
+            height: 68px;
+            spacing: 0;
 
-        HorizontalLayout {
-            height: 32px;
-            spacing: 6px;
+            HorizontalLayout {
+                height: 34px;
+                spacing: 2px;
 
-            Text { width: 44px; text: "搜索："; font-size: 14px; color: Theme.text-2; vertical-alignment: center; }
-            TextField {
-                width: 300px;
-                text <=> root.search-text;
-                placeholder: "路径 / SHA256";
+                AppButton { label: "查看结果"; compact: true; kind: ButtonKind.link; font-size: 14px; enabled: !root.running; clicked => { root.view(); } }
+                AppButton { label: "补全哈希"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: !root.running; clicked => { root.fill-hash(); } }
+                AppButton { label: "合并数据库"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: !root.running; clicked => { root.merge-db(); } }
+                AppButton { label: "用上级库"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: !root.running; clicked => { root.parent-db(); } }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
             }
-            SelectField {
-                width: 132px;
-                options: ["按路径", "按 SHA256"];
-                current-index <=> root.search-kind-index;
-                selection-changed(index) => { root.search-kind-set(index); }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 8px;
+
+                HashSearchBox {
+                    horizontal-stretch: 1;
+                    min-width: 200px;
+                    live-search: root.search-scope-index == 0;
+                    text <=> root.search-text;
+                    search => { root.search(); }
+                }
+
+                SelectField {
+                    width: 104px;
+                    options: ["按路径", "按 SHA256"];
+                    current-index <=> root.search-kind-index;
+                    selection-changed(index) => { root.search-kind-set(index); }
+                }
+
+                SelectField {
+                    width: 156px;
+                    options: ["当前目录", "所有管理目录"];
+                    current-index <=> root.search-scope-index;
+                    selection-changed(index) => { root.search-scope-set(index); }
+                }
+
+                // 库内抽查时，抽检比例只在这一模式占位。
+                if root.mode-index == 4 : Rectangle {
+                    width: 148px;
+                    height: 34px;
+                    background: transparent;
+
+                    HorizontalLayout {
+                        spacing: 5px;
+
+                        Text {
+                            text: "抽检";
+                            font-size: 14.5px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+                        NumberField {
+                            width: 76px;
+                            height: 30px;
+                            value <=> root.sample-percent;
+                            minimum: 1;
+                            maximum: 100;
+                            step: 5;
+                            enabled: !root.running;
+                        }
+                        Text {
+                            text: "%";
+                            font-size: 14.5px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Checkbox {
+                    label: "含缺失";
+                    checked <=> root.include-missing;
+                    toggled(value) => { root.include-missing-changed(value); }
+                }
             }
-            AppButton { label: "搜索"; compact: true; kind: ButtonKind.secondary; clicked => { root.search(); } }
-            Checkbox { label: "含缺失"; checked <=> root.include-missing; toggled(value) => { root.include-missing-changed(value); } }
-            Rectangle { horizontal-stretch: 1; background: transparent; }
-            AppButton { label: "导出 CSV"; compact: true; kind: ButtonKind.secondary; clicked => { root.export-csv(); } }
         }
 
-        // 搜索条件摘要与批量操作放在表格上方，和 Python 版保持一致；
-        // 分组筛选只保留在表格底部。
-        Text {
-            height: 22px;
-            text: root.list-summary;
-            font-size: 13.5px;
-            color: Theme.muted;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-
-        HorizontalLayout {
-            height: 34px;
-            spacing: 6px;
-            padding-bottom: 3px;
-
-            AppButton { label: "写入数据库"; compact: true; kind: ButtonKind.success; enabled: root.rows-writable && !root.running; clicked => { root.write-db(); } }
-            AppButton { label: "全选本页"; compact: true; kind: ButtonKind.ghost; enabled: root.rows-writable; clicked => { root.select-page(); } }
-            AppButton { label: "全选全部"; compact: true; kind: ButtonKind.ghost; enabled: root.rows-writable; clicked => { root.select-all(); } }
-            AppButton { label: "全不选"; compact: true; kind: ButtonKind.ghost; enabled: root.rows-writable; clicked => { root.select-none(); } }
-            Rectangle { horizontal-stretch: 1; background: transparent; }
-            Text {
-                text: root.has-pending ? "勾选差异行后可跨页写入" : (root.rows-writable ? "" : (root.rows.length > 0 ? "改库扫描 / 查看结果仅用于查看，不能再写入" : ""));
-                font-size: 13px;
-                color: root.has-pending ? Theme.success : Theme.warning;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-        }
-
-        // 结果表
+        // 结果卡：筛选 / 选择上下文条 + 表头 + 行区 + 分页，共用一张外框。
+        // 高度按“日志收起”时的可用空间固定，日志展开时由页面滚动承接，不挤压表格。
         Rectangle {
-            vertical-stretch: 1;
-            min-height: 160px;
-            border-radius: 6px;
+            height: Math.max(360px, root.height - 336px);
+            border-radius: Theme.radius-panel;
             border-width: 1px;
             border-color: Theme.line-soft;
             background: Theme.white;
@@ -361,130 +796,429 @@ export component HashScanPage inherits Rectangle {
             VerticalLayout {
                 spacing: 0;
 
+                // 46px 顶部工具条：有勾选时整行切换为选择上下文条，不新增高度。
                 Rectangle {
-                    height: 30px;
-                    background: Theme.surface-subtle;
+                    height: 46px;
+                    background: root.selected-count > 0 ? Theme.accent-soft : Theme.surface-subtle;
 
-                    HorizontalLayout {
-                        padding-left: 6px;
-                        padding-right: 10px;
+                    if root.selected-count > 0 : HorizontalLayout {
+                        y: 9px;
+                        height: 28px;
+                        padding-left: 12px;
+                        padding-right: 12px;
                         spacing: 6px;
 
-                        Text { width: 24px; text: "选"; font-size: 13px; font-weight: 600; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
-                        Text { horizontal-stretch: 1; text: "相对路径"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-                        Text { width: 86px; text: "文件大小"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-                        Text { width: 132px; text: "修改时间"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-                        Text { width: 132px; text: "上次校验"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-                        Text { width: 116px; text: "SHA256"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-                        Text { width: 62px; text: "状态"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                        Text {
+                            text: "已选 \{root.selected-count} 项";
+                            font-size: 15px;
+                            font-weight: 600;
+                            color: Theme.accent-ink;
+                            vertical-alignment: center;
+                        }
+                        AppButton { label: "全选本页"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: (root.rows-writable || root.selectable) && !root.running; clicked => { root.select-page(); } }
+                        AppButton { label: "全选全部"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: (root.rows-writable || root.selectable) && !root.running; clicked => { root.select-all(); } }
+                        AppButton { label: "清空"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: (root.rows-writable || root.selectable) && !root.running; clicked => { root.select-none(); } }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        AppButton {
+                            label: "写入数据库（\{root.selected-count}）";
+                            compact: true;
+                            kind: ButtonKind.primary;
+                            font-size: 14px;
+                            enabled: root.rows-writable && root.has-pending && !root.running;
+                            clicked => { root.write-db(); }
+                        }
+                    }
+
+                    if root.selected-count == 0 : HorizontalLayout {
+                        y: 9px;
+                        height: 28px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 6px;
+
+                        HashFilterTab { label: "全部"; count: root.all-count; active: root.filter-index == 0; clicked => { root.filter(0); } }
+                        HashFilterTab { label: "新增"; count: root.new-count; active: root.filter-index == 1; clicked => { root.filter(1); } }
+                        HashFilterTab { label: "变更"; count: root.changed-count; active: root.filter-index == 2; clicked => { root.filter(2); } }
+                        HashFilterTab { label: "缺失"; count: root.missing-count; active: root.filter-index == 3; clicked => { root.filter(3); } }
+                        HashFilterTab { label: "已计算"; count: root.computed-count; active: root.filter-index == 4; clicked => { root.filter(4); } }
+                        HashFilterTab { label: "未计算"; count: root.uncomputed-count; active: root.filter-index == 5; clicked => { root.filter(5); } }
+
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                        if !root.rows-writable && root.rows.length > 0 : Text {
+                            text: root.build-mode ? "已直接写库 · 仅查看" : "查看结果 · 只读";
+                            font-size: 14px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                        }
+
+                        AppButton {
+                            label: "写入数据库";
+                            compact: true;
+                            kind: (root.rows-writable && root.has-pending) ? ButtonKind.primary : ButtonKind.secondary;
+                            font-size: 14px;
+                            enabled: root.rows-writable && root.has-pending && !root.running;
+                            clicked => { root.write-db(); }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.line-soft; }
+
+                // 表头与行一起横向滚动；纵向滚动仍由内部 ListView 负责。
+                table-flick := Flickable {
+                    vertical-stretch: 1;
+                    content-width: root.table-width;
+                    content-height: self.height;
+                    content-x <=> root.table-offset;
+                    interactive: false;
+
+                    VerticalLayout {
+                        width: root.table-width;
+                        height: parent.height;
+                        spacing: 0;
+
+                        // 表头 32px。
+                        Rectangle {
+                            height: 32px;
+                            background: Theme.surface-subtle;
+
+                    header-row := HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 10px;
+                        spacing: 0px;
+
+                        Text { horizontal-stretch: 0; width: root.col-check; text: "选"; font-size: 14px; font-weight: 600; color: Theme.text-3; horizontal-alignment: center; vertical-alignment: center; }
+                        ColumnResizer { target <=> root.col-check; minimum: 24px; }
+
+                        if root.multi-view : Text { horizontal-stretch: 0; width: root.col-root; text: "所属目录"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; overflow: elide; }
+                        if root.multi-view : ColumnResizer { target <=> root.col-root; minimum: 80px; }
+
+                        Text { horizontal-stretch: 0; width: root.col-path; text: "相对路径"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
+                        ColumnResizer { target <=> root.col-path; minimum: 120px; }
+
+                        Text { horizontal-stretch: 0; width: root.col-size; text: "大小"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
+                        ColumnResizer { target <=> root.col-size; minimum: 44px; }
+
+                        Text { horizontal-stretch: 0; width: root.col-mtime; text: "修改时间"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
+                        ColumnResizer { target <=> root.col-mtime; minimum: 100px; }
+
+                        if !root.multi-view : Text { horizontal-stretch: 0; width: root.col-last; text: "上次校验"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
+                        if !root.multi-view : ColumnResizer { target <=> root.col-last; minimum: 56px; }
+
+                        Text { horizontal-stretch: 0; width: root.col-sha; text: "SHA256"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
+                        ColumnResizer { target <=> root.col-sha; minimum: 56px; }
+
+                        Text { horizontal-stretch: 0; width: root.col-status; text: "状态"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
                     }
                 }
                 Rectangle { height: 1px; background: Theme.line-soft; }
 
-                ScrollView {
+                if root.rows.length == 0 : Text {
                     vertical-stretch: 1;
-                    content-width: self.width;
-                    content-height: max(rows-body.preferred-height, self.height);
-                    vertical-scrollbar-policy: as-needed;
-                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    min-height: 88px;
+                    text: root.running
+                        ? "正在扫描，结果会实时刷新…"
+                        : "暂无结果。可调整筛选 / 搜索条件，或选择目录和模式后开始扫描。";
+                    font-size: 14.5px;
+                    color: Theme.faint;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
 
-                    rows-body := VerticalLayout {
-                        width: parent.width;
-                        spacing: 0;
+                if root.rows.length > 0 : ListView {
+                    vertical-stretch: 1;
+                    width: parent.width;
 
-                        for row[index] in root.rows : Rectangle {
-                            height: 32px;
-                            background: Math.mod(index, 2) == 0 ? Theme.white : Theme.surface-subtle;
+                    for row[index] in root.rows : Rectangle {
+                        height: 36px;
+
+                            // 0=有效 1=新增 2=变更 3=缺失 4=恢复 5=补哈希。
+                            property <color> state-color: row.kind == 1
+                                ? Theme.success
+                                : row.kind == 2
+                                ? Theme.warning
+                                : row.kind == 3
+                                ? Theme.danger
+                                : row.kind == 4
+                                ? Theme.success
+                                : row.kind == 5
+                                ? Theme.state-rehash
+                                : Theme.text;
+                            property <color> state-tint: row.kind == 1
+                                ? Theme.success-soft
+                                : row.kind == 2
+                                ? Theme.warning-soft
+                                : row.kind == 3
+                                ? Theme.danger-soft
+                                : row.kind == 4
+                                ? Theme.success-soft
+                                : row.kind == 5
+                                ? Theme.state-rehash-soft
+                                : Theme.white;
+
+                            background: row.checked
+                                ? Theme.selected
+                                : (row-touch.has-hover ? Theme.hover : state-tint);
+
+                            // 3px 同色左轨：差异行才有，选中后仍保留。
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: 3px;
+                                height: parent.height;
+                                background: row.kind == 0 ? transparent : state-color;
+                            }
 
                             row-touch := TouchArea {
-                                width: parent.width;
+                                // 复选框列留给 Checkbox 自己处理，避免点勾选时同时触发行选择。
+                                x: root.col-check + 6px;
+                                width: parent.width - self.x;
                                 height: parent.height;
                                 pointer-event(event) => {
-                                    if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
-                                        root.menu-index = index;
-                                        root.menu-x = row-touch.absolute-position.x + row-touch.mouse-x - root.absolute-position.x;
-                                        root.menu-y = row-touch.absolute-position.y + row-touch.mouse-y - root.absolute-position.y;
-                                        root.menu-open = true;
+                                    if (event.kind == PointerEventKind.up) {
+                                        if (event.button == PointerEventButton.right) {
+                                            // 右击：未选中的行独占选中；已选中的行保留多选。
+                                            root.row-right-click(index);
+                                            root.menu-index = index;
+                                            root.menu-x = row-touch.absolute-position.x + row-touch.mouse-x - root.absolute-position.x;
+                                            root.menu-y = row-touch.absolute-position.y + row-touch.mouse-y - root.absolute-position.y;
+                                            root.menu-open = true;
+                                        } else if (event.button == PointerEventButton.left) {
+                                            // 左击：普通点击单选，Ctrl 切换，Shift 从锚点连选。
+                                            root.row-click(index, event.modifiers.control, event.modifiers.shift);
+                                        }
                                     }
                                 }
+                                double-clicked => { root.reveal(index); }
                             }
 
                             HorizontalLayout {
-                                padding-left: 6px;
+                                padding-left: 9px;
                                 padding-right: 10px;
-                                spacing: 6px;
+                                spacing: 0px;
 
-                                Checkbox {
-                                    width: 24px;
+                                if root.rows-writable || root.selectable : Checkbox {
+                                    width: root.col-check;
+                                    center-box: true;
                                     checked: row.checked;
-                                    enabled: root.rows-writable;
                                     toggled => { root.toggle-row(index); }
                                 }
-                                Text { horizontal-stretch: 1; text: row.rel; font-size: 13px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
-                                Text { width: 86px; text: row.size; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
-                                Text { width: 132px; text: row.mtime; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
-                                Text { width: 132px; text: row.last; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
-                                Text { width: 116px; text: row.sha; font-size: 12px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
-                                Text {
-                                    width: 62px;
-                                    text: row.status;
-                                    font-size: 12.5px;
-                                    color: row.kind == 3 ? Theme.danger : (row.kind == 0 ? Theme.success : Theme.warning);
+                                if !(root.rows-writable || root.selectable) : Rectangle {
+                                    width: root.col-check;
+                                    background: transparent;
+                                }
+                                Rectangle { width: 6px; background: transparent; }
+
+                                if root.multi-view : Text {
+                                    width: root.col-root;
+                                    text: row.root;
+                                    font-size: 13.5px;
+                                    color: Theme.muted;
                                     vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                if root.multi-view : Rectangle { width: 6px; background: transparent; }
+
+                                Text {
+                                    width: root.col-path;
+                                    text: row.rel;
+                                    font-size: 14.5px;
+                                    font-weight: row.kind == 0 ? 400 : 500;
+                                    color: state-color;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Rectangle { width: 6px; background: transparent; }
+
+                                Text { horizontal-stretch: 0; width: root.col-size; text: row.size; font-size: 14px; color: state-color; vertical-alignment: center; overflow: elide; }
+                                Rectangle { width: 6px; background: transparent; }
+
+                                Text { horizontal-stretch: 0; width: root.col-mtime; text: row.mtime; font-size: 14px; color: state-color; vertical-alignment: center; overflow: elide; }
+                                Rectangle { width: 6px; background: transparent; }
+
+                                if !root.multi-view : Text { horizontal-stretch: 0; width: root.col-last; text: row.last; font-size: 14px; color: state-color; vertical-alignment: center; overflow: elide; }
+                                if !root.multi-view : Rectangle { width: 6px; background: transparent; }
+
+                                Text {
+                                    width: root.col-sha;
+                                    text: row.sha;
+                                    font-family: "Cascadia Mono";
+                                    font-size: 13.5px;
+                                    color: state-color;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Rectangle { width: 6px; background: transparent; }
+
+                                Rectangle {
+                                    width: root.col-status;
+                                    height: parent.height;
+                                    background: transparent;
+
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 14px;
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: row.kind == 0 ? Theme.faint : state-color;
+                                    }
+                                    Text {
+                                        x: 12px;
+                                        width: parent.width - 12px;
+                                        height: parent.height;
+                                        text: row.status;
+                                        font-size: 14.5px;
+                                        font-weight: row.kind == 0 ? 400 : 500;
+                                        color: state-color;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        wrap: word-wrap;
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+                }
 
-                        if root.rows.length == 0 : Text {
-                            height: 60px;
-                            text: "暂无结果。选择目录和模式后点击「开始扫描」，或点「查看」读取当前库。";
-                            font-size: 13.5px;
-                            color: Theme.faint;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                // 横向导航条：内容宽于视口时出现，可拖 thumb 或点轨道。
+                Rectangle {
+                    height: root.table-max-offset > 0px ? 14px : 0px;
+                    background: transparent;
+
+                    track := Rectangle {
+                        x: 12px;
+                        y: 5px;
+                        width: parent.width - 24px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: Theme.line-soft;
+                    }
+
+                    thumb := Rectangle {
+                        x: track.x + (track.width - self.width) * (root.table-max-offset > 0px ? (-root.table-offset / root.table-max-offset) : 0);
+                        y: 5px;
+                        width: Math.max(48px, track.width * root.table-view-width / root.table-width);
+                        height: 6px;
+                        border-radius: 3px;
+                        background: scroll-touch.has-hover || scroll-touch.pressed ? Theme.text-3 : Theme.muted;
+                    }
+
+                    // 整条轨道都可点/拖：thumb 中心跟随鼠标，避免小 thumb 难抓。
+                    scroll-touch := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down || event.kind == PointerEventKind.move) {
+                                if (self.pressed && root.table-max-offset > 0px) {
+                                    let track-width = parent.width - 24px;
+                                    let thumb-width = Math.max(48px, track-width * root.table-view-width / root.table-width);
+                                    let usable = Math.max(1px, track-width - thumb-width);
+                                    let target = Math.max(0px, Math.min(usable, self.mouse-x - 12px - thumb-width / 2));
+                                    root.table-offset = -root.table-max-offset * (target / usable);
+                                }
+                            }
                         }
                     }
                 }
 
                 Rectangle { height: 1px; background: Theme.line-soft; }
 
-                // 分组筛选贴着表格底部；条数随当前搜索范围和「含缺失」刷新。
+                // 分页 44px：左侧统计，右侧翻页；跳转单独成组。
                 Rectangle {
-                    height: 34px;
-                    background: Theme.surface-subtle;
+                    height: 44px;
 
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        spacing: 4px;
+                        y: 8px;
+                        height: 28px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 6px;
 
-                        AppButton { label: "全部 \{root.all-count}"; compact: true; kind: root.filter-index == 0 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(0); } }
-                        AppButton { label: "新增 \{root.new-count}"; compact: true; kind: root.filter-index == 1 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(1); } }
-                        AppButton { label: "更新 \{root.changed-count}"; compact: true; kind: root.filter-index == 2 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(2); } }
-                        AppButton { label: "删除 \{root.missing-count}"; compact: true; kind: root.filter-index == 3 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(3); } }
-                        AppButton { label: "已计算 \{root.computed-count}"; compact: true; kind: root.filter-index == 4 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(4); } }
-                        AppButton { label: "未计算 \{root.uncomputed-count}"; compact: true; kind: root.filter-index == 5 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(5); } }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    Text {
+                        text: root.range-text;
+                        font-size: 14.5px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "·";
+                        font-size: 14px;
+                        color: Theme.line;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "每页 500 条";
+                        font-size: 14px;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                    AppButton { label: "‹ 上一页"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: root.page > 1; clicked => { root.page-prev(); } }
+                    Text {
+                        width: 120px;
+                        text: "第 \{root.page} / \{root.pages} 页";
+                        font-size: 14.5px;
+                        color: Theme.text-2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    AppButton { label: "下一页 ›"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: root.page < root.pages; clicked => { root.page-next(); } }
+
+                    Text {
+                        text: "│";
+                        font-size: 14px;
+                        color: Theme.line-soft;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "跳至";
+                        font-size: 14px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        width: 52px;
+                        height: 28px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: jump-input.has-focus ? Theme.accent : Theme.field-border;
+                        background: Theme.white;
+
+                        jump-input := TextInput {
+                            x: 4px;
+                            width: parent.width - 8px;
+                            height: parent.height;
+                            text <=> root.page-input;
+                            input-type: number;
+                            font-size: 14px;
+                            color: Theme.ink;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            accepted => { root.page-jump(); }
+                        }
+                    }
+                    Text {
+                        text: "页";
+                        font-size: 14px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    AppButton { label: "跳转"; compact: true; kind: ButtonKind.secondary; font-size: 14px; enabled: root.pages > 1; clicked => { root.page-jump(); } }
                     }
                 }
             }
         }
 
-        HorizontalLayout {
-            height: 30px;
-            spacing: 6px;
-            padding-top: 2px;
-
-            Rectangle { horizontal-stretch: 1; background: transparent; }
-            Text { text: "每页 500"; font-size: 13px; color: Theme.muted; vertical-alignment: center; }
-            AppButton { label: "上一页"; compact: true; kind: ButtonKind.ghost; enabled: root.page > 1; clicked => { root.page-prev(); } }
-            Text { text: "第 \{root.page} / \{root.pages} 页"; font-size: 13.5px; color: Theme.text-2; vertical-alignment: center; }
-            AppButton { label: "下一页"; compact: true; kind: ButtonKind.ghost; enabled: root.page < root.pages; clicked => { root.page-next(); } }
-            Text { text: root.range-text; font-size: 13px; color: Theme.muted; vertical-alignment: center; }
-        }
-
         LogPanel {
-            height: root.log-expanded ? 170px : 44px;
+            height: root.log-expanded ? 170px : 48px;
             lines: root.logs;
             clear => { root.log-clear(); }
             copy => { root.log-copy(); }
@@ -494,17 +1228,159 @@ export component HashScanPage inherits Rectangle {
         }
 
         Text {
-            height: 22px;
-            text: root.status-note;
-            font-size: 14px;
+            height: 40px;
+            text: root.db-info == ""
+                ? root.status-note
+                : (root.status-note == ""
+                    ? root.db-info
+                    : root.db-info + " ｜ " + root.status-note);
+            font-size: 14.5px;
             color: Theme.faint;
             vertical-alignment: center;
-            overflow: elide;
+            wrap: word-wrap;
         }
+
+    }
+    }
+
+    // 点击空白关闭所有浮层。
+    if root.mode-menu-open || root.help-open : TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => {
+            root.mode-menu-open = false;
+            root.help-open = false;
         }
     }
 
-    // 点击空白关闭右键菜单
+    // 模式下拉：分“检查 · 只读 / 建档 · 写库”两组，颜色与工具条按钮一致。
+    if root.mode-menu-open : Rectangle {
+        x: Math.max(8px, Math.min(root.mode-menu-x, root.width - 296px));
+        y: Math.max(8px, root.mode-menu-y);
+        width: 288px;
+        height: root.help-open ? 436px : 292px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.line-soft;
+        background: Theme.white;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: Theme.shadow-menu;
+        drop-shadow-offset-y: 4px;
+
+        VerticalLayout {
+            padding: 6px;
+            spacing: 2px;
+
+            HorizontalLayout {
+                height: 24px;
+                padding-left: 12px;
+                spacing: 6px;
+
+                Text { text: "检查 · 只读"; font-size: 14.5px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            }
+
+            HashModeItem {
+                label: "快速预检";
+                hint: "大小 + 时间";
+                selected: root.mode-index == 1;
+                clicked => { root.mode-index = 1; root.mode-menu-open = false; root.help-open = false; }
+            }
+            HashModeItem {
+                label: "完整校验";
+                hint: "算 SHA-256";
+                selected: root.mode-index == 3;
+                clicked => { root.mode-index = 3; root.mode-menu-open = false; root.help-open = false; }
+            }
+            HashModeItem {
+                label: "库内抽查";
+                hint: "只查已有哈希";
+                selected: root.mode-index == 4;
+                clicked => { root.mode-index = 4; root.mode-menu-open = false; root.help-open = false; }
+            }
+
+            Rectangle {
+                height: 9px;
+                background: transparent;
+
+                Rectangle {
+                    y: 4px;
+                    height: 1px;
+                    background: Theme.line-soft;
+                }
+            }
+
+            HorizontalLayout {
+                height: 24px;
+                padding-left: 12px;
+                spacing: 6px;
+
+                Text { text: "建档 · 写库"; font-size: 14.5px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            }
+
+            HashModeItem {
+                label: "快速建档";
+                hint: "大小 + 时间";
+                build: true;
+                write-tag: true;
+                selected: root.mode-index == 0;
+                clicked => { root.mode-index = 0; root.mode-menu-open = false; root.help-open = false; }
+            }
+            HashModeItem {
+                label: "完整建档";
+                hint: "算 SHA-256";
+                build: true;
+                write-tag: true;
+                selected: root.mode-index == 2;
+                clicked => { root.mode-index = 2; root.mode-menu-open = false; root.help-open = false; }
+            }
+
+            if root.help-open : Rectangle {
+                height: 132px;
+                border-radius: 5px;
+                background: Theme.surface-subtle;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+
+                    Text { text: "快速：比大小 + 修改时间，不算哈希"; font-size: 13px; color: Theme.text-2; }
+                    Text { text: "完整：算 SHA-256，慢但更可靠"; font-size: 13px; color: Theme.text-2; }
+                    Text { text: "建档：差异直接写库，结果只读"; font-size: 13px; color: Theme.text-2; }
+                    Text { text: "预检：只列差异，勾选后手动写库"; font-size: 13px; color: Theme.text-2; }
+                    Text { text: "抽查：只查库内已算哈希的记录"; font-size: 13px; color: Theme.text-2; }
+                }
+            }
+        }
+
+        help-toggle := Rectangle {
+            x: parent.width - 30px;
+            y: 6px;
+            width: 22px;
+            height: 22px;
+            border-radius: 11px;
+            border-width: 1px;
+            border-color: help-touch.has-hover ? Theme.accent : Theme.field-border;
+            background: help-touch.has-hover ? Theme.accent-soft : Theme.white;
+
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "?";
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            help-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.help-open = !root.help-open; }
+            }
+        }
+    }
+
+    // 右键菜单
     if root.menu-open : TouchArea {
         width: 100%;
         height: 100%;
@@ -513,15 +1389,15 @@ export component HashScanPage inherits Rectangle {
 
     if root.menu-open : Rectangle {
         x: Math.max(4px, Math.min(root.menu-x, root.width - 176px));
-        y: Math.max(4px, Math.min(root.menu-y, root.height - 112px));
+        y: Math.max(4px, Math.min(root.menu-y, root.height - (root.menu-has-write ? 200px : 168px)));
         width: 168px;
-        height: 106px;
+        height: root.menu-has-write ? 200px : 168px;
         border-radius: 6px;
         border-width: 1px;
         border-color: Theme.line-soft;
         background: Theme.white;
         drop-shadow-blur: 12px;
-        drop-shadow-color: #22000000;
+        drop-shadow-color: Theme.shadow-menu;
         drop-shadow-offset-y: 3px;
 
         VerticalLayout {
@@ -530,12 +1406,17 @@ export component HashScanPage inherits Rectangle {
             TouchArea {
                 height: 32px;
                 clicked => { root.menu-open = false; root.copy-path(root.menu-index); }
-                Text { x: 8px; text: "复制相对路径"; font-size: 13.5px; color: Theme.text-2; vertical-alignment: center; }
+                Text { x: 8px; text: "复制完整路径"; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
+            }
+            TouchArea {
+                height: 32px;
+                clicked => { root.menu-open = false; root.copy-rel(root.menu-index); }
+                Text { x: 8px; text: "复制相对路径"; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
             }
             TouchArea {
                 height: 32px;
                 clicked => { root.menu-open = false; root.reveal(root.menu-index); }
-                Text { x: 8px; text: "在资源管理器中显示"; font-size: 13.5px; color: Theme.text-2; vertical-alignment: center; }
+                Text { x: 8px; text: "在资源管理器中显示"; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
             }
             TouchArea {
                 height: 32px;
@@ -544,7 +1425,39 @@ export component HashScanPage inherits Rectangle {
                     root.search-text = root.rows[root.menu-index].rel;
                     root.search();
                 }
-                Text { x: 8px; text: "只显示此路径"; font-size: 13.5px; color: Theme.text-2; vertical-alignment: center; }
+                Text { x: 8px; text: "只显示此路径"; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
+            }
+            TouchArea {
+                height: 32px;
+                clicked => {
+                    if (root.selectable && root.selected-count > 0 && !root.running) {
+                        root.menu-open = false;
+                        root.check-selected();
+                    }
+                }
+                Text {
+                    x: 8px;
+                    text: "检查哈希";
+                    font-size: 15.5px;
+                    color: root.selectable && root.selected-count > 0 && !root.running ? Theme.text-2 : Theme.faint;
+                    vertical-alignment: center;
+                }
+            }
+            if root.menu-has-write : TouchArea {
+                height: 32px;
+                clicked => {
+                    if (root.rows-writable && !root.running) {
+                        root.menu-open = false;
+                        root.write-db();
+                    }
+                }
+                Text {
+                    x: 8px;
+                    text: "写入数据库（\{root.selected-count}）";
+                    font-size: 15.5px;
+                    color: root.rows-writable && !root.running ? Theme.text-2 : Theme.faint;
+                    vertical-alignment: center;
+                }
             }
         }
     }

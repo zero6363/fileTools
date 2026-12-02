@@ -80,6 +80,8 @@ export struct ImageItem {
 export struct HashRow {
     checked: bool,
     rel: string,
+    /// 跨库搜索时显示所属扫描根目录；单库为空。
+    root: string,
     size: string,
     mtime: string,
     last: string,

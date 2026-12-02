@@ -4,6 +4,8 @@ export component Checkbox inherits Rectangle {
     in property <string> label: "";
     in-out property <bool> checked: false;
     in property <bool> enabled: true;
+    /// 无文字复选框在固定宽度单元格里水平居中（表格首列用）。
+    in property <bool> center-box: false;
     callback toggled(bool);
 
     height: 20px;
@@ -12,8 +14,8 @@ export component Checkbox inherits Rectangle {
     opacity: root.enabled ? 1.0 : 0.45;
 
     Rectangle {
-        x: 0px;
-        y: 3px;
+        x: root.center-box ? (parent.width - self.width) / 2 : 0px;
+        y: (parent.height - 14px) / 2;
         width: 14px;
         height: 14px;
         border-radius: 3px;

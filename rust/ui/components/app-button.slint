@@ -15,6 +15,7 @@ export component AppButton inherits Rectangle {
     in property <ButtonKind> kind: ButtonKind.secondary;
     in property <bool> enabled: true;
     in property <bool> compact: false;
+    in property <length> font-size: Theme.font-control;
     callback clicked();
 
     height: root.compact ? Theme.control-small : Theme.control-height;
@@ -39,7 +40,7 @@ export component AppButton inherits Rectangle {
         width: parent.width;
         height: parent.height;
         text: root.label;
-        font-size: Theme.font-control;
+        font-size: root.font-size;
         font-weight: 500;
         horizontal-alignment: center;
         vertical-alignment: center;

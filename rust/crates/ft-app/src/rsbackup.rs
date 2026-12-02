@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -45,6 +46,25 @@ pub struct BackupResult {
     pub meta_path: String,
     pub prefix: String,
     pub shards: usize,
+}
+
+/// 只读识别结果：选择 `.rsmeta` / `.rs.NNN` 后即可展示，不执行解密或恢复。
+#[derive(Debug, Clone, Default)]
+pub struct RestoreInfo {
+    pub total: usize,
+    pub threshold: usize,
+    pub available: usize,
+    pub encrypted: bool,
+    pub encrypt_filename: bool,
+    /// 隐藏文件名时为空；密码验证通过前不猜测。
+    pub original_name: String,
+    pub original_size: Option<u64>,
+    pub meta_path: Option<String>,
+    /// `rsmeta` | `embedded` | `header`
+    pub meta_source: String,
+    pub directory: String,
+    /// 不影响“能否开始恢复”、但应在 UI 里提示的情况。
+    pub warning: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -698,6 +718,301 @@ fn collect_groups(prefix: &str, directory: &Path) -> HashMap<[u8; 16], Group> {
 
 fn meta_usize(meta: &Value, key: &str) -> Option<usize> {
     meta.get(key).and_then(|value| value.as_u64()).map(|value| value as usize)
+}
+
+/// 只读扫描用的分片组：不保留分片数据，避免 inspect 时把整份备份读进内存。
+#[derive(Debug, Clone, Default)]
+struct MetaGroup {
+    total: usize,
+    threshold: usize,
+    present: Vec<bool>,
+    count: usize,
+    embedded: Option<Value>,
+}
+
+fn read_tail_meta(file: &mut fs::File, file_len: u64, data_size: usize) -> Option<Value> {
+    let minimum = (SHARD_HEADER as u64)
+        .checked_add(data_size as u64)?
+        .checked_add(META_TRAILER_OVERHEAD as u64)?;
+    if file_len < minimum {
+        return None;
+    }
+    file.seek(SeekFrom::End(-8)).ok()?;
+    let mut tail = [0u8; 8];
+    file.read_exact(&mut tail).ok()?;
+    if &tail[4..8] != META_TRAILER_MAGIC {
+        return None;
+    }
+    let meta_len = u32::from_be_bytes(tail[0..4].try_into().ok()?) as usize;
+    if meta_len == 0 {
+        return None;
+    }
+    let trailer = (META_TRAILER_OVERHEAD as u64).checked_add(meta_len as u64)?;
+    if file_len < trailer {
+        return None;
+    }
+    let start = file_len - trailer;
+    let data_end = (SHARD_HEADER as u64).checked_add(data_size as u64)?;
+    if start < data_end {
+        return None;
+    }
+    let mut rest = vec![0u8; meta_len + 32];
+    file.seek(SeekFrom::Start(start)).ok()?;
+    file.read_exact(&mut rest).ok()?;
+    let blob = &rest[..meta_len];
+    if Sha256::digest(blob)[..] != rest[meta_len..meta_len + 32] {
+        return None;
+    }
+    serde_json::from_slice(blob).ok()
+}
+
+fn read_shard_meta(path: &Path) -> Result<(usize, usize, usize, [u8; 16], Option<Value>), String> {
+    let mut file = fs::File::open(path).map_err(|error| format!("读取分片失败：{error}"))?;
+    let file_len = file.metadata().map_err(|error| format!("读取分片信息失败：{error}"))?.len();
+    let mut header = [0u8; SHARD_HEADER];
+    file.read_exact(&mut header).map_err(|_| "unexpected EOF".to_string())?;
+    if &header[0..4] != SHARD_MAGIC {
+        return Err("invalid shard magic".into());
+    }
+    let total = u16::from_be_bytes([header[5], header[6]]) as usize;
+    let threshold = u16::from_be_bytes([header[7], header[8]]) as usize;
+    let index = u16::from_be_bytes([header[9], header[10]]) as usize;
+    if total == 0 || threshold == 0 || threshold > total || index >= total {
+        return Err("invalid shard header".into());
+    }
+    let mut batch = [0u8; 16];
+    batch.copy_from_slice(&header[11..27]);
+    let data_size = u32::from_be_bytes(header[27..31].try_into().unwrap()) as usize;
+    let data_end = (SHARD_HEADER as u64)
+        .checked_add(data_size as u64)
+        .ok_or_else(|| "invalid shard size".to_string())?;
+    if file_len < data_end {
+        return Err("unexpected EOF".into());
+    }
+    let embedded = read_tail_meta(&mut file, file_len, data_size);
+    Ok((index, total, threshold, batch, embedded))
+}
+
+fn collect_meta_groups(prefix: &str, directory: &Path) -> HashMap<[u8; 16], MetaGroup> {
+    let mut groups = HashMap::new();
+    let Ok(entries) = fs::read_dir(directory) else {
+        return groups;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    for name in names {
+        let Some(rest) = name.strip_prefix(&format!("{prefix}.rs.")) else {
+            continue;
+        };
+        if rest.is_empty() || !rest.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        let Ok((index, total, threshold, batch, embedded)) = read_shard_meta(&directory.join(&name)) else {
+            continue;
+        };
+        let group = groups.entry(batch).or_insert_with(|| MetaGroup {
+            total,
+            threshold,
+            present: vec![false; total],
+            count: 0,
+            embedded: None,
+        });
+        if group.total != total || group.threshold != threshold {
+            continue;
+        }
+        if !group.present[index] {
+            group.present[index] = true;
+            group.count += 1;
+        }
+        if group.embedded.is_none() {
+            if let Some(meta) = embedded {
+                let same_batch = meta
+                    .get("batch_id")
+                    .and_then(|value| value.as_str())
+                    .and_then(|value| b64_decode(value).ok())
+                    .map(|value| value == batch)
+                    .unwrap_or(false);
+                if same_batch {
+                    group.embedded = Some(meta);
+                }
+            }
+        }
+    }
+    groups
+}
+
+/// 选中文件后调用：只读 `.rsmeta` / 分片尾部元数据，返回可展示的恢复摘要。
+/// 不派生密钥、不解密文件名，因此“隐藏文件名”时 `original_name` 为空。
+pub fn inspect_restore(input: &Path) -> Result<RestoreInfo, String> {
+    let (meta_path, prefix, directory) = discover(input)?;
+    let external: Option<Value> = meta_path
+        .as_ref()
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let mut warning = String::new();
+    if meta_path.is_some() && external.is_none() {
+        warning = "rsmeta 读取失败，已尝试分片内嵌元数据".into();
+    }
+
+    let groups = collect_meta_groups(&prefix, &directory);
+    if groups.is_empty() {
+        return Err(format!(
+            "没有在所选目录找到可用分片。\n搜索目录：{}\n请确认分片文件名前缀一致（{prefix}.rs.NNN），且与所选文件在同一目录。",
+            directory.display()
+        ));
+    }
+
+    let embedded_ready = |group: &MetaGroup| group.embedded.is_some() && group.count >= group.threshold;
+    let mut meta = external.clone();
+    let mut chosen: Option<MetaGroup> = None;
+    let mut source = "header";
+
+    if let Some(external) = &external {
+        let batch = external
+            .get("batch_id")
+            .and_then(|value| value.as_str())
+            .and_then(|value| b64_decode(value).ok());
+        if let Some(batch) = batch {
+            let mut batch_key = [0u8; 16];
+            let matched = batch.len() == 16 && {
+                batch_key.copy_from_slice(&batch);
+                true
+            };
+            if let Some(group) = matched.then(|| groups.get(&batch_key)).flatten() {
+                let shares = meta_usize(external, "shares").unwrap_or(0);
+                let threshold = meta_usize(external, "threshold").unwrap_or(0);
+                if group.total == shares && group.threshold == threshold {
+                    chosen = Some(group.clone());
+                    source = "rsmeta";
+                }
+            }
+        }
+        if chosen.as_ref().map(|group| group.count < group.threshold).unwrap_or(false) {
+            if let Some(alternative) = groups.values().find(|group| embedded_ready(group)) {
+                chosen = Some(alternative.clone());
+                meta = alternative.embedded.clone();
+                source = "embedded";
+                warning = "rsmeta 对应的分片不足，已改用另一组带内嵌元数据的分片".into();
+            }
+        }
+        if chosen.is_none() {
+            if let Some(alternative) = groups
+                .values()
+                .filter(|group| group.embedded.is_some())
+                .max_by_key(|group| group.count)
+            {
+                chosen = Some(alternative.clone());
+                meta = alternative.embedded.clone();
+                source = "embedded";
+                warning = "rsmeta 与分片不匹配，已改用分片内嵌元数据".into();
+            } else {
+                let shares = meta_usize(external, "shares").unwrap_or(0);
+                let threshold = meta_usize(external, "threshold").unwrap_or(0);
+                let candidate = groups
+                    .values()
+                    .filter(|group| group.total == shares && group.threshold == threshold)
+                    .max_by_key(|group| group.count);
+                chosen = candidate.cloned();
+                if chosen.is_none() {
+                    return Err(format!(
+                        "所选目录的分片与 .rsmeta 不匹配：元数据为 {shares} 片 / 阈值 {threshold}。\n请确认 .rsmeta 与分片属于同一次备份。"
+                    ));
+                }
+                source = "rsmeta";
+            }
+        }
+    } else {
+        let best = groups
+            .values()
+            .filter(|group| embedded_ready(group))
+            .max_by_key(|group| (group.count, group.total));
+        if let Some(group) = best {
+            chosen = Some(group.clone());
+            meta = group.embedded.clone();
+            source = "embedded";
+        } else if let Some(group) = groups
+            .values()
+            .filter(|group| group.embedded.is_some())
+            .max_by_key(|group| group.count)
+        {
+            chosen = Some(group.clone());
+            meta = group.embedded.clone();
+            source = "embedded";
+            warning = format!(
+                "分片内嵌元数据存在，但可用分片不足（{}/{}）",
+                group.count, group.threshold
+            );
+        }
+    }
+
+    let group = if let Some(group) = chosen {
+        group
+    } else {
+        groups
+            .values()
+            .max_by_key(|group| (group.count, group.total))
+            .cloned()
+            .unwrap()
+    };
+    if source == "header" && warning.is_empty() {
+        warning = "未找到 .rsmeta 或内嵌元数据，仅能读取分片头".into();
+    }
+    if group.count < group.threshold {
+        let shortage = format!(
+            "分片不足：需要 {} 份，只找到 {} 份",
+            group.threshold, group.count
+        );
+        warning = if warning.is_empty() {
+            shortage
+        } else {
+            format!("{warning}；{shortage}")
+        };
+    }
+
+    let mut encrypted = false;
+    let mut encrypt_filename = false;
+    let mut original_name = String::new();
+    let mut original_size = None;
+    if let Some(meta) = &meta {
+        encrypted = meta.get("encrypted").and_then(|value| value.as_bool()).unwrap_or(false);
+        let version = meta.get("version").and_then(|value| value.as_u64()).unwrap_or(2);
+        encrypt_filename = meta
+            .get("encrypt_file_name")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+            || (version <= 1
+                && meta
+                    .get("encrypted_file_name")
+                    .and_then(|value| value.as_str())
+                    .map(|value| !value.is_empty())
+                    .unwrap_or(false));
+        if !encrypt_filename {
+            original_name = meta
+                .get("original_file_name")
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+                .unwrap_or(prefix.as_str())
+                .to_string();
+        }
+        original_size = meta.get("original_file_size").and_then(|value| value.as_u64());
+    }
+
+    Ok(RestoreInfo {
+        total: group.total,
+        threshold: group.threshold,
+        available: group.count,
+        encrypted,
+        encrypt_filename,
+        original_name,
+        original_size,
+        meta_path: meta_path.map(|path| path.to_string_lossy().to_string()),
+        meta_source: source.to_string(),
+        directory: directory.to_string_lossy().to_string(),
+        warning,
+    })
 }
 
 pub fn run_restore(

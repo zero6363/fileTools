@@ -6,11 +6,13 @@ import { TextField } from "../components/text-field.slint";
 import { NumberField } from "../components/number-field.slint";
 import { Checkbox } from "../components/checkbox.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { Segmented } from "../components/segmented.slint";
 import { LogPanel } from "../components/log-panel.slint";
 import { ScrollView } from "std-widgets.slint";
 
-/// ⑳ ReSoBackup：备份 / 恢复分成两组，与 Python/Tk 版布局一致。
+/// ⑳ ReSoBackup：顶部切换备份 / 恢复，一次只显示一个任务面板。
 export component ResoBackupPage inherits Rectangle {
+    in-out property <int> mode: 0;
     in-out property <string> backup-source: "";
     in-out property <string> backup-output: "";
     in-out property <string> restore-source: "";
@@ -24,7 +26,20 @@ export component ResoBackupPage inherits Rectangle {
     in-out property <[LogLine]> logs: [];
     in-out property <string> status-note: "";
     in-out property <bool> running: false;
-    in-out property <bool> log-expanded: false;
+    in-out property <bool> log-expanded: true;
+
+    // 由 Rust 侧刷新的只读摘要：不在 Slint 里猜测文件大小、前缀或加密状态。
+    in-out property <string> backup-source-note: "选择文件后显示大小";
+    in-out property <string> backup-shard-note: "单片大小按文件大小 ÷ 阈值估算";
+    in-out property <string> backup-estimate-main: "选择文件后计算分片命名";
+    in-out property <string> backup-estimate-sub: "不会修改或删除源文件";
+    in-out property <string> restore-summary: "选择 .rsmeta 或 .rs001 后自动识别";
+    in-out property <string> restore-detail: "支持 .rsmeta / .rs001 · 恢复后校验 SHA-256";
+    in-out property <int> restore-state: 0;
+    in-out property <bool> restore-encrypted: false;
+    in-out property <bool> restore-password-enabled: false;
+    in-out property <string> restore-estimate-main: "选择分片后显示输出文件";
+    in-out property <string> restore-estimate-sub: "目标已存在时自动加 _1";
 
     callback browse-backup-source();
     callback paste-backup-source();
@@ -36,11 +51,14 @@ export component ResoBackupPage inherits Rectangle {
     callback browse-restore-output();
     callback start-backup();
     callback start-restore();
+    callback refresh-info();
+    callback reset();
     callback log-clear();
     callback log-copy();
 
     property <int> parity: max(0, root.shares - root.threshold);
     property <float> expansion: Math.round(root.shares * 100.0 / max(1, root.threshold)) / 100.0;
+    property <bool> shares-invalid: root.shares < 3 || root.threshold < 1 || root.threshold > root.shares;
     property <string> warning-text: root.threshold > root.shares
         ? "恢复阈值不能大于分片数"
         : root.threshold < 1
@@ -49,6 +67,26 @@ export component ResoBackupPage inherits Rectangle {
         ? "分片数至少为 3"
         : "冗余 \{root.parity} 份（可丢失 \{root.parity} 份），存储膨胀约 \{root.expansion}x"
             + (root.parity == 0 ? " · 没有冗余，任意一片损坏都无法恢复" : "");
+    property <length> panel-pad: root.width < 800px ? 12px : 20px;
+    property <length> log-height: root.height < 740px ? 120px : 150px;
+    property <color> restore-dot-color: root.restore-state == 1
+        ? Theme.success
+        : root.restore-state == 2
+        ? Theme.warning
+        : root.restore-state == 3
+        ? Theme.danger
+        : Theme.faint;
+    property <color> restore-text-color: root.restore-state == 3
+        ? Theme.danger
+        : root.restore-state == 2
+        ? Theme.warning
+        : Theme.text-2;
+    property <string> restore-password-note: root.restore-password-enabled
+        ? (root.restore-encrypted ? "该备份已加密，密码必填" : "若备份加密请填写")
+        : "";
+    property <string> restore-password-hint: root.restore-password-enabled
+        ? "密码错误时不会清空输入，可直接重试"
+        : "未加密备份直接恢复，不需要密码";
 
     background: Theme.white;
 
@@ -66,210 +104,569 @@ export component ResoBackupPage inherits Rectangle {
             padding-bottom: 14px;
             padding-left: Theme.page-pad-x;
             padding-right: Theme.page-pad-x;
-            spacing: 0;
+            spacing: 8px;
 
             PageHeader {
                 title: "20 ReSoBackup 备份";
-                description: "把文件切成 N 份，任意 K 份即可恢复；可选 AES-256 加密与隐藏文件名。";
+                description: "把文件切成 N 份，任意 K 份即可恢复；可选 AES-256-GCM 加密与隐藏文件名。";
             }
 
-            Rectangle { height: 6px; background: transparent; }
+            // 备份 / 恢复二选一：不把两套表单同时堆在页面上。
+            HorizontalLayout {
+                height: 32px;
+                spacing: 12px;
 
-            // ---------------- 备份 ----------------
+                Segmented {
+                    width: 200px;
+                    options: ["备份", "恢复"];
+                    current-index <=> root.mode;
+                    enabled: !root.running;
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                Text {
+                    text: "与 Go/Python 版逐字节兼容";
+                    font-size: 14.5px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+            }
+
+            // 单一面板：备份与恢复保持同高，切换时页面不跳高。
             Rectangle {
-                height: 306px;
-                border-radius: 8px;
+                height: 370px;
+                border-radius: Theme.radius-panel;
                 border-width: 1px;
                 border-color: Theme.line-soft;
                 background: Theme.white;
 
-                backup-card := VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
+                VerticalLayout {
+                    padding: root.panel-pad;
+                    spacing: 0;
 
-                    Text { text: "备份"; font-size: 16px; font-weight: 600; color: Theme.text; height: 24px; }
+                    // ---------------- 备份 ----------------
+                    if root.mode == 0 : VerticalLayout {
+                        height: 100%;
+                        spacing: 7px;
 
-                    // 源文件
-                    HorizontalLayout {
-                        height: 32px;
+                        // 源文件
+                        VerticalLayout {
+                            spacing: 2px;
+
+                            HorizontalLayout {
+                                height: 34px;
+                                spacing: 12px;
+
+                                Text {
+                                    width: Theme.label-column;
+                                    text: "源文件：";
+                                    font-size: 15.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                }
+
+                                PathRow {
+                                    text <=> root.backup-source;
+                                    field-width: 480px;
+                                    page: 19;
+                                    field: 0;
+                                    folder-drop: false;
+                                    file-drop: true;
+                                    placeholder: "选择要备份的文件";
+                                    browse => { root.browse-backup-source(); }
+                                    paste => { root.paste-backup-source(); }
+                                    edited(value) => { root.refresh-info(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 18px;
+                                padding-left: Theme.label-column + 12px;
+
+                                Text {
+                                    text: root.backup-source-note;
+                                    font-size: 14.5px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        // 输出目录
+                        VerticalLayout {
+                            spacing: 2px;
+
+                            HorizontalLayout {
+                                height: 34px;
+                                spacing: 12px;
+
+                                Text {
+                                    width: Theme.label-column;
+                                    text: "输出目录：";
+                                    font-size: 15.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                }
+
+                                PathRow {
+                                    text <=> root.backup-output;
+                                    field-width: 480px;
+                                    page: 19;
+                                    field: 1;
+                                    placeholder: "留空 = 源文件所在目录";
+                                    browse => { root.browse-backup-output(); }
+                                    paste => { root.paste-backup-output(); }
+                                    edited(value) => { root.refresh-info(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 18px;
+                                padding-left: Theme.label-column + 12px;
+
+                                Text {
+                                    text: "留空时输出到源文件所在目录；不会修改或删除源文件";
+                                    font-size: 14.5px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        // 分片 / 阈值
+                        VerticalLayout {
+                            spacing: 2px;
+
+                            HorizontalLayout {
+                                height: 32px;
+                                spacing: 12px;
+
+                                Text {
+                                    width: Theme.label-column;
+                                    text: "分片 / 阈值：";
+                                    font-size: 15.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                }
+
+                                NumberField {
+                                    width: 132px;
+                                    value <=> root.shares;
+                                    minimum: 3;
+                                    maximum: 128;
+                                    step: 1;
+                                    changed(value) => { root.refresh-info(); }
+                                }
+
+                                Text {
+                                    width: 60px;
+                                    text: "份，任意";
+                                    font-size: 15px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                }
+
+                                NumberField {
+                                    width: 132px;
+                                    value <=> root.threshold;
+                                    minimum: 1;
+                                    maximum: root.shares;
+                                    step: 1;
+                                    changed(value) => { root.refresh-info(); }
+                                }
+
+                                Text {
+                                    width: 70px;
+                                    text: "份可恢复";
+                                    font-size: 15px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                }
+
+                                Rectangle { horizontal-stretch: 1; }
+
+                                Text {
+                                    text: root.backup-shard-note;
+                                    font-size: 14.5px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 18px;
+                                padding-left: Theme.label-column + 12px;
+                                spacing: 8px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.warning-text;
+                                    font-size: 14.5px;
+                                    color: root.shares-invalid ? Theme.danger : Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        // 加密
+                        VerticalLayout {
+                            spacing: 2px;
+
+                            HorizontalLayout {
+                                height: 32px;
+                                spacing: 12px;
+
+                                Text {
+                                    width: Theme.label-column;
+                                    text: "加密：";
+                                    font-size: 15.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                }
+
+                                Checkbox {
+                                    label: "AES-256-GCM";
+                                    checked <=> root.encrypt;
+                                    toggled(value) => { root.refresh-info(); }
+                                }
+
+                                Text {
+                                    width: 42px;
+                                    text: "密码：";
+                                    font-size: 15px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                }
+
+                                TextField {
+                                    width: 220px;
+                                    text <=> root.password;
+                                    mask: true;
+                                    enabled: root.encrypt;
+                                    placeholder: "加密密码";
+                                }
+
+                                Checkbox {
+                                    label: "隐藏文件名";
+                                    checked <=> root.encrypt-filename;
+                                    enabled: root.encrypt;
+                                    toggled(value) => { root.refresh-info(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 18px;
+                                padding-left: Theme.label-column + 12px;
+
+                                Text {
+                                    text: "加密后分片不可直接读取；隐藏文件名后前缀在备份时生成";
+                                    font-size: 14.5px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        // 预计结果
+                        HorizontalLayout {
+                            height: 40px;
+                            spacing: 12px;
+
+                            Text {
+                                width: Theme.label-column;
+                                text: "预计：";
+                                font-size: 15.5px;
+                                color: Theme.faint;
+                                vertical-alignment: top;
+                            }
+
+                            VerticalLayout {
+                                spacing: 2px;
+
+                                Text {
+                                    height: 20px;
+                                    text: root.backup-estimate-main;
+                                    font-size: 15.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    height: 18px;
+                                    text: root.backup-estimate-sub;
+                                    font-size: 14.5px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
+
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 8px;
+
+                            Rectangle { horizontal-stretch: 1; }
+
+                            AppButton {
+                                label: "重置";
+                                kind: ButtonKind.ghost;
+                                enabled: !root.running;
+                                clicked => { root.reset(); }
+                            }
+
+                            AppButton {
+                                label: "开始备份";
+                                kind: ButtonKind.primary;
+                                enabled: !root.running;
+                                clicked => { root.start-backup(); }
+                            }
+                        }
+                    }
+
+                    // ---------------- 恢复 ----------------
+                    if root.mode == 1 : VerticalLayout {
+                        height: 100%;
                         spacing: 10px;
 
-                        Text { width: 108px; text: "源文件："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
-                        PathRow {
-                            text <=> root.backup-source;
-                            field-width: 480px;
-                            page: 19;
-                            field: 0;
-                            folder-drop: false;
-                            file-drop: true;
-                            placeholder: "选择要备份的文件";
-                            browse => { root.browse-backup-source(); }
-                            paste => { root.paste-backup-source(); }
+                        // 分片入口 + 识别结果
+                        VerticalLayout {
+                            spacing: 2px;
+
+                            HorizontalLayout {
+                                height: 34px;
+                                spacing: 12px;
+
+                                Text {
+                                    width: Theme.label-column;
+                                    text: "分片：";
+                                    font-size: 15.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                }
+
+                                PathRow {
+                                    text <=> root.restore-source;
+                                    field-width: 480px;
+                                    page: 19;
+                                    field: 2;
+                                    folder-drop: false;
+                                    file-drop: true;
+                                    placeholder: "选择 .rsmeta 或 .rs001";
+                                    browse => { root.browse-restore-source(); }
+                                    paste => { root.paste-restore-source(); }
+                                    edited(value) => { root.refresh-info(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 18px;
+                                padding-left: Theme.label-column + 12px;
+                                spacing: 6px;
+
+                                Text {
+                                    width: 10px;
+                                    text: "●";
+                                    font-size: 8px;
+                                    color: root.restore-dot-color;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.restore-summary;
+                                    font-size: 14.5px;
+                                    color: root.restore-text-color;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 18px;
+                                padding-left: Theme.label-column + 24px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.restore-detail;
+                                    font-size: 14px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
                         }
-                    }
 
-                    // 分片 / 阈值
-                    HorizontalLayout {
-                        height: 32px;
-                        spacing: 8px;
+                        // 密码
+                        VerticalLayout {
+                            spacing: 2px;
 
-                        Text { width: 108px; text: "分片/阈值："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
-                        NumberField {
-                            width: 132px;
-                            value <=> root.shares;
-                            minimum: 3;
-                            maximum: 128;
-                            step: 1;
+                            HorizontalLayout {
+                                height: 32px;
+                                spacing: 12px;
+
+                                Text {
+                                    width: Theme.label-column;
+                                    text: "密码：";
+                                    font-size: 15.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                }
+
+                                TextField {
+                                    width: 220px;
+                                    text <=> root.restore-password;
+                                    mask: true;
+                                    enabled: root.restore-password-enabled;
+                                    placeholder: root.restore-password-enabled ? "加密备份必填" : "无需密码";
+                                }
+
+                                Text {
+                                    text: root.restore-password-note;
+                                    font-size: 14.5px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 18px;
+                                padding-left: Theme.label-column + 12px;
+
+                                Text {
+                                    text: root.restore-password-hint;
+                                    font-size: 14.5px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
                         }
-                        Text { width: 60px; text: "份，任意"; font-size: 15px; color: Theme.text-2; vertical-alignment: center; }
-                        NumberField {
-                            width: 132px;
-                            value <=> root.threshold;
-                            minimum: 1;
-                            maximum: root.shares;
-                            step: 1;
+
+                        // 输出目录
+                        VerticalLayout {
+                            spacing: 2px;
+
+                            HorizontalLayout {
+                                height: 34px;
+                                spacing: 12px;
+
+                                Text {
+                                    width: Theme.label-column;
+                                    text: "输出目录：";
+                                    font-size: 15.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                }
+
+                                PathRow {
+                                    text <=> root.restore-output;
+                                    field-width: 480px;
+                                    page: 19;
+                                    field: 3;
+                                    placeholder: "留空 = 分片目录下的 rebuild";
+                                    browse => { root.browse-restore-output(); }
+                                    paste => { root.paste-restore-output(); }
+                                    edited(value) => { root.refresh-info(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 18px;
+                                padding-left: Theme.label-column + 12px;
+
+                                Text {
+                                    text: "留空时输出到分片目录下的 rebuild；目录不存在会自动创建";
+                                    font-size: 14.5px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
                         }
-                        Text { width: 70px; text: "份可恢复"; font-size: 15px; color: Theme.text-2; vertical-alignment: center; }
-                    }
 
-                    // 加密
-                    HorizontalLayout {
-                        height: 32px;
-                        spacing: 10px;
-                        padding-left: 118px;
+                        // 预计结果
+                        HorizontalLayout {
+                            height: 60px;
+                            spacing: 12px;
 
-                        Checkbox { label: "加密（AES-256-GCM）"; checked <=> root.encrypt; }
-                        Text { width: 42px; text: "密码："; font-size: 15px; color: Theme.text-2; vertical-alignment: center; }
-                        TextField {
-                            width: 220px;
-                            text <=> root.password;
-                            mask: true;
-                            placeholder: "加密密码";
+                            Text {
+                                width: Theme.label-column;
+                                text: "预计：";
+                                font-size: 15.5px;
+                                color: Theme.faint;
+                                vertical-alignment: top;
+                            }
+
+                            VerticalLayout {
+                                spacing: 2px;
+
+                                Text {
+                                    height: 20px;
+                                    text: root.restore-estimate-main;
+                                    font-size: 15.5px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    height: 18px;
+                                    text: root.restore-estimate-sub;
+                                    font-size: 14.5px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    height: 18px;
+                                    text: "目标已存在时自动加 _1，不覆盖";
+                                    font-size: 14.5px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
                         }
-                        Checkbox { label: "加密文件名"; checked <=> root.encrypt-filename; enabled: root.encrypt; }
-                    }
 
-                    // 输出目录
-                    HorizontalLayout {
-                        height: 32px;
-                        spacing: 10px;
+                        Rectangle { vertical-stretch: 1; }
 
-                        Text { width: 108px; text: "输出目录："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
-                        PathRow {
-                            text <=> root.backup-output;
-                            field-width: 480px;
-                            page: 19;
-                            field: 1;
-                            placeholder: "留空 = 源文件目录";
-                            browse => { root.browse-backup-output(); }
-                            paste => { root.paste-backup-output(); }
-                        }
-                    }
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 8px;
 
-                    Text {
-                        height: 22px;
-                        text: root.warning-text;
-                        font-size: 14.5px;
-                        color: root.warning-text == "" ? Theme.muted : Theme.warning;
-                        vertical-alignment: center;
-                    }
+                            Rectangle { horizontal-stretch: 1; }
 
-                    HorizontalLayout {
-                        height: 36px;
-                        padding-left: 118px;
+                            AppButton {
+                                label: "重置";
+                                kind: ButtonKind.ghost;
+                                enabled: !root.running;
+                                clicked => { root.reset(); }
+                            }
 
-                        AppButton {
-                            label: "开始备份";
-                            kind: ButtonKind.primary;
-                            enabled: !root.running;
-                            clicked => { root.start-backup(); }
+                            AppButton {
+                                label: "开始恢复";
+                                kind: ButtonKind.success;
+                                enabled: !root.running;
+                                clicked => { root.start-restore(); }
+                            }
                         }
                     }
                 }
             }
-
-            Rectangle { height: 10px; background: transparent; }
-
-            // ---------------- 恢复 ----------------
-            Rectangle {
-                height: 224px;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: Theme.line-soft;
-                background: Theme.white;
-
-                restore-card := VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
-
-                    Text { text: "恢复"; font-size: 16px; font-weight: 600; color: Theme.text; height: 24px; }
-
-                    HorizontalLayout {
-                        height: 32px;
-                        spacing: 10px;
-
-                        Text { width: 108px; text: "分片/元数据："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
-                        PathRow {
-                            text <=> root.restore-source;
-                            field-width: 480px;
-                            page: 19;
-                            field: 2;
-                            folder-drop: false;
-                            file-drop: true;
-                            placeholder: "选择 .rsmeta 或 .rs001";
-                            browse => { root.browse-restore-source(); }
-                            paste => { root.paste-restore-source(); }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        height: 32px;
-                        spacing: 10px;
-
-                        Text { width: 42px; text: "密码："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
-                        TextField {
-                            width: 220px;
-                            text <=> root.restore-password;
-                            mask: true;
-                            placeholder: "加密备份必填";
-                        }
-                        Text { text: "仅加密备份需要"; font-size: 14px; color: Theme.muted; vertical-alignment: center; }
-                    }
-
-                    HorizontalLayout {
-                        height: 32px;
-                        spacing: 10px;
-
-                        Text { width: 108px; text: "输出目录："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
-                        PathRow {
-                            text <=> root.restore-output;
-                            field-width: 480px;
-                            page: 19;
-                            field: 3;
-                            placeholder: "留空 = 分片目录\\rebuild";
-                            browse => { root.browse-restore-output(); }
-                            paste => { root.paste-restore-output(); }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        height: 36px;
-                        padding-left: 118px;
-
-                        AppButton {
-                            label: "开始恢复";
-                            kind: ButtonKind.success;
-                            enabled: !root.running;
-                            clicked => { root.start-restore(); }
-                        }
-                    }
-                }
-            }
-
-            Rectangle { height: 12px; background: transparent; }
 
             LogPanel {
-                height: root.log-expanded ? 150px : 48px;
+                height: root.log-expanded ? root.log-height : 48px;
                 lines: root.logs;
                 clear => { root.log-clear(); }
                 copy => { root.log-copy(); }
@@ -280,13 +677,26 @@ export component ResoBackupPage inherits Rectangle {
 
             Rectangle { height: 4px; background: transparent; }
 
-            Text {
+            HorizontalLayout {
                 height: 22px;
-                text: root.status-note;
-                font-size: 14.5px;
-                color: Theme.faint;
-                vertical-alignment: center;
-                overflow: elide;
+                spacing: 6px;
+
+                Text {
+                    width: 10px;
+                    text: "●";
+                    font-size: 8px;
+                    color: root.running ? Theme.accent : Theme.success;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.status-note;
+                    font-size: 14.5px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
             }
         }
     }
