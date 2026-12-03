@@ -56,3 +56,6 @@ desktop.ini
 
 # 开发过程记录（本地笔记，不属于项目源码）
 /.workbuddy/
+
+# 截图归档包（体积大，仅本地保留）
+docs/ui/00-screenshots-archive-*.zip

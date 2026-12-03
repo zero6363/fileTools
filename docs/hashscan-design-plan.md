@@ -702,7 +702,7 @@ Design 阶段退出标准：不靠讲解，用户能在原型里完成“选目�
 3. `FilterTabs` 支持“文字 + 计数 + 当前项”，计数为 0 时仍显示，不隐藏标签，避免布局跳动。
 4. `ContextBar` 用 `visible` 控制，不占位；只读时不渲染。
 5. `DialogShell` 只负责壳和页脚插槽，表格由各弹窗自己放，避免过度抽象。
-6. 在 `ui-spec §5` 组件表登记新组件；在 `docs/parity.md` 给 ㉑ 页加验收项。
+6. 在 `ui-spec §5` 组件表登记新组件；在 `docs/archive/parity.md` 给 ㉑ 页加验收项。
 
 #### Ressource
 
@@ -808,7 +808,7 @@ Design 阶段退出标准：不靠讲解，用户能在原型里完成“选目�
 - [ ] 键盘：Tab 顺序、↑↓、Space、Enter、Esc、Ctrl+A、Ctrl+C、Ctrl+Shift+C 可用。
 - [ ] 空 / 加载 / 错误 / 运行 / 完成 / 停止六种状态都有明确表达。
 - [ ] 模式文案已修正：“库内抽查”不再声称遍历目录或按目录体积抽 20%。
-- [ ] `ui-spec §4.4` 已增加 1000 档；`docs/parity.md` 已登记 ㉑ 页验收项。
+- [ ] `ui-spec §4.4` 已增加 1000 档；`docs/archive/parity.md` 已登记 ㉑ 页验收项。
 
 ---
 

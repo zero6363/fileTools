@@ -3,7 +3,7 @@
 > 版本：v1.8（2026-12-03）
 > 技术栈：Slint 1.19 + Rust（Windows 10/11）
 > 分支：`feat/rust-migration`
-> 配套：`docs/rust-migration-plan.md`、`docs/parity.md`
+> 配套：`docs/archive/rust-migration-plan.md`、`docs/archive/parity.md`
 > 状态：视觉说明与预览稿；规范正文见 [`ui-spec.md`](ui-spec.md)。
 > v1.1 修订：整体提升文字、表头、边框对比度与字号，解决首版“颜色字体偏浅”的问题。
 > v1.2 修订：按 #ps8 蓝紫色系重做配色（蓝紫 `#4655B8` + 冷灰底），保持 v1.1 的对比度标准；四张预览图已重渲染。

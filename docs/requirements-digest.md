@@ -3,7 +3,7 @@
 > 基线：Python 版 **v2.11**（2026-11-26），22 个工具，单文件 exe 约 49 MB
 > 目标：Rust / Slint 迁移（`rust/crates/ft-app` 0.1.0）
 > 编写日期：2026-11-27
-> 配套文档：`docs/rust-migration-plan.md`（架构与选型）、`docs/parity.md`（验收状态）、`docs/ui-spec.md` 与 `docs/slint-ui-design.md`（视觉）
+> 配套文档：`docs/archive/rust-migration-plan.md`（架构与选型）、`docs/archive/parity.md`（验收状态）、`docs/ui-spec.md` 与 `docs/slint-ui-design.md`（视觉）
 
 ---
 
@@ -458,7 +458,7 @@
 
 ## 6. 迁移必须保真的契约
 
-（与 `rust-migration-plan.md` §1.3 一致，这里是执行口径）
+（与 `docs/archive/rust-migration-plan.md` §1.3 一致，这里是执行口径）
 
 1. **输出命名**：`.crf{q}.mp4` / `.640p_crf{q}.mp4`、`001.ext`、`001-原名`、`<首片段>_合并.<容器>`/ `_1`/`_2`、`success/` `error/` `已合并/` `novideo/` `nosrt/`、`appdata/Image`、`~ae_xxxx.part`、`<首个文件名>_合并结果<suffix>`。
 2. **安全不变量**：见 §4.1，一条都不能少。
@@ -525,7 +525,7 @@
 
 ### 7.3 后续工作
 
-1. **差分验收**：每页按 `parity.md` 走「差分测试 → 手工冒烟 → 性能」，用同一份样本目录跑 Python 与 Rust，比对目录树/文件名/DB 内容。
+1. **差分验收**：每页按 `docs/archive/parity.md` 走「差分测试 → 手工冒烟 → 性能」，用同一份样本目录跑 Python 与 Rust，比对目录树/文件名/DB 内容。
 2. **补齐已知限制**：⑥⑦ 拖入列表、⑧ 字幕硬烧、⑳㉑ 的合并库/CSV。
 3. **发布链路**：MSVC 构建机产出正式包；GNU 产物用于本地验证与内测。
 
@@ -607,7 +607,7 @@
 ### 9.3 文档关系
 
 - **本文**：需求与行为的「是什么 / 为什么」。
-- `rust-migration-plan.md`：架构、依赖替换、逐项映射、分期、风险。
-- `parity.md`：22 项验收状态，唯一进度口径。
+- `docs/archive/rust-migration-plan.md`：架构、依赖替换、逐项映射、分期、风险。
+- `docs/archive/parity.md`：22 项验收状态，唯一进度口径。
 - `ui-spec.md` / `slint-ui-design.md`：视觉与组件规格。
 - `README.md`：面向用户的完整功能说明与逐版本更新记录（最细的历史来源）。

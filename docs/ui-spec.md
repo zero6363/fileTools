@@ -427,7 +427,7 @@ rust/
 - 页面模型由 Rust 提供；表格分页、任务事件、配置读写都在 Rust 侧。
 - 外部文件拖放：P0 用 Win32 `WM_DROPFILES` 桥接；未接通前保留浏览/粘贴。
 - Slint 1.19 的 `Path` 无 `stroke-dasharray`，`DropZone` 暂用 1px 实线；虚线边框列为后续增强，不引入第三方 UI 库。
-- 新增页面必须同时在 `docs/parity.md` 登记验收项。
+- 新增页面必须同时在 `docs/archive/parity.md` 登记验收项。
 
 ---
 
@@ -455,5 +455,5 @@ rust/
 
 1. 先改本文与 `slint-ui-design.md`，再改 `theme.slint` / 组件 / 页面。
 2. 视觉令牌变更必须同步重渲染四张基准图。
-3. 页面结构变更必须更新第 7 节映射与 `docs/parity.md`。
+3. 页面结构变更必须更新第 7 节映射与 `docs/archive/parity.md`。
 4. 未记录的偏离视为 bug，不进入验收。
