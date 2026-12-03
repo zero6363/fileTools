@@ -124,15 +124,12 @@ export component Sidebar inherits Rectangle {
                 width: 36px;
                 height: 36px;
                 border-radius: 7px;
-                background: Theme.accent-soft;
+                background: transparent;
 
-                Text {
-                    text: "文";
-                    font-size: 20px;
-                    font-weight: 600;
-                    color: Theme.accent-ink;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: @image-url("../app.png");
                 }
             }
 
@@ -153,7 +150,7 @@ export component Sidebar inherits Rectangle {
                 y: 40px;
                 width: parent.width - 80px;
                 height: 16px;
-                text: "r3.3.3 · Rust";
+                text: "r3.3.4 · Rust";
                 font-size: 15px;
                 color: Theme.muted;
                 vertical-alignment: center;

@@ -805,13 +805,11 @@ fn save_hash_roots() {
     let _ = std::fs::write(path, text);
 }
 
-/// 扫描结束后登记扫描根目录：重复路径移到列表最前，统计与模式一起刷新。
-/// 只读预检若没有生成库文件则不登记（与 Python 版一致）。
+/// 扫描开始 / 结束后登记扫描根目录：重复路径移到列表最前，统计与模式一起刷新。
+/// 只读预检没有生成库文件时也登记，管理弹窗里会标成「缺库」；这样任何扫描过的
+/// 目录都能在「管理扫描目录」里找到，后续再建库或重新启用即可。
 fn upsert_hash_root(root: &Path, db: &Path, mode: Option<&str>, touch_last: bool) {
     load_hash_roots();
-    if !db.is_file() {
-        return;
-    }
     let info = hashscan::db_info(db);
     let key = hash_path_key(root);
     let mut roots = HASH_ROOTS.lock().unwrap();
@@ -2667,6 +2665,18 @@ fn hash_source_root(ui: &AppWindow) -> Option<PathBuf> {
     raw_path(&ui.get_tool_source().to_string())
 }
 
+/// 新一轮扫描开始时清空搜索结果与筛选条件，避免上一轮的过滤条件把新结果藏起来。
+fn reset_hash_search_state(ui: &AppWindow) {
+    ui.set_hash_search("".into());
+    ui.set_hash_search_kind(0);
+    ui.set_hash_search_scope(0);
+    ui.set_hash_include_missing(true);
+    ui.set_hash_filter(0);
+    clear_hash_multi_view();
+    ui.set_hash_multi_view(false);
+    ui.set_hash_page(1);
+}
+
 fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_tool_running() {
@@ -2715,6 +2725,10 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
         sample_percent: ui.get_tool_number().clamp(1, 100) as usize,
         slow: ui.get_hash_slow_scan(),
     };
+    // 只要开始扫描，就把当前目录登记进「管理扫描目录」；首次建档 / 只读预检
+    // 时库可能还不存在，也先登记，管理弹窗会显示「缺库」，后续建库后自动恢复。
+    upsert_hash_root(&source, &db, Some(mode.name()), false);
+    refresh_hash_roots(&ui);
     let fill_stats = if fill_only {
         let info = hashscan::db_info(&db);
         (info.records, info.unhashed)
@@ -2726,9 +2740,10 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
     HASH_PENDING_WRITE.store(false, Ordering::SeqCst);
     HASH_RESULT_STATE.store(0, Ordering::SeqCst);
     ui.set_hash_rows_writable(false);
+    // 新一轮扫描先清空搜索词、筛选和跨库视图，避免旧条件把新结果挡住。
+    reset_hash_search_state(&ui);
     // 新一轮扫描先清掉上一轮结果，避免表格里留着旧数据、
     // 看起来像是本次扫描的实时结果。
-    clear_hash_multi_view();
     *HASH_ROWS.lock().unwrap() = Vec::new();
     refresh_hash_rows(&ui);
     ui.set_tool_output(db.to_string_lossy().to_string().into());
@@ -2836,17 +2851,14 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
                 *HASH_ROWS.lock().unwrap() = rows;
                 HASH_RESULT_STATE.store(if check_mode { 1 } else { 2 }, Ordering::SeqCst);
                 HASH_PENDING_WRITE.store(check_mode && row_count > 0, Ordering::SeqCst);
-                // 扫描过的目录默认登记进「管理扫描目录」；只读预检没建库时不登记。
-                // 补哈希沿用原模式，只有真正补到记录才算完成一次扫描。
-                // 中途停止且没有任何结果时不登记，避免把一次取消当成扫描过。
-                if !was_cancelled || row_count > 0 || summary.filled > 0 {
-                    upsert_hash_root(
-                        &source,
-                        &db_for_rows,
-                        if fill_only { Some("补全哈希") } else { Some(mode.name()) },
-                        !fill_only || summary.filled > 0,
-                    );
-                }
+                // 扫描结束（包括中途停止且已生成库）都登记进「管理扫描目录」，
+                // 重复扫描会移到列表最前；首次建档在库生成后由这次调用补登记。
+                upsert_hash_root(
+                    &source,
+                    &db_for_rows,
+                    if fill_only { Some("补全哈希") } else { Some(mode.name()) },
+                    true,
+                );
                 let total_rows = row_count;
                 scan_log.flush();
                 let ui_worker = worker.clone();
@@ -9935,15 +9947,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = weak.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return; };
-            ui.set_hash_search("".into());
-            ui.set_hash_search_kind(0);
-            ui.set_hash_search_scope(0);
-            ui.set_hash_include_missing(true);
-            ui.set_hash_filter(0);
-            HASH_MULTI_ACTIVE.store(false, Ordering::SeqCst);
-            HASH_MULTI_ROWS.lock().unwrap().clear();
-            ui.set_hash_multi_view(false);
-            ui.set_hash_page(1);
+            reset_hash_search_state(&ui);
             refresh_hash_rows(&ui);
             ui.set_tool_status("已重置搜索与筛选。".into());
         }

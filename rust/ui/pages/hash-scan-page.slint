@@ -49,6 +49,63 @@ component ColumnResizer inherits Rectangle {
     }
 }
 
+// 结果表纵向滚动条：固定在表格视口右侧，不参与横向内容偏移。
+// 内层 ListView 自带滚动条会跟着表体一起横移，因此统一关闭，改用这个覆盖层。
+component HashVerticalScrollBar inherits Rectangle {
+    in-out property <length> value: 0px;
+    in property <length> maximum: 0px;
+    in property <length> page-size: 100px;
+
+    width: 12px;
+    background: transparent;
+
+    track := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 8px;
+        width: 3px;
+        height: parent.height - 16px;
+        border-radius: 1.5px;
+        background: Theme.line-soft;
+    }
+
+    thumb := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: track.y + (root.maximum <= 0px
+            ? 0px
+            : (-root.value / root.maximum) * (track.height - self.height));
+        width: 7px;
+        height: Math.max(30px, track.height * (root.page-size / Math.max(1px, root.page-size + root.maximum)));
+        border-radius: 3.5px;
+        background: touch.has-hover || touch.pressed ? Theme.text-3 : Theme.muted;
+    }
+
+    touch := TouchArea {
+        x: 0px;
+        y: track.y;
+        width: parent.width;
+        height: track.height;
+        mouse-cursor: pointer;
+
+        property <length> press-y: 0px;
+        property <length> press-content: 0px;
+
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                press-y = self.mouse-y;
+                press-content = root.value;
+            }
+        }
+
+        moved => {
+            if (self.pressed && root.maximum > 0px) {
+                root.value = Math.max(-root.maximum, Math.min(0px,
+                    press-content - (self.mouse-y - press-y)
+                        * (root.maximum / Math.max(1px, track.height - thumb.height))));
+            }
+        }
+    }
+}
+
 // 状态行里的搜索框：输入框 + 右侧放大镜，Enter 与点击图标等价。
 component HashSearchBox inherits Rectangle {
     in-out property <string> text: "";
@@ -58,6 +115,9 @@ component HashSearchBox inherits Rectangle {
     callback search();
     callback reset();
 
+    // 搜索词超出可视宽度时，输入框内容跟随光标横向滚动。
+    private property <length> scroll-x: 0px;
+
     height: 32px;
     border-radius: Theme.radius-control;
     border-width: 1px;
@@ -65,36 +125,65 @@ component HashSearchBox inherits Rectangle {
     background: Theme.white;
     clip: true;
 
-    Text {
-        visible: root.text == "";
-        x: 10px;
+    // 文字可视区：到重置图标之前裁切，长搜索词不会压住右侧图标。
+    Rectangle {
+        x: 0px;
         width: parent.width - 64px;
         height: parent.height;
-        text: root.placeholder;
-        font-size: 14.5px;
-        color: Theme.faint;
-        vertical-alignment: center;
-        overflow: elide;
-    }
+        background: transparent;
+        clip: true;
 
-    input := TextInput {
-        x: 10px;
-        width: parent.width - 64px;
-        height: parent.height;
-        text <=> root.text;
-        font-size: 14.5px;
-        color: Theme.ink;
-        vertical-alignment: center;
-        edited => {
-            // 输入停顿 220ms 自动检索；跨库范围改为回车/点搜索，避免每个库反复查询。
-            search-timer.running = false;
-            if (root.live-search) {
-                search-timer.running = true;
-            }
+        Text {
+            visible: root.text == "";
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            text: root.placeholder;
+            font-size: 14.5px;
+            color: Theme.faint;
+            vertical-alignment: center;
+            overflow: elide;
         }
-        accepted => {
-            search-timer.running = false;
-            root.search();
+
+        input := TextInput {
+            x: 10px - root.scroll-x;
+            width: Math.max(parent.width - 20px - self.text-cursor-width, self.preferred-width);
+            height: parent.height;
+            text <=> root.text;
+            font-size: 14.5px;
+            color: Theme.ink;
+            vertical-alignment: center;
+
+            cursor-position-changed(position) => {
+                if (position.x < root.scroll-x) {
+                    root.scroll-x = position.x;
+                } else if (position.x + 10px - root.scroll-x
+                           > parent.width - 10px - self.text-cursor-width) {
+                    root.scroll-x = position.x + 20px + self.text-cursor-width - parent.width;
+                }
+                root.scroll-x = Math.max(0px, Math.min(
+                    Math.max(0px, self.width - (parent.width - 20px)),
+                    root.scroll-x
+                ));
+            }
+
+            changed has-focus => {
+                if (self.has-focus) {
+                    root.scroll-x = Math.max(0px, self.width - (parent.width - 20px));
+                }
+            }
+
+            edited => {
+                // 输入停顿 220ms 自动检索；跨库范围改为回车/点搜索，避免每个库反复查询。
+                search-timer.running = false;
+                if (root.live-search) {
+                    search-timer.running = true;
+                }
+            }
+            accepted => {
+                search-timer.running = false;
+                root.search();
+            }
         }
     }
 
@@ -437,6 +526,8 @@ export component HashScanPage inherits Rectangle {
     property <bool> menu-has-write: root.has-pending && root.selected-count > 0;
 
     // 结果表列宽：表头拖拽调整，所有列固定宽度，由横向滚动承接溢出。
+    // 所有列的最小宽度统一为 30px，约等于两个中文字宽；缩到该宽度后表头和单元格用省略号。
+    property <length> col-min: 30px;
     property <length> col-check: 30px;
     property <length> col-root: 108px;
     property <length> col-path: 200px;
@@ -450,6 +541,10 @@ export component HashScanPage inherits Rectangle {
     property <length> table-view-width: table-card.width - 2px;
     property <length> table-max-offset: Math.max(0px, root.table-width - root.table-view-width);
     property <length> table-offset: 0px;
+    // 纵向滚动条固定在表格右侧，尺寸按表头以下的数据区计算。
+    property <length> row-list-viewport: Math.max(0px, table-flick.height - 33px);
+    property <length> row-list-content: root.rows.length * 36px;
+    property <length> row-list-max: Math.max(0px, root.row-list-content - root.row-list-viewport);
     // 列宽缩回 / 切换跨库列后，把旧的横向偏移夹回合法范围，避免表头跑出视口。
     changed table-max-offset => {
         root.table-offset = Math.max(-root.table-max-offset, Math.min(0px, root.table-offset));
@@ -941,25 +1036,25 @@ export component HashScanPage inherits Rectangle {
                         spacing: 0px;
 
                         Text { horizontal-stretch: 0; width: root.col-check; text: "选"; font-size: 14px; font-weight: 600; color: Theme.text-3; horizontal-alignment: center; vertical-alignment: center; }
-                        ColumnResizer { target <=> root.col-check; minimum: 24px; }
+                        ColumnResizer { target <=> root.col-check; minimum: root.col-min; }
 
                         if root.multi-view : Text { horizontal-stretch: 0; width: root.col-root; text: "所属目录"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; overflow: elide; }
-                        if root.multi-view : ColumnResizer { target <=> root.col-root; minimum: 80px; }
+                        if root.multi-view : ColumnResizer { target <=> root.col-root; minimum: root.col-min; }
 
                         Text { horizontal-stretch: 0; width: root.col-path; text: "相对路径"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        ColumnResizer { target <=> root.col-path; minimum: 120px; }
+                        ColumnResizer { target <=> root.col-path; minimum: root.col-min; }
 
                         Text { horizontal-stretch: 0; width: root.col-size; text: "大小"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        ColumnResizer { target <=> root.col-size; minimum: 44px; }
+                        ColumnResizer { target <=> root.col-size; minimum: root.col-min; }
 
                         Text { horizontal-stretch: 0; width: root.col-mtime; text: "修改时间"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        ColumnResizer { target <=> root.col-mtime; minimum: 190px; }
+                        ColumnResizer { target <=> root.col-mtime; minimum: root.col-min; }
 
                         if !root.multi-view : Text { horizontal-stretch: 0; width: root.col-last; text: "上次校验"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        if !root.multi-view : ColumnResizer { target <=> root.col-last; minimum: 190px; }
+                        if !root.multi-view : ColumnResizer { target <=> root.col-last; minimum: root.col-min; }
 
                         Text { horizontal-stretch: 0; width: root.col-sha; text: "SHA256"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        ColumnResizer { target <=> root.col-sha; minimum: 56px; }
+                        ColumnResizer { target <=> root.col-sha; minimum: root.col-min; }
 
                         Text {
                             horizontal-stretch: 1;
@@ -970,7 +1065,7 @@ export component HashScanPage inherits Rectangle {
                             color: Theme.text-3;
                             vertical-alignment: center;
                         }
-                        ColumnResizer { target <=> root.col-status; minimum: 100px; }
+                        ColumnResizer { target <=> root.col-status; minimum: root.col-min; }
                     }
                 }
                 Rectangle { height: 1px; background: Theme.line-soft; }
@@ -988,11 +1083,13 @@ export component HashScanPage inherits Rectangle {
                     wrap: word-wrap;
                 }
 
-                if root.rows.length > 0 : ListView {
+                if root.rows.length > 0 : row-list := ListView {
                     vertical-stretch: 1;
                     width: parent.width;
                     content-height: root.rows.length * 36px;
                     content-y <=> root.hash-scroll-y;
+                    // 自带纵向滚动条会随表体一起横向移动；页面右侧另画固定滚动条。
+                    vertical-scrollbar-policy: always-off;
 
                     for row[index] in root.rows : Rectangle {
                         height: 36px;
@@ -1325,6 +1422,17 @@ export component HashScanPage inherits Rectangle {
                     AppButton { label: "跳转"; compact: true; kind: ButtonKind.secondary; font-size: 14px; enabled: root.pages > 1; clicked => { root.page-jump(); } }
                     }
                 }
+            }
+
+            // 固定覆盖层：只跟随纵向内容滚动，不随 table-flick 的横向偏移移动。
+            if root.rows.length > 0 && root.row-list-max > 0px : HashVerticalScrollBar {
+                x: table-card.width - 12px;
+                y: table-flick.y + 33px;
+                width: 12px;
+                height: Math.max(0px, table-flick.height - 33px);
+                value <=> root.hash-scroll-y;
+                maximum: root.row-list-max;
+                page-size: root.row-list-viewport;
             }
 
             MarqueeAutoScroll {
