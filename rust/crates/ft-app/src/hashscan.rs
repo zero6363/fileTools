@@ -1132,6 +1132,8 @@ pub fn write_selected_with_progress(
     mut progress: impl FnMut(usize, usize),
 ) -> Result<WriteSummary, String> {
     let mut conn = Connection::open(db_path).map_err(|error| format!("打开库失败：{error}"))?;
+    conn.busy_timeout(Duration::from_secs(8))
+        .map_err(|error| format!("设置数据库等待超时失败：{error}"))?;
     conn.execute_batch(SCHEMA)
         .map_err(|error| format!("初始化库失败：{error}"))?;
     let now = now_secs();
