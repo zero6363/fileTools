@@ -1,0 +1,11 @@
+// 常用工具：侧栏「常用」组、导航项上的收藏星、页头收藏按钮共用这一份状态。
+// mask 由 Rust 维护：长度固定 22，mask[page] = 是否已收藏（页码 0..21）。
+export global Favorites {
+    in-out property <[bool]> mask: [];
+    callback toggle(int);
+}
+
+// 当前页：页头星标据此知道「收藏的是哪一页」，Rust 在切页时同步。
+export global Nav {
+    in-out property <int> current-page: 0;
+}

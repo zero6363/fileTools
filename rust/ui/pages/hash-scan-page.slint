@@ -854,14 +854,16 @@ export component HashScanPage inherits Rectangle {
         }
 
         // 库操作与搜索合并为一行：压缩纵向占用，搜索框自适应剩余宽度。
+        // 四个键是彼此独立的功能（不是标签页），形状统一成药丸，靠三档颜色分主次：
+        // 查看目录＝实心主题靛；补全哈希＝浅靛底靛字；合并数据库 / 用上级库＝白底描边。
         HorizontalLayout {
             height: 32px;
-            spacing: 3px;
+            spacing: 5px;
 
-            AppButton { height: 32px; label: "查看结果"; compact: true; kind: ButtonKind.link; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.view(); } }
-            AppButton { height: 32px; label: "补全哈希"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.fill-hash(); } }
-            AppButton { height: 32px; label: "合并数据库"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.merge-db(); } }
-            AppButton { height: 32px; label: "用上级库"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.parent-db(); } }
+            AppButton { height: 32px; label: "查看目录"; compact: true; kind: ButtonKind.primary; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.view(); } }
+            AppButton { height: 32px; label: "补全哈希"; compact: true; kind: ButtonKind.soft; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.fill-hash(); } }
+            AppButton { height: 32px; label: "合并数据库"; compact: true; kind: ButtonKind.secondary; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.merge-db(); } }
+            AppButton { height: 32px; label: "用上级库"; compact: true; kind: ButtonKind.secondary; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.parent-db(); } }
 
             HashSearchBox {
                 horizontal-stretch: 1;
@@ -993,7 +995,7 @@ export component HashScanPage inherits Rectangle {
                         Rectangle { horizontal-stretch: 1; background: transparent; }
 
                         if !root.rows-writable && root.rows.length > 0 : Text {
-                            text: root.build-mode ? "已直接写库 · 仅查看" : "查看结果 · 只读";
+                            text: root.build-mode ? "已直接写库 · 仅查看" : "查看目录 · 只读";
                             font-size: 14px;
                             color: Theme.faint;
                             vertical-alignment: center;

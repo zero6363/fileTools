@@ -2972,7 +2972,7 @@ fn load_hash_view(ui: &AppWindow) {
     }
 }
 
-/// 对「查看结果」里勾选的记录逐条重算 SHA-256，只把差异留在表里。
+/// 对「查看目录」里勾选的记录逐条重算 SHA-256，只把差异留在表里。
 /// 差异行会自动勾选，随后可直接沿用现有的「写入数据库」流程。
 fn start_hash_check_selected(weak: &slint::Weak<AppWindow>) {
     let Some(ui) = weak.upgrade() else { return; };
@@ -8416,6 +8416,116 @@ fn restore_window_state(ui: &AppWindow) {
 #[cfg(not(windows))]
 fn restore_window_state(_ui: &AppWindow) {}
 
+// ---------------------------------------------------------------------------
+// 常用工具：侧栏「常用」组 + 页头收藏星
+// 收藏顺序存在 %APPDATA%\FileToolbox-Rust\favorites.txt（一行一个页码，新的在前）。
+// ---------------------------------------------------------------------------
+
+static FAVORITES: OnceLock<Mutex<Vec<i32>>> = OnceLock::new();
+
+fn favorites_path() -> PathBuf {
+    hash_config_dir().join("favorites.txt")
+}
+
+fn load_favorites() -> Vec<i32> {
+    std::fs::read_to_string(favorites_path())
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.trim().parse::<i32>().ok())
+                .filter(|page| (0..=21).contains(page))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_favorites(pages: &[i32]) {
+    let _ = std::fs::create_dir_all(hash_config_dir());
+    let text: String = pages.iter().map(|page| format!("{page}\n")).collect();
+    let _ = std::fs::write(favorites_path(), text);
+}
+
+/// 工具目录（序号 / 名称 / 页码）以界面里的导航数组为准，不在这里另抄一份。
+fn nav_catalog(ui: &AppWindow) -> Vec<NavEntry> {
+    let groups = [
+        ui.get_organize(),
+        ui.get_media(),
+        ui.get_image(),
+        ui.get_text(),
+        ui.get_backup(),
+    ];
+    let mut catalog = Vec::new();
+    for group in groups {
+        for entry in group.iter() {
+            catalog.push(NavEntry {
+                num: entry.num.clone(),
+                label: entry.label.clone(),
+                page: entry.page,
+            });
+        }
+    }
+    catalog
+}
+
+/// 页码 → 是否收藏；长度固定 22（页码 0..21 直接当下标用）。
+fn favorite_mask(pages: &[i32]) -> Vec<bool> {
+    let mut mask = vec![false; 22];
+    for page in pages {
+        if let Some(slot) = mask.get_mut(*page as usize) {
+            *slot = true;
+        }
+    }
+    mask
+}
+
+/// 把收藏同步到界面：侧栏「常用」组（按加入顺序）+ 星标遮挡表。
+fn apply_favorites(ui: &AppWindow, pages: &[i32]) {
+    let catalog = nav_catalog(ui);
+    let entries: Vec<NavEntry> = pages
+        .iter()
+        .filter_map(|page| catalog.iter().find(|entry| entry.page == *page).cloned())
+        .collect();
+    ui.set_favorites(ModelRc::new(VecModel::from(entries)));
+    ui.global::<Favorites>()
+        .set_mask(ModelRc::new(VecModel::from(favorite_mask(pages))));
+}
+
+fn toggle_favorite(ui: &AppWindow, page: i32) {
+    if !(0..=21).contains(&page) {
+        return;
+    }
+    let mut pages = FAVORITES
+        .get_or_init(|| Mutex::new(load_favorites()))
+        .lock()
+        .unwrap();
+    match pages.iter().position(|saved| *saved == page) {
+        Some(index) => {
+            pages.remove(index);
+        }
+        None => pages.insert(0, page),
+    }
+    save_favorites(&pages);
+    let snapshot = pages.clone();
+    drop(pages);
+    apply_favorites(ui, &snapshot);
+}
+
+fn setup_favorites(ui: &AppWindow) {
+    let pages = FAVORITES
+        .get_or_init(|| Mutex::new(load_favorites()))
+        .lock()
+        .unwrap()
+        .clone();
+    apply_favorites(ui, &pages);
+    ui.global::<Nav>().set_current_page(ui.get_current_page());
+
+    let weak = ui.as_weak();
+    ui.global::<Favorites>().on_toggle(move |page| {
+        if let Some(ui) = weak.upgrade() {
+            toggle_favorite(&ui, page);
+        }
+    });
+}
+
 /// 4K 显示器 + 系统未缩放时，Slint 不会自动放大界面，这里补一个缩放因子。
 /// 用户显式设置 SLINT_SCALE_FACTOR 时完全尊重用户的选择。
 #[cfg(windows)]
@@ -8504,6 +8614,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_current_page(page.clamp(0, 21));
         ui.set_tool_log_expanded(false);
     }
+    setup_favorites(&ui);
     restore_window_state(&ui);
     // 资源管理器拖入文件：Slint 1.19 后端不转发 OS DroppedFile，
     // 用官方 WinitWindowAccessor 在 winit 事件层拦截（见官方 issue #1967）。
@@ -9747,6 +9858,8 @@ fn main() -> Result<(), slint::PlatformError> {
         move |page| {
             if let Some(ui) = weak.upgrade() {
                 apply_tool_defaults(&ui, page);
+                // 页头收藏星要知道当前是哪一页
+                ui.global::<Nav>().set_current_page(page);
             }
         }
     });

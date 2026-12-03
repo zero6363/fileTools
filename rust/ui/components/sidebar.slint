@@ -1,11 +1,14 @@
 import { Theme } from "../theme.slint";
 import { NavEntry } from "../models.slint";
+import { Favorites } from "../favorites.slint";
 import { ScrollView } from "std-widgets.slint";
 
 component NavItem inherits Rectangle {
     in property <string> num: "";
     in property <string> label: "";
     in property <bool> active: false;
+    // 已加入常用：行尾点亮一颗小星（与页头的收藏按钮同源）。
+    in property <bool> starred: false;
     callback clicked();
 
     height: 42px;
@@ -34,7 +37,7 @@ component NavItem inherits Rectangle {
 
     Text {
         x: 48px;
-        width: parent.width - 60px;
+        width: parent.width - 88px;
         height: parent.height;
         text: root.label;
         font-size: 18px;
@@ -42,6 +45,20 @@ component NavItem inherits Rectangle {
         color: root.active ? #1b2140 : Theme.text-3;
         vertical-alignment: center;
         overflow: elide;
+    }
+
+    Path {
+        visible: root.starred;
+        x: parent.width - 29px;
+        y: 14px;
+        width: 14px;
+        height: 14px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 8 1 L 9.76 5.57 L 14.66 5.84 L 10.85 8.93 L 12.11 13.66 L 8 11 L 3.89 13.66 L 5.15 8.93 L 1.34 5.84 L 6.24 5.57 Z";
+        fill: root.active ? Theme.accent-ink : Theme.accent;
+        stroke: root.active ? Theme.accent-ink : Theme.accent;
+        stroke-width: 0.8px;
     }
 
     touch := TouchArea {
@@ -84,6 +101,7 @@ component NavGroup inherits VerticalLayout {
         num: entry.num;
         label: entry.label;
         active: root.current == entry.page;
+        starred: Favorites.mask[entry.page];
         clicked => {
             root.navigate(entry.page);
         }
@@ -96,6 +114,8 @@ export component Sidebar inherits Rectangle {
     in property <[NavEntry]> image: [];
     in property <[NavEntry]> text: [];
     in property <[NavEntry]> backup: [];
+    // 常用：按加入顺序（新的在前），空时不显示整组。
+    in property <[NavEntry]> favorites: [];
     in property <bool> uses-ffmpeg: false;
     in property <bool> ffmpeg-ready: false;
     in-out property <int> current-page: 0;
@@ -150,7 +170,7 @@ export component Sidebar inherits Rectangle {
                 y: 40px;
                 width: parent.width - 80px;
                 height: 16px;
-                text: "r3.3.4 · Rust";
+                text: "r3.3.5 · Rust";
                 font-size: 15px;
                 color: Theme.muted;
                 vertical-alignment: center;
@@ -166,6 +186,16 @@ export component Sidebar inherits Rectangle {
             nav-list := VerticalLayout {
                 width: Theme.nav-width - 1px;
                 spacing: 0px;
+
+                // 常用组置顶：收藏过的工具按加入顺序排，新的在前。
+                if root.favorites.length > 0 : NavGroup {
+                    title: "常用";
+                    entries: root.favorites;
+                    current: root.current-page;
+                    navigate(page) => {
+                        root.navigate(page);
+                    }
+                }
 
                 NavGroup {
                     title: "文件整理";

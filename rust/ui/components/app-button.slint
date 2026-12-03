@@ -8,6 +8,8 @@ export enum ButtonKind {
     success,
     /// 透明底、主题蓝文字；用于“粘贴”等轻量文字按钮。
     link,
+    /// 浅靛底 + 靛字 + 淡靛描边；药丸式次级键，与实心主键并排时不抢眼。
+    soft,
 }
 
 export component AppButton inherits Rectangle {
@@ -21,8 +23,8 @@ export component AppButton inherits Rectangle {
     height: root.compact ? Theme.control-small : Theme.control-height;
     width: label-text.preferred-width + (root.compact ? 20px : 26px);
     border-radius: Theme.radius-control;
-    border-width: root.kind == ButtonKind.secondary ? 1px : 0px;
-    border-color: Theme.field-border;
+    border-width: root.kind == ButtonKind.secondary || root.kind == ButtonKind.soft ? 1px : 0px;
+    border-color: root.kind == ButtonKind.soft ? Theme.pill-line : Theme.field-border;
     opacity: root.enabled ? 1.0 : 0.45;
     background: root.kind == ButtonKind.primary
         ? (touch.has-hover ? Theme.accent-ink : Theme.accent)
@@ -34,6 +36,8 @@ export component AppButton inherits Rectangle {
         ? (touch.has-hover ? Theme.hover : transparent)
         : root.kind == ButtonKind.link
         ? (touch.has-hover ? Theme.accent-soft : transparent)
+        : root.kind == ButtonKind.soft
+        ? (touch.has-hover ? Theme.pill-tint-hover : Theme.pill-tint)
         : (touch.has-hover ? Theme.hover : Theme.white);
 
     label-text := Text {
@@ -52,6 +56,8 @@ export component AppButton inherits Rectangle {
             ? Theme.text-2
             : root.kind == ButtonKind.link
             ? Theme.accent
+            : root.kind == ButtonKind.soft
+            ? Theme.pill-ink
             : Theme.text;
     }
 

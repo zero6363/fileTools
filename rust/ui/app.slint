@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import { NavEntry, LogLine, RenameRow, MergeRow, VideoItem, ImageItem, HashRow, HashRoot, HashMirrorRow, HashDupRow, HashHistoryRow, PathDropBridge } from "models.slint";
+import { Favorites, Nav } from "favorites.slint";
 import { Sidebar } from "components/sidebar.slint";
 import { GroupingPage } from "pages/grouping.slint";
 import { PathRenamePage } from "pages/path-rename.slint";
@@ -18,7 +19,7 @@ import { HashDupDialog } from "components/hash-dup-dialog.slint";
 import { HashHistoryDialog } from "components/hash-history-dialog.slint";
 import { AppDialog } from "components/app-dialog.slint";
 import { FolderDrop, FileDrop } from "components/folder-drop.slint";
-export { FolderDrop, FileDrop, PathDropBridge }
+export { FolderDrop, FileDrop, PathDropBridge, Favorites, Nav }
 
 export component AppWindow inherits Window {
     title: "文件工具箱";
@@ -33,6 +34,9 @@ export component AppWindow inherits Window {
 
     in-out property <int> current-page: 0;
     in-out property <bool> ffmpeg-ready: false;
+
+    // 常用工具：Rust 按加入顺序维护（新的在前），侧栏「常用」组直接用它。
+    in-out property <[NavEntry]> favorites: [];
 
     in-out property <bool> dialog-open: false;
     in-out property <string> dialog-title: "提示";
@@ -482,7 +486,7 @@ export component AppWindow inherits Window {
     callback edit-files-dropped([string]);
     pure callback edit-dropped-files(data-transfer) -> [string];
 
-    property <[NavEntry]> organize: [
+    out property <[NavEntry]> organize: [
         { num: "01", label: "文件分组", page: 0 },
         { num: "02", label: "文件名添加路径", page: 1 },
         { num: "03", label: "移动到根目录", page: 2 },
@@ -491,7 +495,7 @@ export component AppWindow inherits Window {
         { num: "06", label: "文件名处理", page: 6 },
     ];
 
-    property <[NavEntry]> media: [
+    out property <[NavEntry]> media: [
         { num: "07", label: "视频常用压制", page: 7 },
         { num: "08", label: "视频合并", page: 8 },
         { num: "09", label: "视频横竖屏识别", page: 9 },
@@ -499,19 +503,19 @@ export component AppWindow inherits Window {
         { num: "11", label: "视频字幕清理", page: 11 },
     ];
 
-    property <[NavEntry]> image: [
+    out property <[NavEntry]> image: [
         { num: "12", label: "WebP 转 JPG", page: 12 },
         { num: "13", label: "图片压缩", page: 13 },
     ];
 
-    property <[NavEntry]> text: [
+    out property <[NavEntry]> text: [
         { num: "14", label: "图片生成 MD", page: 14 },
         { num: "15", label: "TXT 转图片", page: 15 },
         { num: "16", label: "TXT 合并", page: 16 },
         { num: "17", label: "TXT 重命名", page: 17 },
     ];
 
-    property <[NavEntry]> backup: [
+    out property <[NavEntry]> backup: [
         { num: "18", label: "加密包分类", page: 18 },
         { num: "19", label: "ReSoBackup 备份", page: 19 },
         { num: "20", label: "硬盘哈希扫描", page: 20 },
@@ -677,6 +681,7 @@ export component AppWindow inherits Window {
             image: root.image;
             text: root.text;
             backup: root.backup;
+            favorites: root.favorites;
             current-page: root.current-page;
             uses-ffmpeg: root.current-page == 7
                 || root.current-page == 8
