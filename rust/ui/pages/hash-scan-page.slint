@@ -113,7 +113,7 @@ component HashSearchBox inherits Rectangle {
         viewbox-width: 16;
         viewbox-height: 16;
         commands: "M 13 3 A 6 6 0 1 0 14 9 M 13 0 L 13 3 L 10 3";
-        stroke: root.text == "" ? Theme.faint : Theme.muted;
+        stroke: Theme.muted;
         stroke-width: 1.5px;
         fill: transparent;
     }
@@ -342,6 +342,8 @@ export component HashScanPage inherits Rectangle {
     in-out property <int> progress: 0;
     in-out property <string> progress-text: "0%";
     in-out property <bool> running: false;
+    /// 正在把差异写回数据库：按钮显示「正在写入…」并禁用，避免重复点击。
+    in-out property <bool> writing: false;
     in-out property <[LogLine]> logs: [];
     in-out property <string> status-note: "";
     in-out property <bool> log-expanded: false;
@@ -664,10 +666,11 @@ export component HashScanPage inherits Rectangle {
                 width: 88px;
                 label: root.running ? "停止" : (root.build-mode ? "开始建档" : "开始扫描");
                 kind: root.running ? ButtonKind.danger : ButtonKind.primary;
+                enabled: !root.writing;
                 clicked => {
                     if root.running {
                         root.stop();
-                    } else {
+                    } else if !root.writing {
                         root.start();
                     }
                 }
@@ -760,14 +763,15 @@ export component HashScanPage inherits Rectangle {
             height: 32px;
             spacing: 3px;
 
-            AppButton { height: 32px; label: "查看结果"; compact: true; kind: ButtonKind.link; font-size: 13px; enabled: !root.running; clicked => { root.view(); } }
-            AppButton { height: 32px; label: "补全哈希"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running; clicked => { root.fill-hash(); } }
-            AppButton { height: 32px; label: "合并数据库"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running; clicked => { root.merge-db(); } }
-            AppButton { height: 32px; label: "用上级库"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running; clicked => { root.parent-db(); } }
+            AppButton { height: 32px; label: "查看结果"; compact: true; kind: ButtonKind.link; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.view(); } }
+            AppButton { height: 32px; label: "补全哈希"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.fill-hash(); } }
+            AppButton { height: 32px; label: "合并数据库"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.merge-db(); } }
+            AppButton { height: 32px; label: "用上级库"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running && !root.writing; clicked => { root.parent-db(); } }
 
             HashSearchBox {
                 horizontal-stretch: 1;
                 min-width: 100px;
+                max-width: 168px;
                 live-search: root.search-scope-index == 0;
                 text <=> root.search-text;
                 search => { root.search(); }
@@ -863,16 +867,16 @@ export component HashScanPage inherits Rectangle {
                             color: Theme.accent-ink;
                             vertical-alignment: center;
                         }
-                        AppButton { label: "全选本页"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: (root.rows-writable || root.selectable) && !root.running; clicked => { root.select-page(); } }
-                        AppButton { label: "全选全部"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: (root.rows-writable || root.selectable) && !root.running; clicked => { root.select-all(); } }
-                        AppButton { label: "清空"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: (root.rows-writable || root.selectable) && !root.running; clicked => { root.select-none(); } }
+                        AppButton { label: "全选本页"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: (root.rows-writable || root.selectable) && !root.running && !root.writing; clicked => { root.select-page(); } }
+                        AppButton { label: "全选全部"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: (root.rows-writable || root.selectable) && !root.running && !root.writing; clicked => { root.select-all(); } }
+                        AppButton { label: "清空"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: (root.rows-writable || root.selectable) && !root.running && !root.writing; clicked => { root.select-none(); } }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
                         AppButton {
-                            label: "写入数据库（\{root.selected-count}）";
+                            label: root.writing ? "正在写入…" : "写入数据库（\{root.selected-count}）";
                             compact: true;
                             kind: ButtonKind.primary;
                             font-size: 14px;
-                            enabled: root.rows-writable && root.has-pending && !root.running;
+                            enabled: root.rows-writable && root.has-pending && !root.running && !root.writing;
                             clicked => { root.write-db(); }
                         }
                     }
@@ -901,11 +905,11 @@ export component HashScanPage inherits Rectangle {
                         }
 
                         AppButton {
-                            label: "写入数据库";
+                            label: root.writing ? "正在写入…" : "写入数据库";
                             compact: true;
                             kind: (root.rows-writable && root.has-pending) ? ButtonKind.primary : ButtonKind.secondary;
                             font-size: 14px;
-                            enabled: root.rows-writable && root.has-pending && !root.running;
+                            enabled: root.rows-writable && root.has-pending && !root.running && !root.writing;
                             clicked => { root.write-db(); }
                         }
                     }
@@ -1572,16 +1576,16 @@ export component HashScanPage inherits Rectangle {
             if root.menu-has-write : TouchArea {
                 height: 32px;
                 clicked => {
-                    if (root.rows-writable && !root.running) {
+                    if (root.rows-writable && !root.running && !root.writing) {
                         root.menu-open = false;
                         root.write-db();
                     }
                 }
                 Text {
                     x: 8px;
-                    text: "写入数据库（\{root.selected-count}）";
+                    text: root.writing ? "正在写入…" : "写入数据库（\{root.selected-count}）";
                     font-size: 15.5px;
-                    color: root.rows-writable && !root.running ? Theme.text-2 : Theme.faint;
+                    color: root.rows-writable && !root.running && !root.writing ? Theme.text-2 : Theme.faint;
                     vertical-alignment: center;
                 }
             }

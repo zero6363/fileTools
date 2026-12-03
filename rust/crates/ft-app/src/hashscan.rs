@@ -1121,6 +1121,16 @@ pub fn write_synced_records(db_path: &Path, records: &[SyncedRecord]) -> Result<
 
 /// 把只读扫描（快速预检 / 完整检查 / 随机抽查）勾选的差异写回数据库。
 pub fn write_selected(db_path: &Path, rows: &[DiffRow]) -> Result<WriteSummary, String> {
+    write_selected_with_progress(db_path, rows, "", |_, _| {})
+}
+
+/// 写回差异，并实时回报已处理行数；`detail` 会写入扫描记录的明细列。
+pub fn write_selected_with_progress(
+    db_path: &Path,
+    rows: &[DiffRow],
+    detail: &str,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<WriteSummary, String> {
     let mut conn = Connection::open(db_path).map_err(|error| format!("打开库失败：{error}"))?;
     conn.execute_batch(SCHEMA)
         .map_err(|error| format!("初始化库失败：{error}"))?;
@@ -1129,12 +1139,11 @@ pub fn write_selected(db_path: &Path, rows: &[DiffRow]) -> Result<WriteSummary, 
         .transaction()
         .map_err(|error| format!("开启事务失败：{error}"))?;
     let mut summary = WriteSummary::default();
-    for row in rows {
+    progress(0, rows.len());
+    for (index, row) in rows.iter().enumerate() {
         if row.kind == DiffKind::Same {
             summary.skipped += 1;
-            continue;
-        }
-        if row.kind == DiffKind::Missing {
+        } else if row.kind == DiffKind::Missing {
             let changed = transaction
                 .execute(
                     "UPDATE file_records SET status='deleted' WHERE rel_path=?1 COLLATE NOCASE",
@@ -1146,46 +1155,60 @@ pub fn write_selected(db_path: &Path, rows: &[DiffRow]) -> Result<WriteSummary, 
             } else {
                 summary.skipped += 1;
             }
-            continue;
-        }
-        let exists: bool = transaction
-            .query_row(
-                "SELECT 1 FROM file_records WHERE rel_path=?1 COLLATE NOCASE LIMIT 1",
-                params![row.rel_path],
-                |_| Ok(true),
-            )
-            .optional()
-            .map_err(|error| format!("查询记录失败：{error}"))?
-            .unwrap_or(false);
-        transaction
-            .execute(
-                "INSERT INTO file_records(rel_path, sha256, file_size, mtime, last_hash_time, status)
-                 VALUES(?1, NULLIF(?2,''), ?3, ?4, ?5, 'active')
-                 ON CONFLICT(rel_path) DO UPDATE SET
-                    sha256=COALESCE(NULLIF(excluded.sha256,''), file_records.sha256),
-                    file_size=COALESCE(excluded.file_size, file_records.file_size),
-                    mtime=COALESCE(excluded.mtime, file_records.mtime),
-                    last_hash_time=COALESCE(excluded.last_hash_time, file_records.last_hash_time),
-                    status='active'",
-                params![
-                    row.rel_path,
-                    row.sha256.clone().unwrap_or_default(),
-                    row.size.map(|value| value as i64),
-                    row.mtime,
-                    row.last_hash_time.or(Some(now))
-                ],
-            )
-            .map_err(|error| format!("写入记录失败：{error}"))?;
-        if exists {
-            summary.updated += 1;
         } else {
-            summary.added += 1;
+            let exists: bool = transaction
+                .query_row(
+                    "SELECT 1 FROM file_records WHERE rel_path=?1 COLLATE NOCASE LIMIT 1",
+                    params![row.rel_path],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|error| format!("查询记录失败：{error}"))?
+                .unwrap_or(false);
+            transaction
+                .execute(
+                    "INSERT INTO file_records(rel_path, sha256, file_size, mtime, last_hash_time, status)
+                     VALUES(?1, NULLIF(?2,''), ?3, ?4, ?5, 'active')
+                     ON CONFLICT(rel_path) DO UPDATE SET
+                        sha256=COALESCE(NULLIF(excluded.sha256,''), file_records.sha256),
+                        file_size=COALESCE(excluded.file_size, file_records.file_size),
+                        mtime=COALESCE(excluded.mtime, file_records.mtime),
+                        last_hash_time=COALESCE(excluded.last_hash_time, file_records.last_hash_time),
+                        status='active'",
+                    params![
+                        row.rel_path,
+                        row.sha256.clone().unwrap_or_default(),
+                        row.size.map(|value| value as i64),
+                        row.mtime,
+                        row.last_hash_time.or(Some(now))
+                    ],
+                )
+                .map_err(|error| format!("写入记录失败：{error}"))?;
+            if exists {
+                summary.updated += 1;
+            } else {
+                summary.added += 1;
+            }
+        }
+        if index % 128 == 0 || index + 1 == rows.len() {
+            progress(index + 1, rows.len());
         }
     }
+    let history_detail = if detail.is_empty() {
+        format!(
+            "新增 {}｜更新 {}｜标记缺失 {}｜跳过 {}",
+            summary.added, summary.updated, summary.removed, summary.skipped
+        )
+    } else {
+        format!(
+            "{}：新增 {}｜更新 {}｜标记缺失 {}｜跳过 {}",
+            detail, summary.added, summary.updated, summary.removed, summary.skipped
+        )
+    };
     transaction
         .execute(
             "INSERT INTO scan_history(started_at, finished_at, op, status, total, processed,
-             added, updated, removed, failed) VALUES(?,?,?,?,?,?,?,?,?,0)",
+             added, updated, removed, failed, detail) VALUES(?,?,?,?,?,?,?,?,?,0,?)",
             params![
                 now,
                 now_secs(),
@@ -1195,7 +1218,8 @@ pub fn write_selected(db_path: &Path, rows: &[DiffRow]) -> Result<WriteSummary, 
                 (summary.added + summary.updated + summary.removed) as i64,
                 summary.added as i64,
                 summary.updated as i64,
-                summary.removed as i64
+                summary.removed as i64,
+                history_detail
             ],
         )
         .map_err(|error| format!("写扫描历史失败：{error}"))?;
@@ -3430,11 +3454,22 @@ mod tests {
             sha256: Some("abc".into()),
             note: String::new(),
         }];
-        let summary = write_selected(&db, &rows).unwrap();
+        let mut progress = Vec::new();
+        let summary = write_selected_with_progress(&db, &rows, "写入全部差异", |done, total| {
+            progress.push((done, total));
+        })
+        .unwrap();
+        assert_eq!(progress.first(), Some(&(0, 1)));
+        assert_eq!(progress.last(), Some(&(1, 1)));
         assert_eq!(summary.added, 1);
         let records = load_records(&db).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].sha256.as_deref(), Some("abc"));
+        let history = read_history(&db, 10).unwrap();
+        assert_eq!(history[0].op, "write_scan");
+        assert!(history[0].detail.contains("写入全部差异"));
+        assert!(history[0].detail.contains("新增 1"));
+        assert!(history[0].detail.contains("更新 0"));
 
         let missing = vec![DiffRow {
             root: String::new(), kind: DiffKind::Missing,

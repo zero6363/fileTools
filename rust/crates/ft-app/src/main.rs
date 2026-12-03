@@ -71,6 +71,7 @@ struct HashWriteChoice {
     page_rows: Vec<hashscan::DiffRow>,
     all_rows: Vec<hashscan::DiffRow>,
     db: PathBuf,
+    note: &'static str,
 }
 static HASH_WRITE_CHOICE: LazyLock<Mutex<Option<HashWriteChoice>>> =
     LazyLock::new(|| Mutex::new(None));
@@ -1427,12 +1428,64 @@ fn hash_write_counts(rows: &[hashscan::DiffRow]) -> (usize, usize, usize) {
     (added, updated, removed)
 }
 
-fn write_hash_rows(ui: &AppWindow, db: &Path, rows: &[hashscan::DiffRow]) {
+fn write_hash_rows(
+    ui: &AppWindow,
+    db: PathBuf,
+    rows: Vec<hashscan::DiffRow>,
+    note: &'static str,
+) {
     if rows.is_empty() {
         show_info("写入数据库", "当前选择里没有可写回的差异行。");
         return;
     }
-    match hashscan::write_selected(db, rows) {
+    if ui.get_hash_writing() {
+        return;
+    }
+    let total = rows.len();
+    ui.set_hash_writing(true);
+    let status = format!("正在写入数据库：0 / {total} 条…");
+    ui.set_tool_status(status.clone().into());
+    ui.set_hash_scan_summary(format!("{note}：{status}").into());
+    push_tool_log(
+        &ui.as_weak(),
+        format!("开始{note}：共 {total} 条，本次操作会写入扫描记录"),
+        1,
+    );
+
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let progress_weak = weak.clone();
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let result = hashscan::write_selected_with_progress(&db, &rows, note, move |done, total| {
+            if done == 0 || done == total || last_emit.elapsed() >= Duration::from_millis(120) {
+                last_emit = Instant::now();
+                let weak = progress_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_tool_status(
+                            format!("正在写入数据库：{done} / {total} 条…").into(),
+                        );
+                    }
+                });
+            }
+        });
+        let finish_weak = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = finish_weak.upgrade() {
+                finish_hash_write(&ui, &db, &rows, result);
+            }
+        });
+    });
+}
+
+fn finish_hash_write(
+    ui: &AppWindow,
+    db: &Path,
+    rows: &[hashscan::DiffRow],
+    result: Result<hashscan::WriteSummary, String>,
+) {
+    ui.set_hash_writing(false);
+    match result {
         Ok(summary) => {
             let text = format!(
                 "已写入数据库：新增 {}｜更新 {}｜标记缺失 {}｜跳过 {}",
@@ -1458,25 +1511,30 @@ fn write_hash_rows(ui: &AppWindow, db: &Path, rows: &[hashscan::DiffRow]) {
                 .count();
             HASH_PENDING_WRITE.store(remaining > 0, Ordering::SeqCst);
             refresh_hash_rows(ui);
-             refresh_hash_info(ui);
+            refresh_hash_info(ui);
             // 只读预检时目标库可能还不存在；写回成功后把它登记进管理目录，
             // 否则下一次打开管理弹窗看不到这个刚建好的库。
             if let Some(source) = hash_source_root(ui) {
                 upsert_hash_root(&source, db, Some("写入数据库"), true);
                 refresh_hash_roots(ui);
             }
-             push_tool_log(&ui.as_weak(), text.clone(), 1);
+            push_tool_log(&ui.as_weak(), text.clone(), 1);
             ui.set_hash_scan_summary(
                 if remaining == 0 {
-                    format!("{text}（本次差异已全部写回）")
+                    format!("{text}（本次差异已全部写回，本次写入已记入扫描记录）")
                 } else {
-                    format!("{text}（还剩 {remaining} 条差异未写回）")
+                    format!("{text}（还剩 {remaining} 条差异未写回；本次写入已记入扫描记录）")
                 }
                 .into(),
             );
             ui.set_tool_status(text.into());
         }
-        Err(error) => show_error(&error),
+        Err(error) => {
+            let text = format!("写入数据库失败：{error}");
+            ui.set_tool_status(text.clone().into());
+            push_tool_log(&ui.as_weak(), text, 2);
+            show_error(&error);
+        }
     }
 }
 
@@ -10039,6 +10097,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = weak.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_hash_writing() {
+                return;
+            }
             if !ui.get_hash_rows_writable() {
                 post_dialog_labels(
                     DialogKind::Info,
@@ -10106,6 +10167,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     page_rows: checked_diff,
                     all_rows: Vec::new(),
                     db,
+                    note: "写入勾选差异",
                 });
                 return;
             }
@@ -10140,6 +10202,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 page_rows: page_diff,
                 all_rows: all_diff,
                 db,
+                note: "写入本页差异",
             });
         }
     });
@@ -10997,7 +11060,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(ui) = weak.upgrade() {
                 hide_dialog(&ui);
                 if let Some(choice) = write {
-                    write_hash_rows(&ui, &choice.db, &choice.page_rows);
+                    write_hash_rows(&ui, choice.db, choice.page_rows, choice.note);
                     return;
                 }
             }
@@ -11074,7 +11137,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(ui) = weak.upgrade() {
                 hide_dialog(&ui);
                 if let Some(choice) = write {
-                    write_hash_rows(&ui, &choice.db, &choice.all_rows);
+                    write_hash_rows(&ui, choice.db, choice.all_rows, "写入全部差异");
                 }
             }
         }

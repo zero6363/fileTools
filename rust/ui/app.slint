@@ -223,6 +223,8 @@ export component AppWindow inherits Window {
     in-out property <string> hash-scan-summary: "";
     /// 补全哈希运行中：进度行改为「补全哈希」并显示未算 / 全部文件数。
     in-out property <bool> hash-fill-mode: false;
+    /// 正在写入差异：界面显示写入中并禁用写库按钮。
+    in-out property <bool> hash-writing: false;
     /// 默认低速读写，避免扫描时占满正在使用的磁盘。
     in-out property <bool> hash-slow-scan: true;
     in-out property <bool> hash-done-sound: false;
@@ -1035,6 +1037,7 @@ export component AppWindow inherits Window {
                 db-info: root.hash-db-info;
                 scan-summary: root.hash-scan-summary;
                 fill-hash-mode: root.hash-fill-mode;
+                writing: root.hash-writing;
                 slow-scan <=> root.hash-slow-scan;
                 progress <=> root.tool-progress;
                 progress-text <=> root.tool-progress-text;
