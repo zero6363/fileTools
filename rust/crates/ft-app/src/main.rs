@@ -23,6 +23,7 @@ mod video_merge;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -753,20 +754,36 @@ fn hash_path_key(path: &Path) -> String {
         .to_string()
 }
 
+/// 路径比较键的“物理形态”：映射盘 `U:\...` 和 `\\server\share\...`
+/// 字符串不同但实际是同一目录，管理目录查找时必须能对上。
+fn hash_canonical_path_key(path: &Path) -> String {
+    let normalized =
+        hash_plain_path(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+    hash_path_key(&normalized)
+}
+
 fn load_hash_roots() {
     if HASH_ROOTS_LOADED.get().is_some() {
         return;
     }
     if let Ok(text) = std::fs::read_to_string(hash_root_config_path()) {
+        let mut repaired = false;
         let mut roots = HASH_ROOTS.lock().unwrap();
         for line in text.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
             if parts.len() < 2 || parts[0].trim().is_empty() {
                 continue;
             }
+            let raw_path = PathBuf::from(parts[0]);
+            let raw_db = PathBuf::from(parts[1]);
+            let path = hash_repair_stored_path(&raw_path);
+            let db = hash_repair_stored_path(&raw_db);
+            if path != raw_path || db != raw_db {
+                repaired = true;
+            }
             roots.push(HashRootEntry {
-                path: PathBuf::from(parts[0]),
-                db: PathBuf::from(parts[1]),
+                path,
+                db,
                 enabled: parts.get(2).map(|value| *value != "0").unwrap_or(true),
                 checked: parts.get(3).map(|value| *value == "1").unwrap_or(false),
                 last_scan: parts.get(4).and_then(|value| value.parse().ok()).unwrap_or(0.0),
@@ -774,6 +791,12 @@ fn load_hash_roots() {
                 files: parts.get(6).and_then(|value| value.parse().ok()).unwrap_or(0),
                 active: parts.get(7).and_then(|value| value.parse().ok()).unwrap_or(0),
             });
+        }
+        drop(roots);
+        if repaired {
+            // 旧版本写下的 `UNC\...` 只修内存不够，下一次启动还会读回坏路径；
+            // 这里顺手写回，之后的查找、合并和上级库匹配才稳定。
+            save_hash_roots();
         }
     }
     let _ = HASH_ROOTS_LOADED.set(());
@@ -812,9 +835,13 @@ fn upsert_hash_root(root: &Path, db: &Path, mode: Option<&str>, touch_last: bool
     load_hash_roots();
     let info = hashscan::db_info(db);
     let key = hash_path_key(root);
+    let canonical_key = hash_canonical_path_key(root);
+    let same_root = |item: &HashRootEntry| {
+        hash_path_key(&item.path) == key || hash_canonical_path_key(&item.path) == canonical_key
+    };
     let mut roots = HASH_ROOTS.lock().unwrap();
-    let previous = roots.iter().find(|item| hash_path_key(&item.path) == key).cloned();
-    if let Some(position) = roots.iter().position(|item| hash_path_key(&item.path) == key) {
+    let previous = roots.iter().find(|item| same_root(item)).cloned();
+    if let Some(position) = roots.iter().position(|item| same_root(item)) {
         roots.remove(position);
     }
     let now = std::time::SystemTime::now()
@@ -905,6 +932,14 @@ fn hash_db_path(source: &Path) -> PathBuf {
     let roots = HASH_ROOTS.lock().unwrap();
     if let Some(entry) = roots.iter().find(|item| {
         item.db.is_file() && hash_path_key(&item.path) == hash_path_key(source)
+    }) {
+        return entry.db.clone();
+    }
+    // 同一目录可能以映射盘（U:\...）登记，但当前输入已被 canonicalize 成
+    // UNC（\\server\share\...）；字符串比较失败时再按物理路径对一次。
+    let canonical_key = hash_canonical_path_key(source);
+    if let Some(entry) = roots.iter().find(|item| {
+        item.db.is_file() && hash_canonical_path_key(&item.path) == canonical_key
     }) {
         return entry.db.clone();
     }
@@ -1255,12 +1290,25 @@ fn refresh_hash_rows(ui: &AppWindow) {
 fn run_hash_search(ui: &AppWindow) {
     let scope = ui.get_hash_search_scope();
     let state = HASH_RESULT_STATE.load(Ordering::SeqCst);
+    let keyword = ui.get_hash_search().to_string();
+    let by_sha = ui.get_hash_search_kind() == 1;
+    hash_trace(
+        ui,
+        0,
+        format!(
+            "[操作] 搜索｜关键字={:?}｜类型={}｜范围={}｜结果状态={state}",
+            keyword,
+            if by_sha { "SHA256" } else { "路径" },
+            if scope == 1 { "所有管理目录" } else { "当前结果" }
+        ),
+    );
     if scope != 1 || state != 0 {
         // 扫描结果视图与 Python 版一致：范围下拉不改变“只过滤本次结果”的行为。
         HASH_MULTI_ACTIVE.store(false, Ordering::SeqCst);
         HASH_MULTI_ROWS.lock().unwrap().clear();
         ui.set_hash_page(1);
         refresh_hash_rows(ui);
+        hash_trace(ui, 0, "[结果] 搜索：已切换为当前结果过滤");
         return;
     }
 
@@ -1272,13 +1320,12 @@ fn run_hash_search(ui: &AppWindow) {
         .cloned()
         .collect();
     if roots.is_empty() {
+        hash_trace(ui, 1, "[结果] 搜索：跳过（没有可用的管理目录库）");
         show_warning("还没有可搜的库。先扫描几个目录，它们会自动记进「已管理目录」。");
         ui.set_tool_status("跨库搜索：没有可用的管理目录。".into());
         return;
     }
 
-    let keyword = ui.get_hash_search().to_string();
-    let by_sha = ui.get_hash_search_kind() == 1;
     let include_missing = ui.get_hash_include_missing();
     let mut rows = Vec::new();
     let mut failed = 0usize;
@@ -1328,6 +1375,17 @@ fn run_hash_search(ui: &AppWindow) {
             suffix
         )
         .into(),
+    );
+    hash_trace(
+        ui,
+        if failed == roots.len() { 2 } else { 0 },
+        format!(
+            "[结果] 搜索：库={} 个｜命中={} 条｜读取失败={} 个｜关键字={:?}",
+            roots.len(),
+            total,
+            failed,
+            keyword
+        ),
     );
     if failed == roots.len() {
         show_error("所有管理目录的数据库都读取失败，请检查库文件是否可访问。");
@@ -1433,13 +1491,23 @@ fn write_hash_rows(
     note: &'static str,
 ) {
     if rows.is_empty() {
+        hash_trace(ui, 1, "[结果] 写入数据库：跳过（没有可写回的差异行）");
         show_info("写入数据库", "当前选择里没有可写回的差异行。");
         return;
     }
     if ui.get_hash_writing() {
+        hash_trace(ui, 1, "[结果] 写入数据库：跳过（已有写入任务）");
         return;
     }
     let total = rows.len();
+    hash_trace(
+        ui,
+        0,
+        format!(
+            "[操作] 写入数据库｜库={}｜行数={total}｜说明={note}",
+            db.display()
+        ),
+    );
     ui.set_hash_writing(true);
     let status = format!("正在写入数据库：0 / {total} 条…");
     ui.set_tool_status(status.clone().into());
@@ -1489,6 +1557,11 @@ fn finish_hash_write(
                 "已写入数据库：新增 {}｜更新 {}｜标记缺失 {}｜跳过 {}",
                 summary.added, summary.updated, summary.removed, summary.skipped
             );
+            hash_trace(
+                ui,
+                0,
+                format!("[结果] 写入数据库：成功｜库={}｜{text}", db.display()),
+            );
             let written: HashSet<String> = rows
                 .iter()
                 .map(|row| row.rel_path.to_lowercase())
@@ -1530,6 +1603,11 @@ fn finish_hash_write(
         Err(error) => {
             let text = format!("写入数据库失败：{error}");
             ui.set_tool_status(text.clone().into());
+            hash_trace(
+                ui,
+                2,
+                format!("[结果] 写入数据库：失败｜库={}｜错误={error}", db.display()),
+            );
             push_tool_log(&ui.as_weak(), text, 2);
             show_error(&error);
         }
@@ -2680,13 +2758,20 @@ fn reset_hash_search_state(ui: &AppWindow) {
 fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_tool_running() {
+        hash_trace(&ui, 1, "[结果] 开始扫描：跳过（当前有任务运行）");
         return;
     }
     let Some(source) = hash_source_root(&ui) else {
+        hash_trace(&ui, 2, "[结果] 开始扫描：失败（扫描根目录为空）");
         show_error("请填写有效的扫描根目录！");
         return;
     };
     if !source.is_dir() {
+        hash_trace(
+            &ui,
+            2,
+            format!("[结果] 开始扫描：失败（目录不存在）｜输入={}", source.display()),
+        );
         show_error("扫描根目录不存在或不是目录！");
         return;
     }
@@ -2700,6 +2785,15 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
         hashscan::Mode::from_index(i64::from(ui.get_tool_select()))
     };
     if mode == hashscan::Mode::Sample && !db.is_file() {
+        hash_trace(
+            &ui,
+            2,
+            format!(
+                "[结果] 开始扫描：失败（库内抽查缺少数据库）｜目录={}｜库={}",
+                source.display(),
+                db.display()
+            ),
+        );
         let message = format!(
             "{}\n「库内抽查」不遍历目录，只校验库里已经算过哈希的记录。\n这个目录还没有\nfilehash.db，先跑一次「完整建档」把哈希建起来，再来抽查。",
             db.display()
@@ -2748,6 +2842,24 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
     refresh_hash_rows(&ui);
     ui.set_tool_output(db.to_string_lossy().to_string().into());
     ui.set_tool_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
+    let trace_source = hash_plain_path(&fs::canonicalize(&source).unwrap_or_else(|_| source.clone()));
+    hash_trace(
+        &ui,
+        0,
+        format!(
+            "[操作] {}｜输入={}｜归一化={}｜库={}｜模式={}｜递归={}｜抽样={}%｜慢速={}｜待补={}/{}",
+            if fill_only { "补全哈希" } else { "开始扫描" },
+            source.display(),
+            trace_source.display(),
+            db.display(),
+            if fill_only { "补全哈希" } else { mode.name() },
+            options.recursive,
+            options.sample_percent,
+            options.slow,
+            fill_stats.1,
+            fill_stats.0
+        ),
+    );
     ui.set_tool_running(true);
     ui.set_tool_progress(0);
     ui.set_tool_progress_text("0%".into());
@@ -2786,7 +2898,7 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
             )
         };
         match result {
-            Ok(mut summary) => {
+            Ok(summary) => {
                 let was_cancelled = summary.cancelled;
                 let check_mode = !fill_only
                     && matches!(
@@ -2819,6 +2931,18 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
                 scan_log.push(
                     format!("{text}；耗时 {:.2} 秒", started.elapsed().as_secs_f64()),
                     1,
+                );
+                hash_trace_weak(
+                    &worker,
+                    0,
+                    format!(
+                        "[结果] {}：{}｜输入={}｜库={}｜耗时 {:.2} 秒",
+                        if fill_only { "补全哈希" } else { "开始扫描" },
+                        text,
+                        source.display(),
+                        db_for_rows.display(),
+                        started.elapsed().as_secs_f64()
+                    ),
                 );
                 // 列表只保留“数据库 vs 本地”的差异项；一致的文件不显示。
                 // 改库模式（快速建档/完整建档）已经把差异写进库，结果只供回看，
@@ -2891,6 +3015,17 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
             }
             Err(error) => {
                 scan_log.push(format!("处理失败：{error}"), 2);
+                hash_trace_weak(
+                    &worker,
+                    2,
+                    format!(
+                        "[结果] {}：失败｜输入={}｜库={}｜错误={}",
+                        if fill_only { "补全哈希" } else { "开始扫描" },
+                        source.display(),
+                        db_for_rows.display(),
+                        error
+                    ),
+                );
                 // 出错也登记（库若已存在）：只更新统计，不刷新「最后扫描 / 模式」。
                 upsert_hash_root(&source, &db_for_rows, None, false);
                 let _ = hashscan::append_history(
@@ -2922,12 +3057,28 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
 
 fn load_hash_view(ui: &AppWindow) {
     let Some(source) = hash_source_root(ui) else {
+        hash_trace(ui, 2, "[结果] 查看目录：失败（扫描根目录为空）");
         show_error("请先填写扫描根目录或数据库文件。");
         return;
     };
     clear_hash_multi_view();
     let db = hash_db_path(&source);
+    hash_trace(
+        ui,
+        0,
+        format!(
+            "[操作] 查看目录｜输入={}｜归一化={}｜库={}",
+            source.display(),
+            hash_plain_path(&fs::canonicalize(&source).unwrap_or_else(|_| source.clone())).display(),
+            db.display()
+        ),
+    );
     if !db.is_file() {
+        hash_trace(
+            ui,
+            1,
+            format!("[结果] 查看目录：当前目录没有数据库｜库={}", db.display()),
+        );
         // 查看的是“当前库”，库不存在时不要把上一个目录的结果留在表格里。
         HASH_ROWS.lock().unwrap().clear();
         HASH_SELECTED.lock().unwrap().clear();
@@ -2964,9 +3115,19 @@ fn load_hash_view(ui: &AppWindow) {
             ui.set_tool_progress_text("0%".into());
             ui.set_hash_scan_summary(format!("已从库读取 {count} 条记录").into());
             ui.set_tool_status(format!("已读取数据库：{}（{count} 条）", db.display()).into());
+            hash_trace(
+                ui,
+                0,
+                format!("[结果] 查看目录：成功｜库={}｜记录={count}", db.display()),
+            );
         }
         Err(error) => {
             ui.set_tool_status(format!("读取失败：{error}").into());
+            hash_trace(
+                ui,
+                2,
+                format!("[结果] 查看目录：失败｜库={}｜错误={error}", db.display()),
+            );
             show_error(&error);
         }
     }
@@ -2977,14 +3138,21 @@ fn load_hash_view(ui: &AppWindow) {
 fn start_hash_check_selected(weak: &slint::Weak<AppWindow>) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_tool_running() {
+        hash_trace(&ui, 1, "[结果] 检查选中：跳过（当前有任务运行）");
         return;
     }
     let Some(source) = hash_source_root(&ui) else {
+        hash_trace(&ui, 2, "[结果] 检查选中：失败（扫描根目录为空）");
         show_error("请先填写扫描根目录或数据库文件。");
         return;
     };
     let db = hash_db_path(&source);
     if !db.is_file() {
+        hash_trace(
+            &ui,
+            2,
+            format!("[结果] 检查选中：失败（数据库不存在）｜库={}", db.display()),
+        );
         show_error("当前数据库不存在，请先执行一次扫描。");
         return;
     }
@@ -2999,6 +3167,7 @@ fn start_hash_check_selected(weak: &slint::Weak<AppWindow>) {
     };
     let selected = HASH_SELECTED.lock().unwrap().clone();
     if selected.is_empty() {
+        hash_trace(&ui, 1, "[结果] 检查选中：跳过（未勾选行）");
         show_error("请先勾选要检查的行。");
         return;
     }
@@ -3010,10 +3179,21 @@ fn start_hash_check_selected(weak: &slint::Weak<AppWindow>) {
         .map(|row| row.rel_path.clone())
         .collect();
     if rels.is_empty() {
+        hash_trace(&ui, 1, "[结果] 检查选中：跳过（选中项不在当前结果）");
         show_error("选中的行不在当前结果里，请重新勾选。");
         return;
     }
     let total = rels.len();
+    hash_trace(
+        &ui,
+        0,
+        format!(
+            "[操作] 检查选中｜目录={}｜库={}｜选中={} 条",
+            root.display(),
+            db.display(),
+            total
+        ),
+    );
     HASH_SELECTED.lock().unwrap().clear();
     HASH_PENDING_WRITE.store(false, Ordering::SeqCst);
     HASH_RESULT_STATE.store(0, Ordering::SeqCst);
@@ -3064,6 +3244,17 @@ fn start_hash_check_selected(weak: &slint::Weak<AppWindow>) {
                     )
                 };
                 check_log.push(text.clone(), if diff_count > 0 { 1 } else { 0 });
+                hash_trace_weak(
+                    &worker,
+                    0,
+                    format!(
+                        "[结果] 检查选中：{}｜库={}｜差异={} 条｜耗时 {:.2} 秒",
+                        if cancelled { "已停止" } else { "成功" },
+                        db.display(),
+                        diff_count,
+                        started.elapsed().as_secs_f64()
+                    ),
+                );
                 check_log.flush();
                 let ui_worker = worker.clone();
                 let text_for_ui = text.clone();
@@ -3087,6 +3278,11 @@ fn start_hash_check_selected(weak: &slint::Weak<AppWindow>) {
             }
             Err(error) => {
                 check_log.push(format!("检查失败：{error}"), 2);
+                hash_trace_weak(
+                    &worker,
+                    2,
+                    format!("[结果] 检查选中：失败｜库={}｜错误={error}", db.display()),
+                );
                 check_log.flush();
                 let ui_worker = worker.clone();
                 let message = error.clone();
@@ -3105,25 +3301,50 @@ fn start_hash_check_selected(weak: &slint::Weak<AppWindow>) {
 fn request_hash_fill(weak: &slint::Weak<AppWindow>) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_tool_running() {
+        hash_trace(&ui, 1, "[结果] 补全哈希：跳过（当前有任务运行）");
         return;
     }
     let Some(source) = hash_source_root(&ui) else {
+        hash_trace(&ui, 2, "[结果] 补全哈希：失败（扫描根目录为空）");
         show_error("请先填写扫描根目录。");
         return;
     };
     let db = hash_db_path(&source);
     if !db.is_file() {
+        hash_trace(
+            &ui,
+            2,
+            format!("[结果] 补全哈希：失败（数据库不存在）｜库={}", db.display()),
+        );
         show_error("当前数据库不存在，请先执行一次扫描。");
         return;
     }
     let stats = match hashscan::missing_hash_stats(&db) {
         Ok(stats) => stats,
         Err(error) => {
+            hash_trace(
+                &ui,
+                2,
+                format!("[结果] 补全哈希：失败｜库={}｜错误={error}", db.display()),
+            );
             show_error(&error);
             return;
         }
     };
+    hash_trace(
+        &ui,
+        0,
+        format!(
+            "[操作] 补全哈希｜输入={}｜归一化={}｜库={}｜待补={} 条｜字节={}",
+            source.display(),
+            hash_plain_path(&fs::canonicalize(&source).unwrap_or_else(|_| source.clone())).display(),
+            db.display(),
+            stats.count,
+            stats.bytes
+        ),
+    );
     if stats.count == 0 {
+        hash_trace(&ui, 1, "[结果] 补全哈希：跳过（没有缺少哈希的记录）");
         post_dialog_labels(
             DialogKind::Info,
             "补全哈希",
@@ -3152,11 +3373,17 @@ fn request_hash_fill(weak: &slint::Weak<AppWindow>) {
 
 fn export_hash_csv(ui: &AppWindow) {
     let Some(source) = hash_source_root(ui) else {
+        hash_trace(ui, 2, "[结果] 导出 CSV：失败（扫描根目录为空）");
         show_error("请先填写扫描根目录。");
         return;
     };
     let db = hash_db_path(&source);
     if !db.is_file() {
+        hash_trace(
+            ui,
+            2,
+            format!("[结果] 导出 CSV：失败（数据库不存在）｜库={}", db.display()),
+        );
         show_error("当前数据库不存在，请先扫描或点「查看」。");
         return;
     }
@@ -3170,23 +3397,134 @@ fn export_hash_csv(ui: &AppWindow) {
         .add_filter("CSV", &["csv"])
         .save_file()
     else {
+        hash_trace(ui, 1, "[结果] 导出 CSV：取消（未选择输出文件）");
         return;
     };
+    hash_trace(
+        ui,
+        0,
+        format!(
+            "[操作] 导出 CSV｜目录={}｜库={}｜输出={}",
+            source.display(),
+            db.display(),
+            out.display()
+        ),
+    );
     match hashscan::export_csv(&db, Some(&source), &out) {
         Ok(count) => {
             ui.set_tool_status(format!("已导出 {count} 行 → {}", out.display()).into());
+            hash_trace(
+                ui,
+                0,
+                format!("[结果] 导出 CSV：成功｜输出={}｜行数={count}", out.display()),
+            );
             show_info("导出完成", &format!("已导出 {count} 行到：\n{}", out.display()));
         }
         Err(error) => {
             ui.set_tool_status(format!("导出失败：{error}").into());
+            hash_trace(
+                ui,
+                2,
+                format!(
+                    "[结果] 导出 CSV：失败｜输出={}｜错误={error}",
+                    out.display()
+                ),
+            );
             show_error(&error);
         }
     }
 }
 
+/// Windows `canonicalize` 对 UNC 路径通常返回 `\\?\UNC\server\share\...`。
+/// 只去掉 `\\?\` 会得到 `UNC\server\share\...`，这是非法相对路径，后续
+/// `is_dir()` 必然失败并误报“目录不存在”。这里统一还原成可用的普通路径：
+/// - `\\?\UNC\server\share` → `\\server\share`
+/// - `\\?\D:\dir` → `D:\dir`
+/// - 卷 GUID 等无法还原的长路径保持原样，避免越改越坏。
 fn hash_plain_path(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy().to_string();
-    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+    let text = path.to_string_lossy();
+    let text = text.as_ref();
+    let lower = text.to_ascii_lowercase();
+    for prefix in [r"\\?\unc\", r"\??\unc\"] {
+        if lower.starts_with(prefix) {
+            let rest = &text[prefix.len()..];
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        // 盘符路径可以安全去掉前缀；`\\?\Volume{...}` 等保留原样。
+        if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    PathBuf::from(text)
+}
+
+/// 修复旧版本可能写进管理目录配置的损坏路径，例如 `UNC\server\share\...`。
+/// 这类条目如果只在内存里比较，永远匹配不到正常的 `\\server\share\...`。
+fn hash_repair_stored_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let text = text.as_ref();
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with(r"unc\") {
+        return PathBuf::from(format!(r"\\{}", &text[4..]));
+    }
+    hash_plain_path(path)
+}
+
+/// 哈希页操作日志：同时写界面日志面板和 `%APPDATA%\FileToolbox-Rust\hashscan_actions.log`。
+/// 界面日志最多 2000 行，且重开程序会清空；文件日志用于事后排查路径、参数和失败原因。
+fn append_hash_action_log(message: &str) {
+    let path = hash_config_dir().join("hashscan_actions.log");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(
+            file,
+            "{} {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            message
+        );
+    }
+}
+
+fn hash_trace_weak(
+    weak: &slint::Weak<AppWindow>,
+    level: i32,
+    message: impl Into<slint::SharedString>,
+) {
+    let message = message.into();
+    append_hash_action_log(message.as_str());
+    push_tool_log(weak, message, level);
+}
+
+fn hash_trace(ui: &AppWindow, level: i32, message: impl Into<slint::SharedString>) {
+    hash_trace_weak(&ui.as_weak(), level, message);
+}
+
+fn hash_plan_sources_text(plan: &hashscan::MergePlan) -> String {
+    if plan.sources.is_empty() {
+        return "无".into();
+    }
+    let total = plan.sources.len();
+    let mut text = plan
+        .sources
+        .iter()
+        .take(20)
+        .map(|(prefix, db)| {
+            if prefix.is_empty() {
+                db.display().to_string()
+            } else {
+                format!("{} => {}", prefix, db.display())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；");
+    if total > 20 {
+        text.push_str(&format!("；…（共 {total} 个）"));
+    }
+    text
 }
 
 /// 在资源管理器里选中文件。参数分开传，避免 `/select,"..."` 被错误解析后
@@ -3236,11 +3574,14 @@ fn hash_relative_display(base: &Path, path: &Path) -> String {
 /// 只在已启用且已登记的目录里找，不遍历文件系统。
 fn managed_parent_hash_db(root: &Path) -> Option<(PathBuf, PathBuf)> {
     load_hash_roots();
+    let root = hash_plain_path(&fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
     let roots = HASH_ROOTS.lock().unwrap().clone();
-    let root_key = hash_path_key(root);
+    let root_key = hash_path_key(&root);
     let mut candidates: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
     for entry in roots.iter().filter(|entry| entry.enabled && entry.db.is_file()) {
-        let parent_root = hash_plain_path(&entry.path);
+        let parent_root = hash_plain_path(
+            &fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone()),
+        );
         let parent_key = hash_path_key(&parent_root);
         if parent_key == root_key || !root_key.starts_with(&format!("{parent_key}\\")) {
             continue;
@@ -3253,7 +3594,7 @@ fn managed_parent_hash_db(root: &Path) -> Option<(PathBuf, PathBuf)> {
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     for (_, parent_root, parent_db) in candidates {
-        let rel = hash_relative_display(&parent_root, root);
+        let rel = hash_relative_display(&parent_root, &root);
         if rel.is_empty() {
             continue;
         }
@@ -3314,12 +3655,15 @@ fn parent_merge_plan(
 /// 管理目录里的直接下级库（只取最靠上的子库，避免父子库重复合并）。
 fn managed_child_sources(root: &Path) -> Vec<(String, PathBuf)> {
     load_hash_roots();
+    let root = hash_plain_path(&fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
     let roots = HASH_ROOTS.lock().unwrap().clone();
-    let root_key = hash_path_key(root);
-    let target_key = hash_path_key(&hash_db_path(root));
+    let root_key = hash_path_key(&root);
+    let target_key = hash_path_key(&hash_db_path(&root));
     let mut candidates: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
     for entry in roots.iter().filter(|entry| entry.enabled && entry.db.is_file()) {
-        let child_root = hash_plain_path(&entry.path);
+        let child_root = hash_plain_path(
+            &fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone()),
+        );
         let child_key = hash_path_key(&child_root);
         if child_key == root_key || !child_key.starts_with(&format!("{root_key}\\")) {
             continue;
@@ -3348,16 +3692,21 @@ fn managed_child_sources(root: &Path) -> Vec<(String, PathBuf)> {
     chosen
         .into_iter()
         .filter_map(|(child_root, db)| {
-            let rel = hash_relative_display(root, &child_root);
+            let rel = hash_relative_display(&root, &child_root);
             if rel.is_empty() { None } else { Some((rel, db)) }
         })
         .collect()
 }
 
 fn hash_child_merge_plan(root: &Path) -> Result<hashscan::MergePlan, String> {
+    let raw = root.to_path_buf();
     let root = hash_plain_path(&fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
     if !root.is_dir() {
-        return Err(format!("目录不存在：{}", root.display()));
+        return Err(format!(
+            "目录不存在：{}（输入：{}）",
+            root.display(),
+            raw.display()
+        ));
     }
     Ok(hashscan::MergePlan {
         target_root: root.clone(),
@@ -3449,26 +3798,64 @@ fn show_merge_confirm(ui: &AppWindow, plan: hashscan::MergePlan) {
 fn merge_hash_dbs(weak: &slint::Weak<AppWindow>) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_tool_running() {
+        hash_trace(&ui, 1, "[结果] 合并数据库：跳过（当前有任务运行）");
         show_info("合并数据库", "当前有任务正在运行，请完成后再操作。");
         return;
     }
     let Some(source) = hash_source_root(&ui) else {
+        hash_trace(&ui, 2, "[结果] 合并数据库：失败（扫描根目录为空）");
         show_error("请先填写扫描根目录。");
         return;
     };
+    load_hash_roots();
+    let normalized = hash_plain_path(&fs::canonicalize(&source).unwrap_or_else(|_| source.clone()));
+    let managed_count = HASH_ROOTS.lock().unwrap().len();
+    hash_trace(
+        &ui,
+        0,
+        format!(
+            "[操作] 合并数据库｜输入={}｜归一化={}｜目标库={}｜管理目录={} 条",
+            source.display(),
+            normalized.display(),
+            hash_db_path(&normalized).display(),
+            managed_count
+        ),
+    );
     ui.set_tool_status("正在检查下级库…".into());
     ui.set_tool_progress(0);
     ui.set_tool_progress_text("检查中…".into());
     let plan = match hash_child_merge_plan(&source) {
         Ok(plan) => plan,
         Err(error) => {
+            hash_trace(
+                &ui,
+                2,
+                format!(
+                    "[结果] 合并数据库：失败｜输入={}｜归一化={}｜错误={}",
+                    source.display(),
+                    normalized.display(),
+                    error
+                ),
+            );
             show_error(&error);
             return;
         }
     };
+    hash_trace(
+        &ui,
+        0,
+        format!(
+            "[结果] 合并数据库：计划｜目标目录={}｜目标库={}｜来源库 {} 个={}",
+            plan.target_root.display(),
+            plan.target_db.display(),
+            plan.sources.len(),
+            hash_plan_sources_text(&plan)
+        ),
+    );
     if plan.sources.is_empty() {
         ui.set_tool_progress_text("待确认".into());
         ui.set_tool_status("没有登记下级库，可继续扫描目录查找。".into());
+        hash_trace(&ui, 0, "[结果] 合并数据库：管理目录未找到下级库，等待确认扫描目录");
         *pending_slot().lock().unwrap() = Some(PendingAction::HashMergeScan(source.clone()));
         post_dialog_labels(
             DialogKind::Confirm,
@@ -3486,9 +3873,15 @@ fn merge_hash_dbs(weak: &slint::Weak<AppWindow>) {
 fn merge_hash_dbs_scan(weak: &slint::Weak<AppWindow>, source: PathBuf) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_tool_running() {
+        hash_trace(&ui, 1, "[结果] 合并数据库·扫描查找：跳过（当前有任务运行）");
         show_info("合并数据库", "当前有任务正在运行，请完成后再操作。");
         return;
     }
+    hash_trace(
+        &ui,
+        0,
+        format!("[操作] 合并数据库·扫描查找｜目录={}", source.display()),
+    );
     ui.set_tool_running(true);
     ui.set_tool_status("正在扫描下级库…".into());
     ui.set_tool_progress(0);
@@ -3504,6 +3897,14 @@ fn merge_hash_dbs_scan(weak: &slint::Weak<AppWindow>, source: PathBuf) {
                 ui.set_tool_progress_text("查找完成".into());
                 match result {
                     Ok(plan) if plan.sources.is_empty() => {
+                        hash_trace(
+                            &ui,
+                            1,
+                            format!(
+                                "[结果] 合并数据库·扫描查找：未找到下级库｜目录={}",
+                                plan.target_root.display()
+                            ),
+                        );
                         post_dialog_labels(
                             DialogKind::Info,
                             "合并数据库",
@@ -3513,8 +3914,32 @@ fn merge_hash_dbs_scan(weak: &slint::Weak<AppWindow>, source: PathBuf) {
                             "",
                         );
                     }
-                    Ok(plan) => show_merge_confirm(&ui, plan),
-                    Err(error) => show_error(&error),
+                    Ok(plan) => {
+                        hash_trace(
+                            &ui,
+                            0,
+                            format!(
+                                "[结果] 合并数据库·扫描查找：找到 {} 个下级库｜目标目录={}｜目标库={}｜来源={}",
+                                plan.sources.len(),
+                                plan.target_root.display(),
+                                plan.target_db.display(),
+                                hash_plan_sources_text(&plan)
+                            ),
+                        );
+                        show_merge_confirm(&ui, plan);
+                    }
+                    Err(error) => {
+                        hash_trace(
+                            &ui,
+                            2,
+                            format!(
+                                "[结果] 合并数据库·扫描查找：失败｜目录={}｜错误={}",
+                                source.display(),
+                                error
+                            ),
+                        );
+                        show_error(&error);
+                    }
                 }
             }
         });
@@ -3524,8 +3949,23 @@ fn merge_hash_dbs_scan(weak: &slint::Weak<AppWindow>, source: PathBuf) {
 fn execute_hash_merge(weak: &slint::Weak<AppWindow>, plan: hashscan::MergePlan) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_tool_running() {
+        hash_trace(&ui, 1, "[结果] 合并数据库·执行：跳过（当前有任务运行）");
         return;
     }
+    hash_trace(
+        &ui,
+        0,
+        format!(
+            "[操作] 合并数据库·执行｜目标目录={}｜目标库={}｜来源库 {} 个={}｜过滤前缀={}｜删除来源={}｜上级模式={}",
+            plan.target_root.display(),
+            plan.target_db.display(),
+            plan.sources.len(),
+            hash_plan_sources_text(&plan),
+            if plan.filter_prefix.is_empty() { "无" } else { &plan.filter_prefix },
+            plan.delete_sources,
+            plan.upward
+        ),
+    );
     ui.set_tool_running(true);
     ui.set_tool_status("正在合并数据库…".into());
     ui.set_tool_progress(0);
@@ -3563,6 +4003,15 @@ fn execute_hash_merge(weak: &slint::Weak<AppWindow>, plan: hashscan::MergePlan) 
                                 summary.inserted, summary.updated, summary.skipped, summary.removed
                             )
                         };
+                        hash_trace(
+                            &ui,
+                            0,
+                            format!(
+                                "[结果] 合并数据库·执行：成功｜{}｜目标库={}",
+                                text,
+                                target_db.display()
+                            ),
+                        );
                         upsert_hash_root(
                             &target_root,
                             &target_db,
@@ -3580,6 +4029,15 @@ fn execute_hash_merge(weak: &slint::Weak<AppWindow>, plan: hashscan::MergePlan) 
                         refresh_hash_info(&ui);
                     }
                     Err(error) => {
+                        hash_trace(
+                            &ui,
+                            2,
+                            format!(
+                                "[结果] 合并数据库·执行：失败｜目标库={}｜错误={}",
+                                target_db.display(),
+                                error
+                            ),
+                        );
                         ui.set_tool_status(format!("合并失败：{error}").into());
                         show_error(&error);
                     }
@@ -3599,10 +4057,33 @@ fn apply_parent_hash_db(
     let plan = match parent_merge_plan(source, parent_root, parent_db) {
         Ok(plan) => plan,
         Err(error) => {
+            hash_trace(
+                &ui,
+                2,
+                format!(
+                    "[结果] 用上级库：计划失败｜当前目录={}｜上级目录={}｜上级库={}｜错误={}",
+                    source.display(),
+                    parent_root.display(),
+                    parent_db.display(),
+                    error
+                ),
+            );
             show_info("用上级库", &error);
             return;
         }
     };
+    hash_trace(
+        &ui,
+        0,
+        format!(
+            "[操作] 用上级库·计划｜当前目录={}｜上级目录={}｜上级库={}｜目标库={}｜过滤前缀={}",
+            source.display(),
+            parent_root.display(),
+            parent_db.display(),
+            plan.target_db.display(),
+            if plan.filter_prefix.is_empty() { "无" } else { &plan.filter_prefix }
+        ),
+    );
     let target_exists = plan.target_db.is_file();
     let lines = vec![
         format!("找到上级库：{}", parent_db.display()),
@@ -3635,14 +4116,25 @@ fn apply_parent_hash_db(
 /// 「用上级库」：先在管理目录里找上级库（不遍历文件系统），找不到再询问是否逐级查找。
 fn use_parent_hash_db(ui: &AppWindow, _allow_filesystem: bool) {
     let Some(source) = hash_source_root(ui) else {
+        hash_trace(ui, 2, "[结果] 用上级库：失败（扫描根目录为空）");
         show_error("请先填写扫描根目录。");
         return;
     };
     if ui.get_tool_running() {
+        hash_trace(ui, 1, "[结果] 用上级库：跳过（当前有任务运行）");
         show_info("用上级库", "当前有任务正在运行，请完成后再操作。");
         return;
     }
     let root = hash_plain_path(&fs::canonicalize(&source).unwrap_or(source.clone()));
+    hash_trace(
+        ui,
+        0,
+        format!(
+            "[操作] 用上级库·查找｜输入={}｜归一化={}",
+            source.display(),
+            root.display()
+        ),
+    );
     ui.set_tool_running(true);
     ui.set_tool_status("正在查找上级库…".into());
     ui.set_tool_progress(0);
@@ -3657,8 +4149,26 @@ fn use_parent_hash_db(ui: &AppWindow, _allow_filesystem: bool) {
                 ui.set_tool_progress(100);
                 ui.set_tool_progress_text("查找完成".into());
                 if let Some((parent_root, parent_db)) = found {
+                    hash_trace(
+                        &ui,
+                        0,
+                        format!(
+                            "[结果] 用上级库·查找：找到｜当前目录={}｜上级目录={}｜上级库={}",
+                            root.display(),
+                            parent_root.display(),
+                            parent_db.display()
+                        ),
+                    );
                     apply_parent_hash_db(&ui.as_weak(), &root, &parent_root, &parent_db);
                 } else {
+                    hash_trace(
+                        &ui,
+                        1,
+                        format!(
+                            "[结果] 用上级库·查找：管理目录未找到上级库｜当前目录={}",
+                            root.display()
+                        ),
+                    );
                     *pending_slot().lock().unwrap() =
                         Some(PendingAction::HashParentScan(root.clone()));
                     post_dialog_labels(
@@ -3678,9 +4188,15 @@ fn use_parent_hash_db(ui: &AppWindow, _allow_filesystem: bool) {
 fn start_parent_hash_search(weak: &slint::Weak<AppWindow>, source: PathBuf) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_tool_running() {
+        hash_trace(&ui, 1, "[结果] 逐级查找上级库：跳过（当前有任务运行）");
         show_info("用上级库", "当前有任务正在运行，请完成后再操作。");
         return;
     }
+    hash_trace(
+        &ui,
+        0,
+        format!("[操作] 逐级查找上级库｜起点={}", source.display()),
+    );
     ui.set_tool_running(true);
     ui.set_tool_status("正在逐级查找上级库…".into());
     ui.set_tool_progress(0);
@@ -3695,8 +4211,26 @@ fn start_parent_hash_search(weak: &slint::Weak<AppWindow>, source: PathBuf) {
                 ui.set_tool_progress(100);
                 ui.set_tool_progress_text("查找完成".into());
                 if let Some((parent_root, parent_db)) = found {
+                    hash_trace(
+                        &ui,
+                        0,
+                        format!(
+                            "[结果] 逐级查找上级库：找到｜起点={}｜上级目录={}｜上级库={}",
+                            source.display(),
+                            parent_root.display(),
+                            parent_db.display()
+                        ),
+                    );
                     apply_parent_hash_db(&ui.as_weak(), &source, &parent_root, &parent_db);
                 } else {
+                    hash_trace(
+                        &ui,
+                        1,
+                        format!(
+                            "[结果] 逐级查找上级库：未找到｜起点={}",
+                            source.display()
+                        ),
+                    );
                     post_dialog_labels(
                         DialogKind::Info,
                         "没有上级库",
@@ -9994,6 +10528,13 @@ fn main() -> Result<(), slint::PlatformError> {
             disable_missing_hash_roots();
             refresh_hash_roots(&ui);
             ui.set_hash_manage_open(true);
+            load_hash_roots();
+            let count = HASH_ROOTS.lock().unwrap().len();
+            hash_trace(
+                &ui,
+                0,
+                format!("[操作] 打开管理扫描目录｜已登记={count} 条"),
+            );
         }
     });
 
@@ -10007,8 +10548,10 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let Some(ui) = weak.upgrade() else { return; };
             if !ui.get_tool_running() {
+                hash_trace(&ui, 1, "[结果] 停止扫描：跳过（没有运行中的任务）");
                 return;
             }
+            hash_trace(&ui, 0, "[操作] 停止扫描｜发送取消请求");
             hashscan::request_cancel();
             ui.set_tool_status("正在停止…".into());
         }
@@ -10060,6 +10603,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = weak.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return; };
+            hash_trace(&ui, 0, "[操作] 重置搜索与筛选");
             reset_hash_search_state(&ui);
             refresh_hash_rows(&ui);
             ui.set_tool_status("已重置搜索与筛选。".into());
@@ -11442,11 +11986,11 @@ fn main() -> Result<(), slint::PlatformError> {
 mod tests {
     use super::{
         build_mirror_tree, filter_item_paths, flatten_mirror_tree, hash_mirror_file_row,
-        hash_relative_time_at, wrap_dialog_message,
+        hash_plain_path, hash_relative_time_at, hash_repair_stored_path, wrap_dialog_message,
     };
     use crate::hashscan::{MirrorKind, MirrorRow};
     use std::collections::HashSet;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn mirror_tree_uses_natural_directory_order_and_collapses() {
@@ -11561,6 +12105,44 @@ mod tests {
         assert_eq!(
             wrapped.chars().filter(|ch| *ch != '\n').collect::<String>(),
             raw
+        );
+    }
+
+    #[test]
+    fn hash_plain_path_restores_unc_paths() {
+        assert_eq!(
+            hash_plain_path(Path::new(
+                r"\\?\UNC\192.168.100.5\海量3\摄影归档-2025\a3-2025"
+            )),
+            PathBuf::from(r"\\192.168.100.5\海量3\摄影归档-2025\a3-2025")
+        );
+        assert_eq!(
+            hash_plain_path(Path::new(r"\??\UNC\192.168.100.5\海量3")),
+            PathBuf::from(r"\\192.168.100.5\海量3")
+        );
+        assert_eq!(
+            hash_plain_path(Path::new(r"U:\摄影归档-2025\a3-2025")),
+            PathBuf::from(r"U:\摄影归档-2025\a3-2025")
+        );
+        assert_eq!(
+            hash_plain_path(Path::new(r"\\?\D:\code\fileTools")),
+            PathBuf::from(r"D:\code\fileTools")
+        );
+        assert_eq!(
+            hash_plain_path(Path::new(r"\\?\Volume{abc}\dir")),
+            PathBuf::from(r"\\?\Volume{abc}\dir")
+        );
+    }
+
+    #[test]
+    fn hash_repair_stored_path_fixes_legacy_unc_entries() {
+        assert_eq!(
+            hash_repair_stored_path(Path::new(r"UNC\192.168.100.5\海量3\摄影归档-2025")),
+            PathBuf::from(r"\\192.168.100.5\海量3\摄影归档-2025")
+        );
+        assert_eq!(
+            hash_repair_stored_path(Path::new(r"D:\code\fileTools")),
+            PathBuf::from(r"D:\code\fileTools")
         );
     }
 }

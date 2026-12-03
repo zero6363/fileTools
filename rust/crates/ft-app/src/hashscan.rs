@@ -1836,16 +1836,33 @@ fn sub_dbs(root: &Path, own: &Path) -> Vec<(String, PathBuf)> {
 /// 有上级库就向上并（本级 + 各级子库），否则把子库并进本级库。
 /// 去掉 Windows 的 `\\?\` 前缀，日志里显示成普通路径。
 fn plain_path(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy().to_string();
-    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    PathBuf::from(stripped)
+    let text = path.to_string_lossy();
+    let text = text.as_ref();
+    let lower = text.to_ascii_lowercase();
+    for prefix in [r"\\?\unc\", r"\??\unc\"] {
+        if lower.starts_with(prefix) {
+            let rest = &text[prefix.len()..];
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    PathBuf::from(text)
 }
 
 pub fn plan_merge(root: &Path, _deep: bool) -> Result<MergePlan, String> {
+    let raw = root.to_path_buf();
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = plain_path(&root);
     if !root.is_dir() {
-        return Err(format!("目录不存在：{}", root.display()));
+        return Err(format!(
+            "目录不存在：{}（输入：{}）",
+            root.display(),
+            raw.display()
+        ));
     }
     let own_db = root.join("filehash.db");
     Ok(MergePlan {
@@ -3007,6 +3024,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ft-hash-{tag}-{unique}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn plain_path_restores_unc_and_drive_prefixes() {
+        assert_eq!(
+            plain_path(Path::new(
+                r"\\?\UNC\192.168.100.5\海量3\摄影归档-2025\a3-2025"
+            )),
+            PathBuf::from(r"\\192.168.100.5\海量3\摄影归档-2025\a3-2025")
+        );
+        assert_eq!(
+            plain_path(Path::new(r"\\?\D:\code\fileTools")),
+            PathBuf::from(r"D:\code\fileTools")
+        );
+        assert_eq!(
+            plain_path(Path::new(r"\\?\Volume{abc}\dir")),
+            PathBuf::from(r"\\?\Volume{abc}\dir")
+        );
     }
 
     #[test]
