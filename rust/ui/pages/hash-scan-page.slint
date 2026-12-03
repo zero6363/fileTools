@@ -10,10 +10,52 @@ import { AppButton, ButtonKind } from "../components/app-button.slint";
 import { LogPanel } from "../components/log-panel.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 
+// 可排序列头：点击切换升序 / 降序，箭头显示当前状态。
+component HashSortHeader inherits Rectangle {
+    in property <string> label;
+    in property <length> column-width: 100px;
+    in property <bool> active: false;
+    in property <bool> descending: false;
+    callback sort();
+
+    width: root.column-width;
+    height: 32px;
+    horizontal-stretch: 0;
+    background: touch.has-hover ? Theme.line-soft : transparent;
+
+    Text {
+        x: 4px;
+        width: Math.max(0px, parent.width - 22px);
+        text: root.label;
+        font-size: 14px;
+        font-weight: 600;
+        color: root.active ? Theme.accent : Theme.text-3;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        x: parent.width - 18px;
+        width: 14px;
+        text: root.active ? (root.descending ? "▼" : "▲") : "↕";
+        font-size: 10px;
+        color: root.active ? Theme.accent : Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.sort(); }
+    }
+}
+
 // 表头列宽拖拽手柄：6px 宽，拖动改变目标列宽。
 component ColumnResizer inherits Rectangle {
     in-out property <length> target: 100px;
     in property <length> minimum: 40px;
+    /// 一次拖拽结束（鼠标松开）时通知页面保存列宽，避免拖动过程中频繁写配置。
+    callback resized();
     width: 6px;
     height: 32px;
     horizontal-stretch: 0;
@@ -31,6 +73,8 @@ component ColumnResizer inherits Rectangle {
             if (event.kind == PointerEventKind.down) {
                 start-pointer = self.absolute-position.x + self.mouse-x;
                 start-width = root.target;
+            } else if (event.kind == PointerEventKind.up) {
+                root.resized();
             }
         }
         moved => {
@@ -483,6 +527,9 @@ export component HashScanPage inherits Rectangle {
     callback search-kind-set(int);
     callback search-scope-set(int);
     callback include-missing-changed(bool);
+    callback slow-scan-changed(bool);
+    callback column-widths-changed();
+    callback sort-requested(int);
     callback export-csv();
     callback page-prev();
     callback page-next();
@@ -528,14 +575,16 @@ export component HashScanPage inherits Rectangle {
     // 结果表列宽：表头拖拽调整，所有列固定宽度，由横向滚动承接溢出。
     // 所有列的最小宽度统一为 30px，约等于两个中文字宽；缩到该宽度后表头和单元格用省略号。
     property <length> col-min: 30px;
-    property <length> col-check: 30px;
-    property <length> col-root: 108px;
-    property <length> col-path: 200px;
-    property <length> col-size: 54px;
-    property <length> col-mtime: 224px;
-    property <length> col-last: 224px;
-    property <length> col-sha: 80px;
-    property <length> col-status: 170px;
+    in-out property <int> sort-column: 0;
+    in-out property <bool> sort-descending: false;
+    in-out property <length> col-check: 30px;
+    in-out property <length> col-root: 108px;
+    in-out property <length> col-path: 200px;
+    in-out property <length> col-size: 54px;
+    in-out property <length> col-mtime: 224px;
+    in-out property <length> col-last: 224px;
+    in-out property <length> col-sha: 80px;
+    in-out property <length> col-status: 170px;
     // 表格至少铺满可视宽度；用卡片宽度而不是 Flickable 宽度，避免 table-width 与自己形成绑定环。
     property <length> table-width: Math.max(header-row.preferred-width, root.table-view-width);
     property <length> table-view-width: table-card.width - 2px;
@@ -710,6 +759,7 @@ export component HashScanPage inherits Rectangle {
                 height: 32px;
                 label: "低速扫描";
                 checked <=> root.slow-scan;
+                toggled(value) => { root.slow-scan-changed(value); }
             }
 
             mode-btn := Rectangle {
@@ -1038,25 +1088,49 @@ export component HashScanPage inherits Rectangle {
                         spacing: 0px;
 
                         Text { horizontal-stretch: 0; width: root.col-check; text: "选"; font-size: 14px; font-weight: 600; color: Theme.text-3; horizontal-alignment: center; vertical-alignment: center; }
-                        ColumnResizer { target <=> root.col-check; minimum: root.col-min; }
+                        ColumnResizer { target <=> root.col-check; minimum: root.col-min; resized => { root.column-widths-changed(); } }
 
                         if root.multi-view : Text { horizontal-stretch: 0; width: root.col-root; text: "所属目录"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; overflow: elide; }
-                        if root.multi-view : ColumnResizer { target <=> root.col-root; minimum: root.col-min; }
+                        if root.multi-view : ColumnResizer { target <=> root.col-root; minimum: root.col-min; resized => { root.column-widths-changed(); } }
 
-                        Text { horizontal-stretch: 0; width: root.col-path; text: "相对路径"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        ColumnResizer { target <=> root.col-path; minimum: root.col-min; }
+                        HashSortHeader {
+                            column-width: root.col-path;
+                            label: "相对路径";
+                            active: root.sort-column == 1;
+                            descending: root.sort-descending;
+                            sort => { root.sort-requested(1); }
+                        }
+                        ColumnResizer { target <=> root.col-path; minimum: root.col-min; resized => { root.column-widths-changed(); } }
 
-                        Text { horizontal-stretch: 0; width: root.col-size; text: "大小"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        ColumnResizer { target <=> root.col-size; minimum: root.col-min; }
+                        HashSortHeader {
+                            column-width: root.col-size;
+                            label: "大小";
+                            active: root.sort-column == 2;
+                            descending: root.sort-descending;
+                            sort => { root.sort-requested(2); }
+                        }
+                        ColumnResizer { target <=> root.col-size; minimum: root.col-min; resized => { root.column-widths-changed(); } }
 
-                        Text { horizontal-stretch: 0; width: root.col-mtime; text: "修改时间"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        ColumnResizer { target <=> root.col-mtime; minimum: root.col-min; }
+                        HashSortHeader {
+                            column-width: root.col-mtime;
+                            label: "修改时间";
+                            active: root.sort-column == 3;
+                            descending: root.sort-descending;
+                            sort => { root.sort-requested(3); }
+                        }
+                        ColumnResizer { target <=> root.col-mtime; minimum: root.col-min; resized => { root.column-widths-changed(); } }
 
-                        if !root.multi-view : Text { horizontal-stretch: 0; width: root.col-last; text: "上次校验"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        if !root.multi-view : ColumnResizer { target <=> root.col-last; minimum: root.col-min; }
+                        if !root.multi-view : HashSortHeader {
+                            column-width: root.col-last;
+                            label: "上次校验";
+                            active: root.sort-column == 4;
+                            descending: root.sort-descending;
+                            sort => { root.sort-requested(4); }
+                        }
+                        if !root.multi-view : ColumnResizer { target <=> root.col-last; minimum: root.col-min; resized => { root.column-widths-changed(); } }
 
                         Text { horizontal-stretch: 0; width: root.col-sha; text: "SHA256"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        ColumnResizer { target <=> root.col-sha; minimum: root.col-min; }
+                        ColumnResizer { target <=> root.col-sha; minimum: root.col-min; resized => { root.column-widths-changed(); } }
 
                         Text {
                             horizontal-stretch: 1;
@@ -1067,7 +1141,7 @@ export component HashScanPage inherits Rectangle {
                             color: Theme.text-3;
                             vertical-alignment: center;
                         }
-                        ColumnResizer { target <=> root.col-status; minimum: root.col-min; }
+                        ColumnResizer { target <=> root.col-status; minimum: root.col-min; resized => { root.column-widths-changed(); } }
                     }
                 }
                 Rectangle { height: 1px; background: Theme.line-soft; }

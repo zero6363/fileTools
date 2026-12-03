@@ -21,6 +21,7 @@ mod subtitle_clean;
 mod tools;
 mod video_merge;
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -82,6 +83,12 @@ static HASH_WRITE_CHOICE: LazyLock<Mutex<Option<HashWriteChoice>>> =
 static HASH_PENDING_WRITE: AtomicBool = AtomicBool::new(false);
 /// 当前列表的来源：0=查看库，1=只读检查结果（可写回），2=改库结果（仅查看）。
 static HASH_RESULT_STATE: AtomicI32 = AtomicI32::new(0);
+/// 低速扫描的用户选择只在本次进程内保持；软件关闭后回到默认开启。
+/// 页面会随导航销毁/重建，不能只依赖 Slint 页面属性的初始值。
+static HASH_SLOW_SCAN: AtomicBool = AtomicBool::new(true);
+/// 结果表排序：0=原始顺序，1=相对路径，2=大小，3=修改时间，4=上次校验。
+static HASH_SORT_COLUMN: AtomicI32 = AtomicI32::new(0);
+static HASH_SORT_DESCENDING: AtomicBool = AtomicBool::new(false);
 static HASH_ROOTS_LOADED: OnceLock<()> = OnceLock::new();
 const HASH_PAGE_SIZE: usize = 500;
 
@@ -89,6 +96,90 @@ const HASH_PAGE_SIZE: usize = 500;
 fn clear_hash_multi_view() {
     HASH_MULTI_ACTIVE.store(false, Ordering::SeqCst);
     HASH_MULTI_ROWS.lock().unwrap().clear();
+}
+
+/// 可空数值排序：空值（界面显示「—」）始终排在最后，不随升降序翻到前面。
+fn hash_sort_optional<T: PartialOrd>(
+    left: Option<T>,
+    right: Option<T>,
+    descending: bool,
+) -> CmpOrdering {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            let order = left
+                .partial_cmp(&right)
+                .unwrap_or(CmpOrdering::Equal);
+            if descending {
+                order.reverse()
+            } else {
+                order
+            }
+        }
+        (Some(_), None) => CmpOrdering::Less,
+        (None, Some(_)) => CmpOrdering::Greater,
+        (None, None) => CmpOrdering::Equal,
+    }
+}
+
+fn hash_sort_compare(
+    left: &hashscan::DiffRow,
+    right: &hashscan::DiffRow,
+    column: i32,
+    descending: bool,
+) -> CmpOrdering {
+    let primary = match column {
+        1 => {
+            let order = left.rel_path.cmp(&right.rel_path);
+            if descending {
+                order.reverse()
+            } else {
+                order
+            }
+        }
+        2 => hash_sort_optional(left.size, right.size, descending),
+        3 => hash_sort_optional(left.mtime, right.mtime, descending),
+        4 => hash_sort_optional(left.last_hash_time, right.last_hash_time, descending),
+        _ => CmpOrdering::Equal,
+    };
+    primary
+        .then_with(|| left.rel_path.cmp(&right.rel_path))
+        .then_with(|| left.root.cmp(&right.root))
+}
+
+/// 按当前排序状态原地排序；数据装载 / 扫描完成 / 点击表头后都调用这一处。
+fn hash_sort_rows(rows: &mut [hashscan::DiffRow]) {
+    let column = HASH_SORT_COLUMN.load(Ordering::SeqCst);
+    if column <= 0 || rows.len() < 2 {
+        return;
+    }
+    let descending = HASH_SORT_DESCENDING.load(Ordering::SeqCst);
+    rows.sort_unstable_by(|left, right| hash_sort_compare(left, right, column, descending));
+}
+
+fn request_hash_sort(ui: &AppWindow, column: i32) {
+    if !(1..=4).contains(&column) {
+        return;
+    }
+    let previous = HASH_SORT_COLUMN.load(Ordering::SeqCst);
+    let descending = if previous == column {
+        !HASH_SORT_DESCENDING.load(Ordering::SeqCst)
+    } else {
+        false
+    };
+    HASH_SORT_COLUMN.store(column, Ordering::SeqCst);
+    HASH_SORT_DESCENDING.store(descending, Ordering::SeqCst);
+    ui.set_hash_sort_column(column);
+    ui.set_hash_sort_descending(descending);
+    {
+        let mut rows = HASH_ROWS.lock().unwrap();
+        hash_sort_rows(&mut rows);
+    }
+    {
+        let mut rows = HASH_MULTI_ROWS.lock().unwrap();
+        hash_sort_rows(&mut rows);
+    }
+    ui.set_hash_page(1);
+    refresh_hash_rows(ui);
 }
 
 #[derive(Clone)]
@@ -828,6 +919,102 @@ fn save_hash_roots() {
     let _ = std::fs::write(path, text);
 }
 
+// 结果表列宽单独存一份 JSON；窗口状态仍由 window.json 管理，互不影响。
+// 列宽单位是 Slint 逻辑像素，跟随系统缩放，不存物理像素。
+const HASH_COL_MIN_WIDTH: f32 = 30.0;
+const HASH_COL_MAX_WIDTH: f32 = 2000.0;
+
+#[derive(Clone, Copy)]
+struct HashColumnWidths {
+    check: f32,
+    root: f32,
+    path: f32,
+    size: f32,
+    mtime: f32,
+    last: f32,
+    sha: f32,
+    status: f32,
+}
+
+impl Default for HashColumnWidths {
+    fn default() -> Self {
+        Self {
+            check: 30.0,
+            root: 108.0,
+            path: 200.0,
+            size: 54.0,
+            mtime: 224.0,
+            last: 224.0,
+            sha: 80.0,
+            status: 170.0,
+        }
+    }
+}
+
+fn hash_columns_path() -> PathBuf {
+    hash_config_dir().join("hash_columns.json")
+}
+
+fn hash_col_width(value: Option<&serde_json::Value>, fallback: f32) -> f32 {
+    value
+        .and_then(|item| item.as_f64())
+        .map(|item| item as f32)
+        .unwrap_or(fallback)
+        .clamp(HASH_COL_MIN_WIDTH, HASH_COL_MAX_WIDTH)
+}
+
+fn load_hash_column_widths() -> HashColumnWidths {
+    let defaults = HashColumnWidths::default();
+    let Ok(text) = std::fs::read_to_string(hash_columns_path()) else {
+        return defaults;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return defaults;
+    };
+    HashColumnWidths {
+        check: hash_col_width(value.get("check"), defaults.check),
+        root: hash_col_width(value.get("root"), defaults.root),
+        path: hash_col_width(value.get("path"), defaults.path),
+        size: hash_col_width(value.get("size"), defaults.size),
+        mtime: hash_col_width(value.get("mtime"), defaults.mtime),
+        last: hash_col_width(value.get("last"), defaults.last),
+        sha: hash_col_width(value.get("sha"), defaults.sha),
+        status: hash_col_width(value.get("status"), defaults.status),
+    }
+}
+
+fn restore_hash_column_widths(ui: &AppWindow) {
+    let widths = load_hash_column_widths();
+    ui.set_hash_col_check(widths.check);
+    ui.set_hash_col_root(widths.root);
+    ui.set_hash_col_path(widths.path);
+    ui.set_hash_col_size(widths.size);
+    ui.set_hash_col_mtime(widths.mtime);
+    ui.set_hash_col_last(widths.last);
+    ui.set_hash_col_sha(widths.sha);
+    ui.set_hash_col_status(widths.status);
+}
+
+fn save_hash_column_widths(ui: &AppWindow) {
+    let path = hash_columns_path();
+    let clamp = |value: f32| value.clamp(HASH_COL_MIN_WIDTH, HASH_COL_MAX_WIDTH);
+    let value = serde_json::json!({
+        "version": 1,
+        "check": clamp(ui.get_hash_col_check()),
+        "root": clamp(ui.get_hash_col_root()),
+        "path": clamp(ui.get_hash_col_path()),
+        "size": clamp(ui.get_hash_col_size()),
+        "mtime": clamp(ui.get_hash_col_mtime()),
+        "last": clamp(ui.get_hash_col_last()),
+        "sha": clamp(ui.get_hash_col_sha()),
+        "status": clamp(ui.get_hash_col_status()),
+    });
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, value.to_string());
+}
+
 /// 扫描开始 / 结束后登记扫描根目录：重复路径移到列表最前，统计与模式一起刷新。
 /// 只读预检没有生成库文件时也登记，管理弹窗里会标成「缺库」；这样任何扫描过的
 /// 目录都能在「管理扫描目录」里找到，后续再建库或重新启用即可。
@@ -921,26 +1108,34 @@ fn hash_db_path(source: &Path) -> PathBuf {
         return PathBuf::new();
     }
     // 允许把 .db 文件直接拖进扫描根目录输入框，此时当前库就是该文件。
-    if source.is_file() {
+    // 这里用扩展名判断，避免在网络盘上先做一次 is_file 卡住。
+    if source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("db"))
+    {
         return source.to_path_buf();
+    }
+    // 已登记的根目录优先按路径匹配，且不逐个 stat 库文件：网络盘 / 断开的
+    // 映射盘上一次 is_file 就可能卡几秒，而这一步常在 UI 线程执行。
+    load_hash_roots();
+    let roots = HASH_ROOTS.lock().unwrap();
+    if let Some(entry) = roots
+        .iter()
+        .find(|item| hash_path_key(&item.path) == hash_path_key(source))
+    {
+        return entry.db.clone();
     }
     let natural = source.join("filehash.db");
     if natural.is_file() {
         return natural;
     }
-    load_hash_roots();
-    let roots = HASH_ROOTS.lock().unwrap();
-    if let Some(entry) = roots.iter().find(|item| {
-        item.db.is_file() && hash_path_key(&item.path) == hash_path_key(source)
-    }) {
-        return entry.db.clone();
-    }
     // 同一目录可能以映射盘（U:\...）登记，但当前输入已被 canonicalize 成
     // UNC（\\server\share\...）；字符串比较失败时再按物理路径对一次。
     let canonical_key = hash_canonical_path_key(source);
-    if let Some(entry) = roots.iter().find(|item| {
-        item.db.is_file() && hash_canonical_path_key(&item.path) == canonical_key
-    }) {
+    if let Some(entry) = roots
+        .iter()
+        .find(|item| hash_canonical_path_key(&item.path) == canonical_key)
+    {
         return entry.db.clone();
     }
     natural
@@ -1062,37 +1257,30 @@ fn schedule_hash_info(weak: &slint::Weak<AppWindow>) {
     let Some(ui) = weak.upgrade() else { return; };
     ui.set_hash_root_config(hash_root_config_path().to_string_lossy().to_string().into());
     let source = raw_path(&ui.get_tool_source().to_string()).unwrap_or_default();
-    let db = hash_db_path(&source);
-    ui.set_tool_output(
-        if db.as_os_str().is_empty() {
-            "".into()
-        } else {
-            db.to_string_lossy().to_string().into()
-        },
-    );
-    if !db.is_file() {
-        // 没有库：只做路径检查，直接出文案。
-        let text = hash_info_text(&db, Some(&source));
-        if generation == HASH_INFO_GEN.load(Ordering::SeqCst) {
-            ui.set_hash_db_info(text.into());
-        }
-        return;
-    }
     ui.set_hash_db_info("库内统计读取中…".into());
     let weak = weak.clone();
-    let root = source.clone();
+    // 路径解析、is_file、整表聚合全部放到后台：网络目录 / 断开的映射盘
+    // 上任何一次同步 stat 都可能把主线程卡过 5 秒，Windows 就会标「未响应」。
     std::thread::spawn(move || {
-        let text = hash_info_text(&db, Some(&root));
+        let db = hash_db_path(&source);
+        let output = if db.as_os_str().is_empty() {
+            String::new()
+        } else {
+            db.to_string_lossy().to_string()
+        };
+        let text = hash_info_text(&db, Some(&source));
+        let source_key = hash_path_key(&source);
         let _ = slint::invoke_from_event_loop(move || {
             if generation != HASH_INFO_GEN.load(Ordering::SeqCst) {
                 return;
             }
             let Some(ui) = weak.upgrade() else { return; };
             let current_source = raw_path(&ui.get_tool_source().to_string()).unwrap_or_default();
-            let current = hash_db_path(&current_source);
-            if hash_path_key(&current) == hash_path_key(&db) {
-                ui.set_hash_db_info(text.into());
+            if hash_path_key(&current_source) != source_key {
+                return;
             }
+            ui.set_tool_output(output.into());
+            ui.set_hash_db_info(text.into());
         });
     });
 }
@@ -1135,11 +1323,14 @@ fn hash_row_model(row: &hashscan::DiffRow, selected: &HashSet<String>) -> HashRo
 /// 按当前搜索 / 筛选 / 分页刷新底部结果表。
 fn refresh_hash_rows(ui: &AppWindow) {
     let multi = HASH_MULTI_ACTIVE.load(Ordering::SeqCst);
-    let rows = if multi {
-        HASH_MULTI_ROWS.lock().unwrap().clone()
+    // 不要克隆整张结果表：整盘扫描可能有几十万条，克隆一次就能把 UI 卡住
+    // 好几秒。这里只持锁读取，真正生成 Slint 行的只有当前页 500 条。
+    let rows_guard = if multi {
+        HASH_MULTI_ROWS.lock().unwrap()
     } else {
-        HASH_ROWS.lock().unwrap().clone()
+        HASH_ROWS.lock().unwrap()
     };
+    let rows: &[hashscan::DiffRow] = &rows_guard;
     let search = ui.get_hash_search().to_string().to_lowercase();
     let search_kind = ui.get_hash_search_kind();
     let include_missing = ui.get_hash_include_missing();
@@ -1345,16 +1536,20 @@ fn run_hash_search(ui: &AppWindow) {
             Err(_) => failed += 1,
         }
     }
-    rows.sort_by(|left, right| {
-        left.root
-            .to_lowercase()
-            .cmp(&right.root.to_lowercase())
-            .then_with(|| {
-                left.rel_path
-                    .to_lowercase()
-                    .cmp(&right.rel_path.to_lowercase())
-            })
-    });
+    if HASH_SORT_COLUMN.load(Ordering::SeqCst) > 0 {
+        hash_sort_rows(&mut rows);
+    } else {
+        rows.sort_by(|left, right| {
+            left.root
+                .to_lowercase()
+                .cmp(&right.root.to_lowercase())
+                .then_with(|| {
+                    left.rel_path
+                        .to_lowercase()
+                        .cmp(&right.rel_path.to_lowercase())
+                })
+        });
+    }
     let total = rows.len();
     *HASH_MULTI_ROWS.lock().unwrap() = rows;
     HASH_MULTI_ACTIVE.store(true, Ordering::SeqCst);
@@ -1585,9 +1780,12 @@ fn finish_hash_write(
             refresh_hash_info(ui);
             // 只读预检时目标库可能还不存在；写回成功后把它登记进管理目录，
             // 否则下一次打开管理弹窗看不到这个刚建好的库。
+            // 登记要读库统计，放到后台，避免大库 / 网络盘写完后 UI 假死。
             if let Some(source) = hash_source_root(ui) {
-                upsert_hash_root(&source, db, Some("写入数据库"), true);
-                refresh_hash_roots(ui);
+                let db_for_root = db.to_path_buf();
+                std::thread::spawn(move || {
+                    upsert_hash_root(&source, &db_for_root, Some("写入数据库"), true);
+                });
             }
             push_tool_log(&ui.as_weak(), text.clone(), 1);
             ui.set_hash_scan_summary(
@@ -1615,21 +1813,9 @@ fn finish_hash_write(
 }
 
 fn refresh_hash_info(ui: &AppWindow) {
-    // 同步刷新（扫描 / 合并 / 查看之后）：作废在途的异步统计，避免旧结果回写。
-    HASH_INFO_GEN.fetch_add(1, Ordering::SeqCst);
-    let source = raw_path(&ui.get_tool_source().to_string());
-    let db = hash_db_path(source.as_deref().unwrap_or(Path::new("")));
-    ui.set_tool_output(
-        if db.as_os_str().is_empty() {
-            "".into()
-        } else {
-            db.to_string_lossy().to_string().into()
-        },
-    );
-    ui.set_hash_db_info(
-        hash_info_text(&db, source.as_deref()).into(),
-    );
-    ui.set_hash_root_config(hash_root_config_path().to_string_lossy().to_string().into());
+    // 库概况是整表聚合，遇到大库或网络盘时不能放在 UI 线程；
+    // 统一走代际号保护的异步统计，避免扫描结束/写库后窗口被标记「未响应」。
+    schedule_hash_info(&ui.as_weak());
 }
 
 /// 管理列表的行选择：Ctrl 加/减单选，Shift 以上次点击为锚点连选。
@@ -2811,18 +2997,21 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
         );
         return;
     }
+    // 以本次进程内用户选择为准，避免页面重建或默认值把低速扫描重新勾上。
+    let slow = HASH_SLOW_SCAN.load(Ordering::SeqCst);
+    if ui.get_hash_slow_scan() != slow {
+        ui.set_hash_slow_scan(slow);
+    }
     let options = hashscan::Options {
         source: source.clone(),
         db: db.clone(),
         mode,
         recursive: true,
         sample_percent: ui.get_tool_number().clamp(1, 100) as usize,
-        slow: ui.get_hash_slow_scan(),
+        slow,
     };
     // 只要开始扫描，就把当前目录登记进「管理扫描目录」；首次建档 / 只读预检
     // 时库可能还不存在，也先登记，管理弹窗会显示「缺库」，后续建库后自动恢复。
-    upsert_hash_root(&source, &db, Some(mode.name()), false);
-    refresh_hash_roots(&ui);
     let fill_stats = if fill_only {
         let info = hashscan::db_info(&db);
         (info.records, info.unhashed)
@@ -2874,7 +3063,14 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
 
     hashscan::clear_cancel();
     let worker = weak.clone();
+    let root_source = source.clone();
+    let root_db = db.clone();
+    let root_mode = mode.name();
     std::thread::spawn(move || {
+        // 登记扫描目录要读库统计；大库 / 网络盘上这一步可能在 UI 线程卡住
+        // 好几秒，放到扫描线程做，窗口先保持可响应。管理弹窗每次打开都会
+        // 重新刷新，不需要在扫描线程里回写整张列表。
+        upsert_hash_root(&root_source, &root_db, Some(root_mode), false);
         let mut scan_log = ScanLog::new(worker.clone());
         let started = std::time::Instant::now();
         let mut progress = hash_progress_reporter(
@@ -2971,6 +3167,7 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
                     }
                 }
                 let row_count = rows.len();
+                hash_sort_rows(&mut rows);
                 clear_hash_multi_view();
                 *HASH_ROWS.lock().unwrap() = rows;
                 HASH_RESULT_STATE.store(if check_mode { 1 } else { 2 }, Ordering::SeqCst);
@@ -2992,7 +3189,6 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
                         ui.set_hash_page(1);
                         refresh_hash_rows(&ui);
                         refresh_hash_info(&ui);
-                        refresh_hash_roots(&ui);
                         ui.set_hash_scan_summary(text_for_ui.clone().into());
                         ui.set_tool_status(text_for_ui.into());
                         if !was_cancelled {
@@ -3102,8 +3298,9 @@ fn load_hash_view(ui: &AppWindow) {
         return;
     }
     match hashscan::load_records(&db) {
-        Ok(records) => {
+        Ok(mut records) => {
             let count = records.len();
+            hash_sort_rows(&mut records);
             *HASH_ROWS.lock().unwrap() = records;
             HASH_SELECTED.lock().unwrap().clear();
             HASH_PENDING_WRITE.store(false, Ordering::SeqCst);
@@ -3224,12 +3421,13 @@ fn start_hash_check_selected(weak: &slint::Weak<AppWindow>) {
             Ok(outcome) => {
                 let checked = outcome.checked;
                 let cancelled = outcome.cancelled;
-                let diff_rows = outcome.rows;
+                let mut diff_rows = outcome.rows;
                 let diff_count = diff_rows.len();
                 let selected_keys: HashSet<String> = diff_rows
                     .iter()
                     .map(|row| row.rel_path.to_lowercase())
                     .collect();
+                hash_sort_rows(&mut diff_rows);
                 clear_hash_multi_view();
                 *HASH_ROWS.lock().unwrap() = diff_rows;
                 *HASH_SELECTED.lock().unwrap() = selected_keys;
@@ -4261,6 +4459,9 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
     if page == 20 {
         ui.set_tool_number(20);
         ui.set_hash_done_sound(false);
+        // 低速扫描是本次进程内的用户选择：页面重建/切换回来时恢复，
+        // 不因页面默认值重新勾上；软件关闭后 static 回到 true。
+        ui.set_hash_slow_scan(HASH_SLOW_SCAN.load(Ordering::SeqCst));
     }
     ui.set_tool_text2_follow(false);
     // 哈希页默认快速预检，避免误改库。
@@ -4416,7 +4617,8 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
         if let Some(source) = hash_source_root(ui) {
             let db = hash_db_path(&source);
             if db.is_file() {
-                if let Ok(records) = hashscan::load_records(&db) {
+                if let Ok(mut records) = hashscan::load_records(&db) {
+                    hash_sort_rows(&mut records);
                     clear_hash_multi_view();
                     *HASH_ROWS.lock().unwrap() = records;
                 }
@@ -9150,6 +9352,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     setup_favorites(&ui);
     restore_window_state(&ui);
+    restore_hash_column_widths(&ui);
     // 资源管理器拖入文件：Slint 1.19 后端不转发 OS DroppedFile，
     // 用官方 WinitWindowAccessor 在 winit 事件层拦截（见官方 issue #1967）。
     #[cfg(target_os = "windows")]
@@ -9182,6 +9385,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.window().on_close_requested(move || {
             if let Some(ui) = close_weak.upgrade() {
                 save_window_state(current_window_state(&ui));
+                save_hash_column_widths(&ui);
             }
             slint::CloseRequestResponse::HideWindow
         });
@@ -10649,6 +10853,30 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    ui.on_hash_slow_scan_changed({
+        move |value| {
+            HASH_SLOW_SCAN.store(value, Ordering::SeqCst);
+        }
+    });
+
+    ui.on_hash_column_widths_changed({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                save_hash_column_widths(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_sort_requested({
+        let weak = weak.clone();
+        move |column| {
+            if let Some(ui) = weak.upgrade() {
+                request_hash_sort(&ui, column);
+            }
+        }
+    });
+
     ui.on_hash_export({        let weak = weak.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
@@ -11986,11 +12214,21 @@ fn main() -> Result<(), slint::PlatformError> {
 mod tests {
     use super::{
         build_mirror_tree, filter_item_paths, flatten_mirror_tree, hash_mirror_file_row,
-        hash_plain_path, hash_relative_time_at, hash_repair_stored_path, wrap_dialog_message,
+        hash_plain_path, hash_relative_time_at, hash_repair_stored_path, hash_sort_optional,
+        wrap_dialog_message,
     };
     use crate::hashscan::{MirrorKind, MirrorRow};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn hash_sort_optional_keeps_none_last_in_both_directions() {
+        let mut values = vec![Some(3u64), None, Some(1u64), Some(2u64)];
+        values.sort_by(|left, right| hash_sort_optional(*left, *right, false));
+        assert_eq!(values, vec![Some(1), Some(2), Some(3), None]);
+        values.sort_by(|left, right| hash_sort_optional(*left, *right, true));
+        assert_eq!(values, vec![Some(3), Some(2), Some(1), None]);
+    }
 
     #[test]
     fn mirror_tree_uses_natural_directory_order_and_collapses() {

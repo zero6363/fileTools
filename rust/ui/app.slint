@@ -222,6 +222,18 @@ export component AppWindow inherits Window {
     in-out property <int> hash-page: 1;
     in-out property <int> hash-pages: 1;
     in-out property <string> hash-page-input: "";
+    // 结果表列宽（逻辑像素）：用户拖拽后写入 AppWindow，再由 Rust 持久化到用户配置目录。
+    in-out property <length> hash-col-check: 30px;
+    in-out property <length> hash-col-root: 108px;
+    in-out property <length> hash-col-path: 200px;
+    in-out property <length> hash-col-size: 54px;
+    in-out property <length> hash-col-mtime: 224px;
+    in-out property <length> hash-col-last: 224px;
+    in-out property <length> hash-col-sha: 80px;
+    in-out property <length> hash-col-status: 170px;
+    // 结果表排序状态：1=相对路径，2=大小，3=修改时间，4=上次校验；0=原始顺序。
+    in-out property <int> hash-sort-column: 0;
+    in-out property <bool> hash-sort-descending: false;
     in-out property <string> hash-range-text: "共 0 条";
     in-out property <string> hash-db-info: "尚无数据库";
     in-out property <string> hash-scan-summary: "";
@@ -335,6 +347,9 @@ export component AppWindow inherits Window {
     callback hash-search-kind-set(int);
     callback hash-search-scope-set(int);
     callback hash-include-missing-changed(bool);
+    callback hash-slow-scan-changed(bool);
+    callback hash-column-widths-changed();
+    callback hash-sort-requested(int);
     callback hash-export();
     callback hash-page-prev();
     callback hash-page-next();
@@ -1037,7 +1052,18 @@ export component AppWindow inherits Window {
                 total: root.hash-total;
                 page: root.hash-page;
                 pages: root.hash-pages;
-                page-input: root.hash-page-input;
+                // 双向绑定：页码输入要回写到 AppWindow，跳转回调才能读到。
+                page-input <=> root.hash-page-input;
+                col-check <=> root.hash-col-check;
+                col-root <=> root.hash-col-root;
+                col-path <=> root.hash-col-path;
+                col-size <=> root.hash-col-size;
+                col-mtime <=> root.hash-col-mtime;
+                col-last <=> root.hash-col-last;
+                col-sha <=> root.hash-col-sha;
+                col-status <=> root.hash-col-status;
+                sort-column: root.hash-sort-column;
+                sort-descending: root.hash-sort-descending;
                 range-text: root.hash-range-text;
                 db-info: root.hash-db-info;
                 scan-summary: root.hash-scan-summary;
@@ -1082,6 +1108,9 @@ export component AppWindow inherits Window {
                 search-kind-set(index) => { root.hash-search-kind-set(index); }
                 search-scope-set(index) => { root.hash-search-scope-set(index); }
                 include-missing-changed(value) => { root.hash-include-missing-changed(value); }
+                slow-scan-changed(value) => { root.hash-slow-scan-changed(value); }
+                column-widths-changed => { root.hash-column-widths-changed(); }
+                sort-requested(column) => { root.hash-sort-requested(column); }
                 export-csv => { root.hash-export(); }
                 page-prev => { root.hash-page-prev(); }
                 page-next => { root.hash-page-next(); }
