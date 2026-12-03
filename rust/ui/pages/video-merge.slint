@@ -72,7 +72,7 @@ export component VideoMergePage inherits Rectangle {
             spacing: 0px;
 
             PageHeader {
-                title: "09 视频合并";
+                title: "08 视频合并";
                 description: "只按硬参数分组，不看文件名或目录；确认后无损拼接。";
             }
 
@@ -168,20 +168,27 @@ export component VideoMergePage inherits Rectangle {
                 }
             }
 
-            if root.move-sources : HorizontalLayout {
-                height: 32px;
-                spacing: 12px;
+            if root.move-sources : Rectangle {
+                height: 40px;
+                background: transparent;
 
-                Text { width: Theme.label-column; text: "移动源视频到："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
-                PathRow {
-                    text <=> root.move-dir;
-                    page: 8;
-                    field: 1;
-                    field-width: 480px;
-                    placeholder: "留空 = 各视频所在目录\\已合并";
-                    browse-label: "浏览...";
-                    browse => { root.browse-move(); }
-                    paste => { root.paste-move(); }
+                HorizontalLayout {
+                    y: 8px;
+                    width: parent.width;
+                    height: 32px;
+                    spacing: 12px;
+
+                    Text { width: Theme.label-column; text: "移动源视频到："; font-size: 15.5px; color: Theme.text-2; vertical-alignment: center; }
+                    PathRow {
+                        text <=> root.move-dir;
+                        page: 8;
+                        field: 1;
+                        field-width: 480px;
+                        placeholder: "留空 = 各视频所在目录\\已合并";
+                        browse-label: "浏览...";
+                        browse => { root.browse-move(); }
+                        paste => { root.paste-move(); }
+                    }
                 }
             }
 

@@ -13,6 +13,7 @@ import { ImageCompressPage } from "pages/image-compress-page.slint";
 import { ResoBackupPage } from "pages/resobackup.slint";
 import { HashScanPage } from "pages/hash-scan-page.slint";
 import { HashRootDialog } from "components/hash-root-dialog.slint";
+import { HashCompareDialog } from "components/hash-compare-dialog.slint";
 import { HashDupDialog } from "components/hash-dup-dialog.slint";
 import { HashHistoryDialog } from "components/hash-history-dialog.slint";
 import { AppDialog } from "components/app-dialog.slint";
@@ -220,6 +221,10 @@ export component AppWindow inherits Window {
     in-out property <string> hash-range-text: "共 0 条";
     in-out property <string> hash-db-info: "尚无数据库";
     in-out property <string> hash-scan-summary: "";
+    /// 补全哈希运行中：进度行改为「补全哈希」并显示未算 / 全部文件数。
+    in-out property <bool> hash-fill-mode: false;
+    /// 默认低速读写，避免扫描时占满正在使用的磁盘。
+    in-out property <bool> hash-slow-scan: true;
     in-out property <bool> hash-done-sound: false;
     in-out property <string> hash-list-summary: "";
     in-out property <string> hash-root-config: "";
@@ -235,6 +240,17 @@ export component AppWindow inherits Window {
     in-out property <string> hash-mirror-summary: "";
     in-out property <string> hash-mirror-left-count: "";
     in-out property <string> hash-mirror-right-count: "";
+    // 底部筛选按钮上的全局数量（不受当前筛选影响）。
+    in-out property <int> hash-mirror-count-all: 0;
+    in-out property <int> hash-mirror-count-left-newer: 0;
+    in-out property <int> hash-mirror-count-right-newer: 0;
+    in-out property <int> hash-mirror-count-different: 0;
+    in-out property <int> hash-mirror-count-only-left: 0;
+    in-out property <int> hash-mirror-count-only-right: 0;
+    in-out property <int> hash-mirror-count-same: 0;
+    in-out property <int> hash-mirror-count-ambiguous: 0;
+    in-out property <int> hash-mirror-sync-mode: 0;
+    in-out property <bool> hash-mirror-syncing: false;
     in-out property <bool> hash-dup-open: false;
     in-out property <string> hash-dup-root: "";
     in-out property <string> hash-dup-summary: "";
@@ -309,6 +325,7 @@ export component AppWindow inherits Window {
     callback hash-merge();
     callback hash-parent();
     callback hash-search-run();
+    callback hash-search-reset();
     callback hash-search-kind-set(int);
     callback hash-search-scope-set(int);
     callback hash-include-missing-changed(bool);
@@ -342,8 +359,18 @@ export component AppWindow inherits Window {
     callback hash-mirror-close();
     callback hash-mirror-set-mode(int);
     callback hash-mirror-set-filter(int);
+    callback hash-mirror-toggle-dir(string);
+    callback hash-mirror-expand-all();
+    callback hash-mirror-collapse-all();
     callback hash-mirror-swap();
     callback hash-mirror-export();
+    callback hash-mirror-open-left(string);
+    callback hash-mirror-open-right(string);
+    callback hash-mirror-copy-left(string);
+    callback hash-mirror-copy-right(string);
+    callback hash-mirror-select-row(string, string);
+    callback hash-mirror-sync-all(int);
+    callback hash-mirror-sync-row(int, string, string, bool);
     callback hash-dup-close();
     callback hash-dup-copy(int);
     callback hash-dup-reveal(int);
@@ -463,11 +490,11 @@ export component AppWindow inherits Window {
     ];
 
     property <[NavEntry]> media: [
-        { num: "08", label: "视频常用压制", page: 7 },
-        { num: "09", label: "视频合并", page: 8 },
-        { num: "10", label: "视频横竖屏识别", page: 9 },
-        { num: "11", label: "音轨提取", page: 10 },
-        { num: "14", label: "视频字幕清理", page: 11 },
+        { num: "07", label: "视频常用压制", page: 7 },
+        { num: "08", label: "视频合并", page: 8 },
+        { num: "09", label: "视频横竖屏识别", page: 9 },
+        { num: "10", label: "音轨提取", page: 10 },
+        { num: "11", label: "视频字幕清理", page: 11 },
     ];
 
     property <[NavEntry]> image: [
@@ -476,17 +503,17 @@ export component AppWindow inherits Window {
     ];
 
     property <[NavEntry]> text: [
-        { num: "15", label: "图片生成 MD", page: 14 },
-        { num: "16", label: "TXT 转图片", page: 15 },
-        { num: "17", label: "TXT 合并", page: 16 },
-        { num: "18", label: "TXT 重命名", page: 17 },
+        { num: "14", label: "图片生成 MD", page: 14 },
+        { num: "15", label: "TXT 转图片", page: 15 },
+        { num: "16", label: "TXT 合并", page: 16 },
+        { num: "17", label: "TXT 重命名", page: 17 },
     ];
 
     property <[NavEntry]> backup: [
-        { num: "19", label: "加密包分类", page: 18 },
-        { num: "20", label: "ReSoBackup 备份", page: 19 },
-        { num: "21", label: "硬盘哈希扫描", page: 20 },
-        { num: "22", label: "Robocopy 极速复制", page: 21 },
+        { num: "18", label: "加密包分类", page: 18 },
+        { num: "19", label: "ReSoBackup 备份", page: 19 },
+        { num: "20", label: "硬盘哈希扫描", page: 20 },
+        { num: "21", label: "Robocopy 极速复制", page: 21 },
     ];
 
     property <[string]> titles: [
@@ -497,21 +524,21 @@ export component AppWindow inherits Window {
         "05 实况图分组",
         "序号重命名",
         "06 文件名处理",
-        "08 视频常用压制",
-        "09 视频合并",
-        "10 视频横竖屏识别",
-        "11 音轨提取",
-        "14 视频字幕清理",
+        "07 视频常用压制",
+        "08 视频合并",
+        "09 视频横竖屏识别",
+        "10 音轨提取",
+        "11 视频字幕清理",
         "12 WebP 转 JPG",
         "13 图片压缩",
-        "15 图片生成 MD",
-        "16 TXT 转图片",
-        "17 TXT 合并",
-        "18 TXT 重命名",
-        "19 加密包分类",
-        "20 ReSoBackup 备份",
-        "21 硬盘哈希扫描",
-        "22 Robocopy 极速复制",
+        "14 图片生成 MD",
+        "15 TXT 转图片",
+        "16 TXT 合并",
+        "17 TXT 重命名",
+        "18 加密包分类",
+        "19 ReSoBackup 备份",
+        "20 硬盘哈希扫描",
+        "21 Robocopy 极速复制",
     ];
 
     property <[string]> descriptions: [
@@ -1007,6 +1034,8 @@ export component AppWindow inherits Window {
                 range-text: root.hash-range-text;
                 db-info: root.hash-db-info;
                 scan-summary: root.hash-scan-summary;
+                fill-hash-mode: root.hash-fill-mode;
+                slow-scan <=> root.hash-slow-scan;
                 progress <=> root.tool-progress;
                 progress-text <=> root.tool-progress-text;
                 running <=> root.tool-running;
@@ -1041,6 +1070,7 @@ export component AppWindow inherits Window {
                 merge-db => { root.hash-merge(); }
                 parent-db => { root.hash-parent(); }
                 search => { root.hash-search-run(); }
+                search-reset => { root.hash-search-reset(); }
                 search-kind-set(index) => { root.hash-search-kind-set(index); }
                 search-scope-set(index) => { root.hash-search-scope-set(index); }
                 include-missing-changed(value) => { root.hash-include-missing-changed(value); }
@@ -1062,6 +1092,7 @@ export component AppWindow inherits Window {
                 mirror-close => { root.hash-mirror-close(); }
                 mirror-set-mode(mode) => { root.hash-mirror-set-mode(mode); }
                 mirror-set-filter(filter) => { root.hash-mirror-set-filter(filter); }
+                mirror-toggle-dir(key) => { root.hash-mirror-toggle-dir(key); }
                 mirror-swap => { root.hash-mirror-swap(); }
                 mirror-export => { root.hash-mirror-export(); }
                 dup-close => { root.hash-dup-close(); }
@@ -1327,6 +1358,45 @@ export component AppWindow inherits Window {
         scan-history => { root.hash-root-scan-history(); }
         open-folder => { root.hash-root-open-folder(); }
         close => { root.hash-root-close(); }
+    }
+
+    // 镜像比对从“管理扫描目录”里打开，必须放在管理目录之后，保证弹窗压在它上面。
+    HashCompareDialog {
+        open: root.hash-mirror-open;
+        left-root: root.hash-mirror-left;
+        right-root: root.hash-mirror-right;
+        mode-index: root.hash-mirror-mode;
+        filter-index: root.hash-mirror-filter;
+        rows: root.hash-mirror-rows;
+        summary-text: root.hash-mirror-summary;
+        left-count: root.hash-mirror-left-count;
+        right-count: root.hash-mirror-right-count;
+        count-all: root.hash-mirror-count-all;
+        count-left-newer: root.hash-mirror-count-left-newer;
+        count-right-newer: root.hash-mirror-count-right-newer;
+        count-different: root.hash-mirror-count-different;
+        count-only-left: root.hash-mirror-count-only-left;
+        count-only-right: root.hash-mirror-count-only-right;
+        count-same: root.hash-mirror-count-same;
+        count-ambiguous: root.hash-mirror-count-ambiguous;
+        sync-mode: root.hash-mirror-sync-mode;
+        syncing: root.hash-mirror-syncing;
+        close => { root.hash-mirror-close(); }
+        set-mode(mode) => { root.hash-mirror-set-mode(mode); }
+        set-filter(filter) => { root.hash-mirror-set-filter(filter); }
+        set-sync-mode(mode) => { root.hash-mirror-sync-mode = mode; }
+        toggle-dir(key) => { root.hash-mirror-toggle-dir(key); }
+        expand-all => { root.hash-mirror-expand-all(); }
+        collapse-all => { root.hash-mirror-collapse-all(); }
+        swap => { root.hash-mirror-swap(); }
+        export-csv => { root.hash-mirror-export(); }
+        open-left(rel) => { root.hash-mirror-open-left(rel); }
+        open-right(rel) => { root.hash-mirror-open-right(rel); }
+        copy-left(rel) => { root.hash-mirror-copy-left(rel); }
+        copy-right(rel) => { root.hash-mirror-copy-right(rel); }
+        select-row(left, right) => { root.hash-mirror-select-row(left, right); }
+        sync-all(mode) => { root.hash-mirror-sync-all(mode); }
+        sync-row(mode, left, right, is-dir) => { root.hash-mirror-sync-row(mode, left, right, is-dir); }
     }
 
     HashDupDialog {

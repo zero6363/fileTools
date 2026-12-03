@@ -987,6 +987,7 @@ fn page_hashscan(p: &Params, log: Logger) -> Result<String, String> {
         mode: hashscan::Mode::from_index(p.select),
         recursive: p.check1,
         sample_percent: if p.number <= 0 { 20 } else { p.number.clamp(1, 100) as usize },
+        slow: true,
     };
     let summary = hashscan::run(options, &mut emit)?;
     Ok(format!(

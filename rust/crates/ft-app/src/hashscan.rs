@@ -17,7 +17,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::TimeZone;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -113,6 +113,8 @@ pub struct Options {
     pub recursive: bool,
     /// 随机抽查体积百分比（sample 模式，1–100）
     pub sample_percent: usize,
+    /// 低速模式：每读一块主动让出一点时间，避免占满正在使用的磁盘。
+    pub slow: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -201,6 +203,8 @@ pub struct DbInfo {
     pub records: usize,
     pub active: usize,
     pub hashed: usize,
+    /// 有效记录里还没有 SHA-256 的条数。
+    pub unhashed: usize,
     pub missing: usize,
     pub total_bytes: u64,
     pub last_scan: f64,
@@ -227,6 +231,8 @@ pub enum MirrorKind {
     OnlyLeft,
     OnlyRight,
     Same,
+    /// 同名同修改时间，但大小或哈希不一致，无法判断哪边更新。
+    Ambiguous,
 }
 
 impl MirrorKind {
@@ -238,6 +244,7 @@ impl MirrorKind {
             MirrorKind::OnlyLeft => 3,
             MirrorKind::OnlyRight => 4,
             MirrorKind::Same => 5,
+            MirrorKind::Ambiguous => 7,
         }
     }
 
@@ -249,6 +256,7 @@ impl MirrorKind {
             MirrorKind::OnlyLeft => "只在左边",
             MirrorKind::OnlyRight => "只在右边",
             MirrorKind::Same => "内容一致",
+            MirrorKind::Ambiguous => "无法比较",
         }
     }
 }
@@ -274,6 +282,7 @@ pub struct MirrorSummary {
     pub different: usize,
     pub update_left: usize,
     pub update_right: usize,
+    pub ambiguous: usize,
     pub renamed: usize,
     pub no_hash_left: usize,
     pub no_hash_right: usize,
@@ -293,6 +302,7 @@ pub fn db_info(db_path: &Path) -> DbInfo {
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN status IS NULL OR status='active' THEN 1 ELSE 0 END),0),
                 COALESCE(SUM(CASE WHEN sha256 IS NOT NULL AND sha256<>'' THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN (sha256 IS NULL OR sha256='') AND (status IS NULL OR status='active') THEN 1 ELSE 0 END),0),
                 COALESCE(SUM(CASE WHEN status='deleted' THEN 1 ELSE 0 END),0),
                 COALESCE(SUM(file_size),0)
          FROM file_records",
@@ -301,8 +311,9 @@ pub fn db_info(db_path: &Path) -> DbInfo {
             info.records = row.get::<_, i64>(0)? as usize;
             info.active = row.get::<_, i64>(1)? as usize;
             info.hashed = row.get::<_, i64>(2)? as usize;
-            info.missing = row.get::<_, i64>(3)? as usize;
-            info.total_bytes = row.get::<_, i64>(4)?.max(0) as u64;
+            info.unhashed = row.get::<_, i64>(3)? as usize;
+            info.missing = row.get::<_, i64>(4)? as usize;
+            info.total_bytes = row.get::<_, i64>(5)?.max(0) as u64;
             Ok(())
         },
     );
@@ -687,7 +698,7 @@ pub fn fill_missing(
     root: &Path,
     log: &mut impl FnMut(String, u8),
 ) -> Result<Summary, String> {
-    fill_missing_with_progress(db_path, root, log, &mut |_, _| {})
+    fill_missing_with_progress(db_path, root, log, &mut |_, _| {}, false)
 }
 
 pub fn fill_missing_with_progress(
@@ -695,6 +706,7 @@ pub fn fill_missing_with_progress(
     root: &Path,
     log: &mut impl FnMut(String, u8),
     progress: &mut impl FnMut(usize, usize),
+    slow: bool,
 ) -> Result<Summary, String> {
     let connection = open_db(db_path, true)?;
     probe_write(&connection)?;
@@ -735,7 +747,7 @@ pub fn fill_missing_with_progress(
             log(format!("跳过（文件不存在）　{rel}"), 2);
             continue;
         }
-        match sha256_file(&absolute) {
+        match sha256_file_paced(&absolute, slow) {
             Ok(digest) => {
                 // 只补哈希与校验时间：文件大小 / 修改时间 / 状态一概不动。
                 // 每条立即入库，中途停止也不丢已算完的结果。
@@ -891,7 +903,10 @@ pub fn compare_dbs(
                 });
             }
             Some(other) => {
-                let same = same_content(row, other);
+                // 哈希相等时正常判为一致；但两边都有大小且大小矛盾时，说明库记录
+                // 本身不一致，不能再当作可自动判断的“较新”，交给无法比较处理。
+                let size_conflict = matches!((row.size, other.size), (Some(a), Some(b)) if a != b);
+                let same = same_content(row, other) && !size_conflict;
                 if same {
                     summary.same += 1;
                     if include_same {
@@ -899,18 +914,26 @@ pub fn compare_dbs(
                     }
                     continue;
                 }
-                summary.different += 1;
-                let (kind, left_newer, right_newer) = match (row.mtime, other.mtime) {
-                    (Some(l), Some(r)) if l > r + 1e-6 => (MirrorKind::UpdateLeft, true, false),
-                    (Some(l), Some(r)) if r > l + 1e-6 => (MirrorKind::UpdateRight, false, true),
-                    _ => (MirrorKind::Different, false, false),
+                let kind = match (row.mtime, other.mtime) {
+                    (Some(l), Some(r)) if (l - r).abs() <= 1e-6 => {
+                        summary.ambiguous += 1;
+                        MirrorKind::Ambiguous
+                    }
+                    (Some(l), Some(r)) if l > r + 1e-6 => {
+                        summary.update_left += 1;
+                        summary.different += 1;
+                        MirrorKind::UpdateLeft
+                    }
+                    (Some(l), Some(r)) if r > l + 1e-6 => {
+                        summary.update_right += 1;
+                        summary.different += 1;
+                        MirrorKind::UpdateRight
+                    }
+                    _ => {
+                        summary.different += 1;
+                        MirrorKind::Different
+                    }
                 };
-                if left_newer {
-                    summary.update_left += 1;
-                }
-                if right_newer {
-                    summary.update_right += 1;
-                }
                 summary.rows.push(mirror_row(kind, row, other));
             }
         }
@@ -1040,6 +1063,60 @@ pub struct WriteSummary {
     pub updated: usize,
     pub removed: usize,
     pub skipped: usize,
+}
+
+/// 镜像同步后回写目标库：大小 / 时间 / 哈希都以实际复制结果为准。
+/// `sha256` 允许为空；为空时写 NULL，让之后的比对走大小 + 时间回退。
+pub struct SyncedRecord {
+    pub rel_path: String,
+    pub sha256: String,
+    pub size: Option<u64>,
+    pub mtime: Option<f64>,
+}
+
+pub fn write_synced_records(db_path: &Path, records: &[SyncedRecord]) -> Result<(), String> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut conn = Connection::open(db_path).map_err(|error| format!("打开库失败：{error}"))?;
+    conn.execute_batch(SCHEMA)
+        .map_err(|error| format!("初始化库失败：{error}"))?;
+    let now = now_secs();
+    let transaction = conn
+        .transaction()
+        .map_err(|error| format!("开启事务失败：{error}"))?;
+    for record in records {
+        transaction
+            .execute(
+                "INSERT INTO file_records(rel_path, sha256, file_size, mtime, last_hash_time, status)
+                 VALUES(?1, NULLIF(?2,''), ?3, ?4, ?5, 'active')
+                 ON CONFLICT(rel_path) DO UPDATE SET
+                    sha256=NULLIF(excluded.sha256,''),
+                    file_size=excluded.file_size,
+                    mtime=excluded.mtime,
+                    last_hash_time=excluded.last_hash_time,
+                    status='active'",
+                params![
+                    record.rel_path,
+                    record.sha256,
+                    record.size.map(|value| value as i64),
+                    record.mtime,
+                    now
+                ],
+            )
+            .map_err(|error| format!("写入同步记录失败：{error}"))?;
+    }
+    transaction
+        .execute(
+            "INSERT INTO scan_history(started_at, finished_at, op, status, total, processed,
+             added, updated, removed, failed) VALUES(?,?,?,?,?,?,?,?,?,0)",
+            params![now, now_secs(), "mirror_sync", "done", records.len() as i64, records.len() as i64, 0, records.len() as i64, 0],
+        )
+        .map_err(|error| format!("写同步历史失败：{error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("提交同步记录失败：{error}"))?;
+    Ok(())
 }
 
 /// 把只读扫描（快速预检 / 完整检查 / 随机抽查）勾选的差异写回数据库。
@@ -1227,6 +1304,12 @@ fn mtime_secs(metadata: &fs::Metadata) -> f64 {
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
+    sha256_file_paced(path, false)
+}
+
+/// 计算 SHA-256；低速模式下每读完 1 MB 短暂让出磁盘，
+/// 给正在使用该盘的程序留出读写窗口。代价是峰值吞吐下降。
+fn sha256_file_paced(path: &Path, slow: bool) -> Result<String, String> {
     let file = File::open(path).map_err(|error| format!("{error}"))?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut hasher = Sha256::new();
@@ -1237,6 +1320,13 @@ fn sha256_file(path: &Path) -> Result<String, String> {
             break;
         }
         hasher.update(&buffer[..read]);
+        if slow {
+            // 按实际读取字节数限速（约 50 MB/s）：给正在使用磁盘的程序留出足够窗口。
+            let throttle_us = (read as u64).saturating_mul(20_000) / (1 << 20);
+            if throttle_us > 0 {
+                std::thread::sleep(Duration::from_micros(throttle_us));
+            }
+        }
     }
     Ok(format!("{:x}", hasher.finalize()))
 }
@@ -2125,6 +2215,7 @@ pub fn run_with_progress(
             &connection,
             &options.source,
             options.sample_percent.max(1),
+            options.slow,
             log,
             progress,
         );
@@ -2393,7 +2484,7 @@ pub fn run_with_progress(
                 // 新增
                 let mut digest: Option<String> = None;
                 if hashing {
-                    match sha256_file(&options.source.join(rel)) {
+                    match sha256_file_paced(&options.source.join(rel), options.slow) {
                         Ok(value) => {
                             summary.hashed += 1;
                             digest = Some(value);
@@ -2444,7 +2535,7 @@ pub fn run_with_progress(
                 summary.restored += 1;
                 let mut digest = row.sha256.clone();
                 if hashing {
-                    match sha256_file(&options.source.join(rel)) {
+                    match sha256_file_paced(&options.source.join(rel), options.slow) {
                         Ok(value) => {
                             summary.hashed += 1;
                             digest = Some(value);
@@ -2478,7 +2569,7 @@ pub fn run_with_progress(
             }
 
             if hashing {
-                let digest = match sha256_file(&options.source.join(rel)) {
+                let digest = match sha256_file_paced(&options.source.join(rel), options.slow) {
                     Ok(value) => {
                         summary.hashed += 1;
                         value
@@ -2712,6 +2803,7 @@ fn sample(
     connection: &Connection,
     root: &Path,
     percent: usize,
+    slow: bool,
     log: &mut impl FnMut(String, u8),
     progress: &mut impl FnMut(usize, usize),
 ) -> Result<Summary, String> {
@@ -2792,7 +2884,7 @@ fn sample(
         let (rel, expected, size) = &rows[position];
         let absolute = root.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
         summary.files += 1;
-        match sha256_file(&absolute) {
+        match sha256_file_paced(&absolute, slow) {
             Ok(digest) => {
                 summary.hashed += 1;
                 if &digest == expected {
@@ -2907,6 +2999,7 @@ mod tests {
                     mode: Mode::Quick,
                     recursive: false,
                     sample_percent: 0,
+                    slow: false,
                 },
                 quiet,
             )
@@ -2949,6 +3042,7 @@ mod tests {
                 mode: Mode::Full,
                 recursive: true,
                 sample_percent: 0,
+                slow: false,
             },
             quiet,
         )
@@ -2960,6 +3054,7 @@ mod tests {
                 mode: Mode::Full,
                 recursive: true,
                 sample_percent: 0,
+                slow: false,
             },
             quiet,
         )
@@ -3026,6 +3121,7 @@ mod tests {
                 mode: Mode::Precheck,
                 recursive: false,
                 sample_percent: 0,
+                slow: false,
             },
             log,
         )
@@ -3042,6 +3138,7 @@ mod tests {
                 mode: Mode::Verify,
                 recursive: false,
                 sample_percent: 0,
+                slow: false,
             },
             log,
         )
@@ -3067,6 +3164,7 @@ mod tests {
                 mode: Mode::Full,
                 recursive: true,
                 sample_percent: 10,
+                slow: false,
             },
             log,
         )
@@ -3083,6 +3181,7 @@ mod tests {
                 mode: Mode::Full,
                 recursive: true,
                 sample_percent: 10,
+                slow: false,
             },
             log,
         )
@@ -3099,6 +3198,7 @@ mod tests {
                 mode: Mode::Verify,
                 recursive: true,
                 sample_percent: 10,
+                slow: false,
             },
             log,
         )
@@ -3114,6 +3214,7 @@ mod tests {
                 mode: Mode::Precheck,
                 recursive: true,
                 sample_percent: 10,
+                slow: false,
             },
             log,
         )
@@ -3135,6 +3236,7 @@ mod tests {
                 mode: Mode::Full,
                 recursive: false,
                 sample_percent: 10,
+                slow: false,
             },
             log,
         )
@@ -3147,6 +3249,7 @@ mod tests {
                 mode: Mode::Quick,
                 recursive: false,
                 sample_percent: 10,
+                slow: false,
             },
             log,
         )
@@ -3177,6 +3280,7 @@ mod tests {
                 mode: Mode::Full,
                 recursive: false,
                 sample_percent: 10,
+                slow: false,
             },
             log,
         )
@@ -3189,6 +3293,7 @@ mod tests {
                 mode: Mode::Sample,
                 recursive: false,
                 sample_percent: 100,
+                slow: false,
             },
             log,
         )
@@ -3214,6 +3319,7 @@ mod tests {
                     mode: Mode::Full,
                     recursive: false,
                     sample_percent: 0,
+                    slow: false,
                 },
                 log,
             )
@@ -3241,6 +3347,49 @@ mod tests {
     }
 
     #[test]
+    fn mirror_compare_marks_equal_mtime_different_content_ambiguous() {
+        let left = temp_dir("mirror-ambiguous-left");
+        let right = temp_dir("mirror-ambiguous-right");
+        fs::write(left.join("same.txt"), b"aaaa").unwrap();
+        fs::write(right.join("same.txt"), b"bbbb").unwrap();
+        let stamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for path in [left.join("same.txt"), right.join("same.txt")] {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(stamp))
+                .unwrap();
+        }
+        let log = &mut |_: String, _: u8| {};
+        for dir in [&left, &right] {
+            run(
+                Options {
+                    source: dir.to_path_buf(),
+                    db: dir.join("filehash.db"),
+                    mode: Mode::Full,
+                    recursive: false,
+                    sample_percent: 0,
+                    slow: false,
+                },
+                log,
+            )
+            .unwrap();
+        }
+        let summary =
+            compare_dbs(&left.join("filehash.db"), &right.join("filehash.db"), true).unwrap();
+        assert_eq!(summary.ambiguous, 1);
+        assert_eq!(summary.different, 0);
+        assert_eq!(summary.update_left, 0);
+        assert_eq!(summary.update_right, 0);
+        let row = summary
+            .rows
+            .iter()
+            .find(|row| row.left_rel == "same.txt")
+            .unwrap();
+        assert_eq!(row.kind, MirrorKind::Ambiguous);
+        let _ = fs::remove_dir_all(left);
+        let _ = fs::remove_dir_all(right);
+    }
+
+    #[test]
     fn scan_reports_progress_to_last_file() {
         let dir = temp_dir("scan-progress");
         fs::create_dir_all(&dir).unwrap();
@@ -3256,6 +3405,7 @@ mod tests {
                 mode: Mode::Full,
                 recursive: false,
                 sample_percent: 0,
+                slow: false,
             },
             &mut |_: String, _: u8| {},
             &mut |done: usize, total: usize| updates.push((done, total)),
@@ -3314,6 +3464,7 @@ mod tests {
                 mode: Mode::Full,
                 recursive: false,
                 sample_percent: 0,
+                slow: false,
             },
             quiet,
         )
@@ -3369,6 +3520,7 @@ mod tests {
                 mode: Mode::Full,
                 recursive: true,
                 sample_percent: 0,
+                slow: false,
             },
             quiet,
         )
@@ -3405,6 +3557,7 @@ mod tests {
                 mode: Mode::Full,
                 recursive: false,
                 sample_percent: 0,
+                slow: false,
             },
             quiet,
         )

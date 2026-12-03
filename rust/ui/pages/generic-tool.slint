@@ -429,11 +429,12 @@ export component GenericToolPage inherits Rectangle {
             }
 
             if root.show-progress : HorizontalLayout {
-                height: 24px;
+                height: 28px;
                 spacing: 10px;
 
                 Text {
                     width: Theme.label-column;
+                    height: 28px;
                     text: "进度：";
                     font-size: 15.5px;
                     color: Theme.text-2;
@@ -442,20 +443,30 @@ export component GenericToolPage inherits Rectangle {
 
                 Rectangle {
                     horizontal-stretch: 1;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: Theme.line-soft;
+                    height: 28px;
+                    background: transparent;
 
-                    Rectangle {
-                        width: parent.width * root.progress / 100;
-                        height: parent.height;
-                        border-radius: 4px;
-                        background: Theme.accent;
+                    track := Rectangle {
+                        y: (parent.height - 10px) / 2;
+                        width: parent.width;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: Theme.line-soft;
+                        clip: true;
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width * root.progress / 100;
+                            height: parent.height;
+                            border-radius: 5px;
+                            background: Theme.accent;
+                        }
                     }
                 }
 
                 Text {
-                    width: 90px;
+                    width: 140px;
+                    height: 28px;
                     text: root.progress-text;
                     font-size: 14px;
                     color: Theme.muted;

@@ -104,12 +104,14 @@ export struct HashRoot {
     db-missing: bool,
 }
 
-// ⑳ 镜像比对：左右对齐的一行
+// ⑳ 镜像比对：左右对齐的一行（目录行 + 文件行混排）
 export struct HashMirrorRow {
-    /// 0=内容不同 1=左侧有更新 2=右侧有更新 3=只在左边 4=只在右边 5=内容一致
+    /// 0=内容不同 1=左侧有更新 2=右侧有更新 3=只在左边 4=只在右边 5=内容一致 6=目录
     kind: int,
     left-rel: string,
     right-rel: string,
+    left-name: string,
+    right-name: string,
     left-size: string,
     right-size: string,
     left-time: string,
@@ -118,6 +120,16 @@ export struct HashMirrorRow {
     right-sha: string,
     has-left: bool,
     has-right: bool,
+    /// 目录行标记；文件行为 false
+    is-dir: bool,
+    /// 树缩进层级，根下第一层为 0
+    depth: int,
+    /// 目录是否展开；文件行忽略
+    expanded: bool,
+    /// 目录稳定键（用于折叠），文件行为空
+    dir-key: string,
+    /// 单选中状态；目录行始终为 false
+    selected: bool,
 }
 
 // ⑳ 扫描记录：存在各扫描目录 filehash.db 里的 scan_history

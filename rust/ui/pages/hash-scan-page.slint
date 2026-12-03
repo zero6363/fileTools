@@ -8,7 +8,6 @@ import { Checkbox } from "../components/checkbox.slint";
 import { SelectionMarquee, MarqueeAutoScroll } from "../components/selection-marquee.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
 import { LogPanel } from "../components/log-panel.slint";
-import { HashCompareDialog } from "../components/hash-compare-dialog.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 
 // 表头列宽拖拽手柄：6px 宽，拖动改变目标列宽。
@@ -53,10 +52,11 @@ component ColumnResizer inherits Rectangle {
 // 状态行里的搜索框：输入框 + 右侧放大镜，Enter 与点击图标等价。
 component HashSearchBox inherits Rectangle {
     in-out property <string> text: "";
-    in property <string> placeholder: "搜索路径 / SHA256…";
+    in property <string> placeholder: "路径/SHA";
     /// 当前目录可以边输边搜；跨库检索数据量大，只在回车 / 点搜索时触发。
     in property <bool> live-search: true;
     callback search();
+    callback reset();
 
     height: 32px;
     border-radius: Theme.radius-control;
@@ -68,10 +68,10 @@ component HashSearchBox inherits Rectangle {
     Text {
         visible: root.text == "";
         x: 10px;
-        width: parent.width - 42px;
+        width: parent.width - 64px;
         height: parent.height;
         text: root.placeholder;
-        font-size: 15.5px;
+        font-size: 14.5px;
         color: Theme.faint;
         vertical-alignment: center;
         overflow: elide;
@@ -79,10 +79,10 @@ component HashSearchBox inherits Rectangle {
 
     input := TextInput {
         x: 10px;
-        width: parent.width - 42px;
+        width: parent.width - 64px;
         height: parent.height;
         text <=> root.text;
-        font-size: 15.5px;
+        font-size: 14.5px;
         color: Theme.ink;
         vertical-alignment: center;
         edited => {
@@ -104,8 +104,30 @@ component HashSearchBox inherits Rectangle {
         triggered => { root.search(); }
     }
 
+    // 重置：清空搜索词、搜索方式和筛选，回到当前目录的完整列表。
     Path {
-        x: parent.width - 25px;
+        x: parent.width - 52px;
+        y: 9px;
+        width: 14px;
+        height: 14px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 13 3 A 6 6 0 1 0 14 9 M 13 0 L 13 3 L 10 3";
+        stroke: root.text == "" ? Theme.faint : Theme.muted;
+        stroke-width: 1.5px;
+        fill: transparent;
+    }
+
+    TouchArea {
+        x: parent.width - 58px;
+        width: 24px;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.reset(); }
+    }
+
+    Path {
+        x: parent.width - 24px;
         y: 9px;
         width: 14px;
         height: 14px;
@@ -315,6 +337,8 @@ export component HashScanPage inherits Rectangle {
     in-out property <string> range-text: "共 0 条";
     in-out property <string> db-info: "尚无数据库";
     in-out property <string> scan-summary: "";
+    in-out property <bool> fill-hash-mode: false;
+    in-out property <bool> slow-scan: true;
     in-out property <int> progress: 0;
     in-out property <string> progress-text: "0%";
     in-out property <bool> running: false;
@@ -364,6 +388,7 @@ export component HashScanPage inherits Rectangle {
     callback merge-db();
     callback parent-db();
     callback search();
+    callback search-reset();
     callback search-kind-set(int);
     callback search-scope-set(int);
     callback include-missing-changed(bool);
@@ -389,6 +414,7 @@ export component HashScanPage inherits Rectangle {
     callback mirror-close();
     callback mirror-set-mode(int);
     callback mirror-set-filter(int);
+    callback mirror-toggle-dir(string);
     callback mirror-swap();
     callback mirror-export();
     callback dup-close();
@@ -413,12 +439,13 @@ export component HashScanPage inherits Rectangle {
     property <length> col-root: 108px;
     property <length> col-path: 200px;
     property <length> col-size: 54px;
-    property <length> col-mtime: 146px;
-    property <length> col-last: 72px;
+    property <length> col-mtime: 224px;
+    property <length> col-last: 224px;
     property <length> col-sha: 80px;
     property <length> col-status: 170px;
-    property <length> table-width: header-row.preferred-width;
-    property <length> table-view-width: table-flick.width;
+    // 表格至少铺满可视宽度；用卡片宽度而不是 Flickable 宽度，避免 table-width 与自己形成绑定环。
+    property <length> table-width: Math.max(header-row.preferred-width, root.table-view-width);
+    property <length> table-view-width: table-card.width - 2px;
     property <length> table-max-offset: Math.max(0px, root.table-width - root.table-view-width);
     property <length> table-offset: 0px;
     // 列宽缩回 / 切换跨库列后，把旧的横向偏移夹回合法范围，避免表头跑出视口。
@@ -489,8 +516,8 @@ export component HashScanPage inherits Rectangle {
 
             PageHeader {
                 width: parent.width;
-                title: "21 硬盘哈希扫描";
-                description: "递归扫描目录，建立 SHA-256 索引；只读模式不改库。";
+                title: "20 硬盘哈希扫描";
+                description: "递归扫描目录，建立 SHA-256 索引；默认低速读写，保护正在使用的磁盘。";
             }
 
             Rectangle {
@@ -533,7 +560,7 @@ export component HashScanPage inherits Rectangle {
 
             source-box := Rectangle {
                 horizontal-stretch: 1;
-                min-width: 220px;
+                min-width: 180px;
                 height: 32px;
                 opacity: root.running ? 0.55 : 1.0;
                 property <bool> drop-registered: false;
@@ -558,7 +585,7 @@ export component HashScanPage inherits Rectangle {
                     height: parent.height;
                     text <=> root.source-text;
                     options: root.root-options;
-                    placeholder: "选择或输入扫描目录";
+                    placeholder: "选择或输入目录";
                     edited => { root.source-edited(); }
                 }
             }
@@ -582,8 +609,14 @@ export component HashScanPage inherits Rectangle {
                 clicked => { root.open-manage(); }
             }
 
+            Checkbox {
+                height: 32px;
+                label: "低速扫描";
+                checked <=> root.slow-scan;
+            }
+
             mode-btn := Rectangle {
-                width: 132px;
+                width: 120px;
                 height: 32px;
                 border-radius: Theme.radius-control;
                 border-width: 0px;
@@ -591,11 +624,11 @@ export component HashScanPage inherits Rectangle {
                 opacity: root.running ? 0.45 : 1.0;
 
                 Text {
-                    x: 12px;
-                    width: 76px;
+                    x: 10px;
+                    width: 68px;
                     height: parent.height;
                     text: root.mode-short-label;
-                    font-size: 15.5px;
+                    font-size: 15px;
                     font-weight: 600;
                     color: root.build-mode ? Theme.warning : Theme.accent-ink;
                     horizontal-alignment: right;
@@ -603,7 +636,7 @@ export component HashScanPage inherits Rectangle {
                     overflow: elide;
                 }
                 Path {
-                    x: 94px;
+                    x: 86px;
                     y: 13px;
                     width: 11px;
                     height: 6px;
@@ -628,7 +661,7 @@ export component HashScanPage inherits Rectangle {
             }
 
             AppButton {
-                width: 96px;
+                width: 88px;
                 label: root.running ? "停止" : (root.build-mode ? "开始建档" : "开始扫描");
                 kind: root.running ? ButtonKind.danger : ButtonKind.primary;
                 clicked => {
@@ -662,13 +695,18 @@ export component HashScanPage inherits Rectangle {
                     visible: false;
                 }
                 Text {
-                    text: root.build-mode ? "正在建档" : "正在扫描";
+                    text: root.fill-hash-mode
+                        ? "补全哈希"
+                        : (root.build-mode ? "正在建档" : "正在扫描");
                     font-size: 14.5px;
                     font-weight: 600;
-                    color: root.build-mode ? Theme.warning : Theme.accent-ink;
+                    color: root.fill-hash-mode
+                        ? Theme.accent-ink
+                        : (root.build-mode ? Theme.warning : Theme.accent-ink);
                     vertical-alignment: center;
                 }
                 Text {
+                    visible: !root.fill-hash-mode;
                     text: root.mode-short-label;
                     font-size: 14.5px;
                     color: Theme.muted;
@@ -717,93 +755,86 @@ export component HashScanPage inherits Rectangle {
             }
         }
 
-        // 库操作一行，搜索一行：避免四个库操作和搜索/范围下拉挤在一行。
-        VerticalLayout {
-            height: 68px;
-            spacing: 0;
+        // 库操作与搜索合并为一行：压缩纵向占用，搜索框自适应剩余宽度。
+        HorizontalLayout {
+            height: 32px;
+            spacing: 3px;
 
-            HorizontalLayout {
-                height: 34px;
-                spacing: 2px;
+            AppButton { height: 32px; label: "查看结果"; compact: true; kind: ButtonKind.link; font-size: 13px; enabled: !root.running; clicked => { root.view(); } }
+            AppButton { height: 32px; label: "补全哈希"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running; clicked => { root.fill-hash(); } }
+            AppButton { height: 32px; label: "合并数据库"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running; clicked => { root.merge-db(); } }
+            AppButton { height: 32px; label: "用上级库"; compact: true; kind: ButtonKind.ghost; font-size: 13px; enabled: !root.running; clicked => { root.parent-db(); } }
 
-                AppButton { label: "查看结果"; compact: true; kind: ButtonKind.link; font-size: 14px; enabled: !root.running; clicked => { root.view(); } }
-                AppButton { label: "补全哈希"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: !root.running; clicked => { root.fill-hash(); } }
-                AppButton { label: "合并数据库"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: !root.running; clicked => { root.merge-db(); } }
-                AppButton { label: "用上级库"; compact: true; kind: ButtonKind.ghost; font-size: 14px; enabled: !root.running; clicked => { root.parent-db(); } }
-                Rectangle { horizontal-stretch: 1; background: transparent; }
+            HashSearchBox {
+                horizontal-stretch: 1;
+                min-width: 100px;
+                live-search: root.search-scope-index == 0;
+                text <=> root.search-text;
+                search => { root.search(); }
+                reset => { root.search-reset(); }
             }
 
-            HorizontalLayout {
-                height: 34px;
-                spacing: 8px;
+            SelectField {
+                width: 96px;
+                height: 32px;
+                options: ["按路径", "按 SHA256"];
+                current-index <=> root.search-kind-index;
+                selection-changed(index) => { root.search-kind-set(index); }
+            }
 
-                HashSearchBox {
-                    horizontal-stretch: 1;
-                    min-width: 200px;
-                    live-search: root.search-scope-index == 0;
-                    text <=> root.search-text;
-                    search => { root.search(); }
-                }
+            SelectField {
+                width: 118px;
+                height: 32px;
+                options: ["当前目录", "所有管理目录"];
+                current-index <=> root.search-scope-index;
+                selection-changed(index) => { root.search-scope-set(index); }
+            }
 
-                SelectField {
-                    width: 104px;
-                    options: ["按路径", "按 SHA256"];
-                    current-index <=> root.search-kind-index;
-                    selection-changed(index) => { root.search-kind-set(index); }
-                }
+            // 库内抽查时，抽检比例只在这一模式占位。
+            if root.mode-index == 4 : Rectangle {
+                width: 138px;
+                height: 32px;
+                background: transparent;
 
-                SelectField {
-                    width: 156px;
-                    options: ["当前目录", "所有管理目录"];
-                    current-index <=> root.search-scope-index;
-                    selection-changed(index) => { root.search-scope-set(index); }
-                }
+                HorizontalLayout {
+                    spacing: 5px;
 
-                // 库内抽查时，抽检比例只在这一模式占位。
-                if root.mode-index == 4 : Rectangle {
-                    width: 148px;
-                    height: 34px;
-                    background: transparent;
-
-                    HorizontalLayout {
-                        spacing: 5px;
-
-                        Text {
-                            text: "抽检";
-                            font-size: 14.5px;
-                            color: Theme.muted;
-                            vertical-alignment: center;
-                        }
-                        NumberField {
-                            width: 76px;
-                            height: 30px;
-                            value <=> root.sample-percent;
-                            minimum: 1;
-                            maximum: 100;
-                            step: 5;
-                            enabled: !root.running;
-                        }
-                        Text {
-                            text: "%";
-                            font-size: 14.5px;
-                            color: Theme.muted;
-                            vertical-alignment: center;
-                        }
+                    Text {
+                        text: "抽检";
+                        font-size: 14.5px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    NumberField {
+                        width: 70px;
+                        height: 30px;
+                        value <=> root.sample-percent;
+                        minimum: 1;
+                        maximum: 100;
+                        step: 5;
+                        enabled: !root.running;
+                    }
+                    Text {
+                        text: "%";
+                        font-size: 14.5px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
                     }
                 }
+            }
 
-                Checkbox {
-                    label: "含缺失";
-                    checked <=> root.include-missing;
-                    toggled(value) => { root.include-missing-changed(value); }
-                }
+            Checkbox {
+                height: 32px;
+                label: "含缺失";
+                checked <=> root.include-missing;
+                toggled(value) => { root.include-missing-changed(value); }
             }
         }
 
         // 结果卡：筛选 / 选择上下文条 + 表头 + 行区 + 分页，共用一张外框。
         // 高度按“日志收起”时的可用空间固定，日志展开时由页面滚动承接，不挤压表格。
         table-card := Rectangle {
-            height: Math.max(360px, root.height - 336px);
+            height: Math.max(360px, root.height - 308px);
             border-radius: Theme.radius-panel;
             border-width: 1px;
             border-color: Theme.line-soft;
@@ -902,7 +933,7 @@ export component HashScanPage inherits Rectangle {
 
                     header-row := HorizontalLayout {
                         padding-left: 9px;
-                        padding-right: 10px;
+                        padding-right: 0px;
                         spacing: 0px;
 
                         Text { horizontal-stretch: 0; width: root.col-check; text: "选"; font-size: 14px; font-weight: 600; color: Theme.text-3; horizontal-alignment: center; vertical-alignment: center; }
@@ -918,15 +949,24 @@ export component HashScanPage inherits Rectangle {
                         ColumnResizer { target <=> root.col-size; minimum: 44px; }
 
                         Text { horizontal-stretch: 0; width: root.col-mtime; text: "修改时间"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        ColumnResizer { target <=> root.col-mtime; minimum: 100px; }
+                        ColumnResizer { target <=> root.col-mtime; minimum: 190px; }
 
                         if !root.multi-view : Text { horizontal-stretch: 0; width: root.col-last; text: "上次校验"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
-                        if !root.multi-view : ColumnResizer { target <=> root.col-last; minimum: 56px; }
+                        if !root.multi-view : ColumnResizer { target <=> root.col-last; minimum: 190px; }
 
                         Text { horizontal-stretch: 0; width: root.col-sha; text: "SHA256"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
                         ColumnResizer { target <=> root.col-sha; minimum: 56px; }
 
-                        Text { horizontal-stretch: 0; width: root.col-status; text: "状态"; font-size: 14px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: root.col-status;
+                            text: "状态";
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                        }
+                        ColumnResizer { target <=> root.col-status; minimum: 100px; }
                     }
                 }
                 Rectangle { height: 1px; background: Theme.line-soft; }
@@ -1051,7 +1091,7 @@ export component HashScanPage inherits Rectangle {
 
                             HorizontalLayout {
                                 padding-left: 9px;
-                                padding-right: 10px;
+                                padding-right: 0px;
                                 spacing: 0px;
 
                                 if root.rows-writable || root.selectable : Checkbox {
@@ -1117,7 +1157,8 @@ export component HashScanPage inherits Rectangle {
                                 Rectangle { width: 6px; background: transparent; }
 
                                 Rectangle {
-                                    width: root.col-status;
+                                    horizontal-stretch: 1;
+                                    min-width: root.col-status;
                                     height: parent.height;
                                     background: transparent;
 
@@ -1139,7 +1180,6 @@ export component HashScanPage inherits Rectangle {
                                         color: state-color;
                                         vertical-alignment: center;
                                         overflow: elide;
-                                        wrap: word-wrap;
                                     }
                                 }
                             }
@@ -1148,9 +1188,9 @@ export component HashScanPage inherits Rectangle {
                 }
                 }
 
-                // 横向导航条：内容宽于视口时出现，可拖 thumb 或点轨道。
+                // 横向导航条：始终保留固定高度，避免列宽变化让表体和导航条上下跳动。
                 Rectangle {
-                    height: root.table-max-offset > 0px ? 14px : 0px;
+                    height: 14px;
                     background: transparent;
 
                     track := Rectangle {
@@ -1160,6 +1200,7 @@ export component HashScanPage inherits Rectangle {
                         height: 6px;
                         border-radius: 3px;
                         background: Theme.line-soft;
+                        opacity: root.table-max-offset > 0px ? 1 : 0;
                     }
 
                     thumb := Rectangle {
@@ -1169,12 +1210,14 @@ export component HashScanPage inherits Rectangle {
                         height: 6px;
                         border-radius: 3px;
                         background: scroll-touch.has-hover || scroll-touch.pressed ? Theme.text-3 : Theme.muted;
+                        opacity: root.table-max-offset > 0px ? 1 : 0;
                     }
 
                     // 整条轨道都可点/拖：thumb 中心跟随鼠标，避免小 thumb 难抓。
                     scroll-touch := TouchArea {
                         width: parent.width;
                         height: parent.height;
+                        enabled: root.table-max-offset > 0px;
                         mouse-cursor: pointer;
                         pointer-event(event) => {
                             if (event.kind == PointerEventKind.down || event.kind == PointerEventKind.move) {
@@ -1300,18 +1343,8 @@ export component HashScanPage inherits Rectangle {
             }
         }
 
-        LogPanel {
-            height: root.log-expanded ? 170px : 48px;
-            lines: root.logs;
-            clear => { root.log-clear(); }
-            copy => { root.log-copy(); }
-            empty-text: "尚无日志。选择目录后点击「开始扫描」。";
-            collapsible: true;
-            expanded <=> root.log-expanded;
-        }
-
         Text {
-            height: 40px;
+            height: 38px;
             text: root.db-info == ""
                 ? root.status-note
                 : (root.status-note == ""
@@ -1321,6 +1354,16 @@ export component HashScanPage inherits Rectangle {
             color: Theme.faint;
             vertical-alignment: center;
             wrap: word-wrap;
+        }
+
+        LogPanel {
+            height: root.log-expanded ? 170px : 48px;
+            lines: root.logs;
+            clear => { root.log-clear(); }
+            copy => { root.log-copy(); }
+            empty-text: "尚无日志。选择目录后点击「开始扫描」。";
+            collapsible: true;
+            expanded <=> root.log-expanded;
         }
 
     }
@@ -1543,22 +1586,5 @@ export component HashScanPage inherits Rectangle {
                 }
             }
         }
-    }
-
-    HashCompareDialog {
-        open: root.mirror-open;
-        left-root: root.mirror-left;
-        right-root: root.mirror-right;
-        mode-index: root.mirror-mode;
-        filter-index: root.mirror-filter;
-        rows: root.mirror-rows;
-        summary-text: root.mirror-summary;
-        left-count: root.mirror-left-count;
-        right-count: root.mirror-right-count;
-        close => { root.mirror-close(); }
-        set-mode(mode) => { root.mirror-set-mode(mode); }
-        set-filter(filter) => { root.mirror-set-filter(filter); }
-        swap => { root.mirror-swap(); }
-        export-csv => { root.mirror-export(); }
     }
 }

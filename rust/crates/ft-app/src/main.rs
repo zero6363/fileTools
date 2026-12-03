@@ -99,6 +99,32 @@ struct MirrorCtx {
 }
 
 #[derive(Clone)]
+enum MirrorSyncScope {
+    All,
+    Row { left: String, right: String },
+    Folder(String),
+}
+
+#[derive(Clone)]
+struct MirrorSyncOp {
+    left_to_right: bool,
+    src_rel: String,
+    dst_rel: String,
+    sha: String,
+    size: Option<u64>,
+    mtime: Option<f64>,
+}
+
+#[derive(Clone)]
+struct MirrorSyncPlan {
+    context: MirrorCtx,
+    ops: Vec<MirrorSyncOp>,
+    skipped: usize,
+    mode_label: String,
+    scope_label: String,
+}
+
+#[derive(Clone)]
 struct DupViewFile {
     rel: String,
     full: String,
@@ -115,6 +141,12 @@ struct DupViewGroup {
 
 static HASH_MIRROR_CTX: Mutex<Option<MirrorCtx>> = Mutex::new(None);
 static HASH_MIRROR: Mutex<Option<hashscan::MirrorSummary>> = Mutex::new(None);
+/// 镜像比对树里被收起的目录键（小写相对路径）。
+static HASH_MIRROR_COLLAPSED: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// 镜像列表当前单选的文件键：`左相对路径|右相对路径`。
+static HASH_MIRROR_SELECTED: Mutex<Option<String>> = Mutex::new(None);
+static HASH_MIRROR_SYNCING: AtomicBool = AtomicBool::new(false);
 static HASH_DUP_GROUPS: Mutex<Vec<hashscan::DupGroup>> = Mutex::new(Vec::new());
 static HASH_DUP_PATHS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -217,6 +249,8 @@ enum PendingAction {
     HashParentScan(PathBuf),
     /// ㉑ 管理扫描目录：确认后只移除配置记录，不动硬盘文件
     HashRootRemove(Vec<String>),
+    /// ㉑ 镜像比对：确认后按计划复制文件并回写目标库
+    HashMirrorSync(Box<MirrorSyncPlan>),
 }
 
 static UI_HANDLE: OnceLock<Mutex<Option<slint::Weak<AppWindow>>>> = OnceLock::new();
@@ -412,7 +446,12 @@ fn preview_rename(weak: &slint::Weak<AppWindow>, plan_state: &Arc<Mutex<Option<r
                         .take(limit)
                         .map(|item| RenameRow {
                             old: rename::relative_display(&plan.root, &item.old).into(),
-                            new: rename::relative_display(&plan.root, &item.new).into(),
+                            new: item
+                                .new
+                                .file_name()
+                                .map(|name| name.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                                .into(),
                         })
                         .collect();
                     ui.set_rename_old_width(rename_rows_width(&rows, false));
@@ -903,45 +942,31 @@ fn hash_size_text_2(bytes: u64) -> String {
     }
 }
 
-fn hash_info_stats_text(db: &Path) -> String {
-    let info = hashscan::db_info(db);
-    format!(
-        "库内 {} 条 · 已算 {}/{} · 缺 {}",
-        info.records, info.hashed, info.records, info.missing
-    )
-}
-
-/// 当前数据库那一行摘要：库内容 + 登记状态 + 上层已有库的提示。
+/// 当前数据库那一行摘要：库内容 + 更新时间 + 扫描根目录。
 /// 必须与「开始扫描」实际使用的库一致，避免切了目录还以为在写原来的库。
-fn hash_info_text(db: &Path) -> String {
-    load_hash_roots();
-    let roots = HASH_ROOTS.lock().unwrap().clone();
-    let reg = registered_hash_root(db, &roots);
-    let mut tags = Vec::new();
+fn hash_info_text(db: &Path, root: Option<&Path>) -> String {
+    let root_text = root
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "—".into());
     if !db.is_file() {
-        tags.push("库不存在 · 建档时才新建".to_string());
-        let parent = db.parent().unwrap_or_else(|| Path::new(""));
-        if let Some((above, _)) = find_parent_hash_db_for_info(parent) {
-            tags.push(format!(
-                "上层已有 {} 的库，可用「用上级库」直接生成/合并",
-                above.display()
-            ));
+        return format!("尚无数据库 · 扫描根目录：{root_text}");
+    }
+    let info = hashscan::db_info(db);
+    let updated = if info.last_scan > 0.0 {
+        let relative = hash_relative_short(info.last_scan);
+        if relative == "刚刚" {
+            "刚刚更新".to_string()
+        } else {
+            format!("{relative}前更新")
         }
     } else {
-        tags.push(
-            reg.map(|_| "已登记".to_string())
-                .unwrap_or_else(|| "未登记 · 扫描后自动登记".to_string()),
-        );
-        if reg.map_or(false, |item| !item.enabled) {
-            tags.push("已禁用 · 跨库/合并跳过".to_string());
-        }
-    }
-    let state = tags.join("  ·  ");
-    if db.is_file() {
-        format!("{}  ·  {}", hash_info_stats_text(db), state)
-    } else {
-        state
-    }
+        "尚未扫描".to_string()
+    };
+    format!(
+        "库内 {} 条 · 未算 {} 条 · {} · 扫描根目录：{}",
+        info.records, info.unhashed, updated, root_text
+    )
 }
 
 fn hash_history_op_name(op: &str) -> String {
@@ -991,7 +1016,7 @@ fn hash_source_changed(ui: &AppWindow) {
     schedule_hash_info(&ui.as_weak());
     ui.set_tool_status(
         source
-            .map(|path| format!("扫描根目录：{}", path.display()))
+            .map(|_| "已选择扫描目录".to_string())
             .unwrap_or_else(|| "请填写有效的扫描根目录".to_string())
             .into(),
     );
@@ -1013,7 +1038,7 @@ fn schedule_hash_info(weak: &slint::Weak<AppWindow>) {
     );
     if !db.is_file() {
         // 没有库：只做路径检查，直接出文案。
-        let text = hash_info_text(&db);
+        let text = hash_info_text(&db, Some(&source));
         if generation == HASH_INFO_GEN.load(Ordering::SeqCst) {
             ui.set_hash_db_info(text.into());
         }
@@ -1021,8 +1046,9 @@ fn schedule_hash_info(weak: &slint::Weak<AppWindow>) {
     }
     ui.set_hash_db_info("库内统计读取中…".into());
     let weak = weak.clone();
+    let root = source.clone();
     std::thread::spawn(move || {
-        let text = hash_info_text(&db);
+        let text = hash_info_text(&db, Some(&root));
         let _ = slint::invoke_from_event_loop(move || {
             if generation != HASH_INFO_GEN.load(Ordering::SeqCst) {
                 return;
@@ -1047,8 +1073,16 @@ fn hash_row_model(row: &hashscan::DiffRow, selected: &HashSet<String>) -> HashRo
             .map(hash_size_text)
             .unwrap_or_else(|| "—".into())
             .into(),
-        mtime: hashscan::fmt_time(row.mtime).into(),
-        last: hashscan::fmt_time(row.last_hash_time).into(),
+        mtime: row
+            .mtime
+            .map(hash_relative_time)
+            .unwrap_or_else(|| "—".into())
+            .into(),
+        last: row
+            .last_hash_time
+            .map(hash_relative_time)
+            .unwrap_or_else(|| "—".into())
+            .into(),
         sha: row
             .sha256
             .as_deref()
@@ -1458,29 +1492,38 @@ fn refresh_hash_info(ui: &AppWindow) {
             db.to_string_lossy().to_string().into()
         },
     );
-    ui.set_hash_db_info(hash_info_text(&db).into());
+    ui.set_hash_db_info(
+        hash_info_text(&db, source.as_deref()).into(),
+    );
     ui.set_hash_root_config(hash_root_config_path().to_string_lossy().to_string().into());
 }
 
 /// 管理列表的行选择：Ctrl 加/减单选，Shift 以上次点击为锚点连选。
+/// Shift 只做并集，不取消已选中的其它行；Ctrl 与普通点击都会移动锚点。
 fn hash_select_root(index: usize, ctrl: bool, shift: bool) {
     let mut selection = HASH_ROOT_SELECTION.lock().unwrap();
     if shift {
         let anchor = HASH_ROOT_ANCHOR.load(Ordering::SeqCst);
         let start = if anchor >= 0 { anchor as usize } else { index };
         let (low, high) = (start.min(index), start.max(index));
-        *selection = (low..=high).collect();
+        for value in low..=high {
+            if !selection.contains(&value) {
+                selection.push(value);
+            }
+        }
     } else if ctrl {
         if let Some(position) = selection.iter().position(|value| *value == index) {
             selection.remove(position);
         } else {
             selection.push(index);
         }
+        HASH_ROOT_ANCHOR.store(index as i32, Ordering::SeqCst);
     } else {
         *selection = vec![index];
         HASH_ROOT_ANCHOR.store(index as i32, Ordering::SeqCst);
     }
     selection.sort_unstable();
+    selection.dedup();
 }
 
 /// 首列复选框：勾选 / 取消勾选即加入 / 移出选区（与 Python Treeview 一致）。
@@ -1539,6 +1582,7 @@ fn action_hash_root(ui: &AppWindow) -> Option<HashRootEntry> {
 fn hash_progress_reporter(
     weak: slint::Weak<AppWindow>,
     noun: &'static str,
+    all_files: Option<usize>,
 ) -> impl FnMut(usize, usize) {
     let mut last_percent = -1i32;
     let mut last_at = Instant::now();
@@ -1554,7 +1598,9 @@ fn hash_progress_reporter(
         }
         last_percent = percent;
         last_at = now;
-        let text = if total == 0 {
+        let text = if let Some(all) = all_files {
+            format!("未算 {}/{}", total.saturating_sub(done), all)
+        } else if total == 0 {
             format!("0 {noun}")
         } else {
             format!("{done}/{total} {noun}（{percent}%）")
@@ -1577,7 +1623,42 @@ fn hash_relative_time(last_scan: f64) -> String {
     hash_relative_time_at(last_scan, now)
 }
 
-fn hash_relative_time_at(last_scan: f64, now: f64) -> String {    if last_scan <= 0.0 {
+/// 底栏摘要用的短相对时间：只保留“3天前”，不附绝对时间。
+fn hash_relative_short(last_scan: f64) -> String {
+    if last_scan <= 0.0 {
+        return "—".into();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let seconds = (now - last_scan).max(0.0) as u64;
+    if seconds < 60 {
+        return "刚刚".into();
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return format!("{minutes}分钟");
+    }
+    let hours = seconds / 3600;
+    if hours < 24 {
+        return format!("{hours}小时");
+    }
+    let days = seconds / 86400;
+    if days < 7 {
+        return format!("{days}天");
+    }
+    if days < 30 {
+        return format!("{}周", days / 7);
+    }
+    if days < 365 {
+        return format!("{}个月", days / 30);
+    }
+    format!("{}年", days / 365)
+}
+
+fn hash_relative_time_at(last_scan: f64, now: f64) -> String {
+    if last_scan <= 0.0 {
         return "—".into();
     }
     let stamp = hashscan::fmt_time(Some(last_scan));
@@ -1633,6 +1714,9 @@ fn refresh_hash_roots(ui: &AppWindow) {
     {
         let mut selection = HASH_ROOT_SELECTION.lock().unwrap();
         selection.retain(|index| *index < entries.len());
+    }
+    if HASH_ROOT_ANCHOR.load(Ordering::SeqCst) >= entries.len() as i32 {
+        HASH_ROOT_ANCHOR.store(-1, Ordering::SeqCst);
     }
     let selection = HASH_ROOT_SELECTION.lock().unwrap().clone();
     let current_selected = ui.get_hash_manage_selected();
@@ -1701,7 +1785,588 @@ fn mirror_row_matches(kind: hashscan::MirrorKind, filter: i32) -> bool {
         4 => kind == hashscan::MirrorKind::OnlyLeft,
         5 => kind == hashscan::MirrorKind::OnlyRight,
         6 => kind == hashscan::MirrorKind::Same,
+        7 => kind == hashscan::MirrorKind::Ambiguous,
         _ => true,
+    }
+}
+
+#[derive(Default, Clone)]
+struct MirrorDirNode {
+    key: String,
+    /// 保留原始大小写的相对路径；key 只用于折叠 / 去重。
+    rel: String,
+    name: String,
+    has_left: bool,
+    has_right: bool,
+    children: std::collections::BTreeMap<String, MirrorDirNode>,
+    files: Vec<HashMirrorRow>,
+}
+
+fn mirror_rel_parts(rel: &str) -> Vec<&str> {
+    rel.split(|ch| ch == '\\' || ch == '/')
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .collect()
+}
+
+fn mirror_base_name(rel: &str) -> String {
+    mirror_rel_parts(rel)
+        .last()
+        .copied()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// 镜像行某侧的完整路径：根目录 + 相对路径。只由 Rust 侧拼接，UI 不猜盘符。
+fn mirror_path_under(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.trim().is_empty() {
+        return None;
+    }
+    let mut path = root.to_path_buf();
+    for part in mirror_rel_parts(rel) {
+        path.push(part);
+    }
+    Some(path)
+}
+
+fn mirror_side_path(side: &str, rel: &str) -> Option<PathBuf> {
+    let context = HASH_MIRROR_CTX.lock().ok()?.clone()?;
+    let root = if side == "left" {
+        context.left_root
+    } else {
+        context.right_root
+    };
+    mirror_path_under(&root, rel)
+}
+
+fn open_mirror_side_folder(ui: &AppWindow, side: &str, rel: &str) {
+    let Some(path) = mirror_side_path(side, rel) else {
+        show_info("打开所在文件夹", "这一侧没有对应文件。");
+        return;
+    };
+    let mut folder = if path.is_dir() {
+        path
+    } else {
+        match path.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => {
+                show_info("打开所在文件夹", "无法确定文件所在目录。");
+                return;
+            }
+        }
+    };
+    // 数据库里可能还有已被删除的历史记录：向上找最近一个真实存在的目录，
+    // 这样右键仍然能打开扫描根目录，而不是“点了没反应”。
+    while !folder.is_dir() {
+        match folder.parent() {
+            Some(parent) => folder = parent.to_path_buf(),
+            None => {
+                show_info(
+                    "打开所在文件夹",
+                    &format!("文件夹不存在：{}", folder.display()),
+                );
+                return;
+            }
+        }
+    }
+    match open_folder_shell(&folder) {
+        Ok(()) => ui.set_tool_status(format!("已打开文件夹：{}", folder.display()).into()),
+        Err(error) => show_error(&format!("打开文件夹失败：{error}\n{}", folder.display())),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn open_folder_shell(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    // 直接走 ShellExecuteW，避免 explorer.exe 启动参数 / 工作目录差异导致“点了没反应”。
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> *mut std::ffi::c_void;
+    }
+    let operation: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW 返回 {}", result as isize))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_folder_shell(path: &Path) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn copy_mirror_side_path(ui: &AppWindow, side: &str, rel: &str) {
+    let Some(path) = mirror_side_path(side, rel) else {
+        show_info("复制文件路径", "这一侧没有对应文件。");
+        return;
+    };
+    let text = path.to_string_lossy().to_string();
+    match clipboard_win::set_clipboard_string(&text) {
+        Ok(()) => {
+            let label = if side == "left" { "左侧" } else { "右侧" };
+            ui.set_tool_status(format!("已复制{label}文件路径：{text}").into());
+        }
+        Err(error) => show_error(&format!("复制失败：{error}")),
+    }
+}
+
+fn mirror_normalized_rel(rel: &str) -> String {
+    rel.replace('/', "\\").trim_matches('\\').to_lowercase()
+}
+
+fn mirror_rel_is_under(rel: &str, folder: &str) -> bool {
+    let Some(rel) = (!rel.trim().is_empty()).then(|| mirror_normalized_rel(rel)) else {
+        return false;
+    };
+    rel == folder || rel.starts_with(&format!("{folder}\\"))
+}
+
+fn mirror_scope_matches(scope: &MirrorSyncScope, row: &hashscan::MirrorRow) -> bool {
+    match scope {
+        MirrorSyncScope::All => true,
+        MirrorSyncScope::Row { left, right } => {
+            row.left_rel.eq_ignore_ascii_case(left) && row.right_rel.eq_ignore_ascii_case(right)
+        }
+        MirrorSyncScope::Folder(folder) => {
+            let folder = mirror_normalized_rel(folder);
+            mirror_rel_is_under(&row.left_rel, &folder) || mirror_rel_is_under(&row.right_rel, &folder)
+        }
+    }
+}
+
+/// 返回 true 表示左 -> 右，false 表示右 -> 左；None 表示该行不参与自动同步。
+fn mirror_sync_direction(row: &hashscan::MirrorRow, mode: i32) -> Option<bool> {
+    let has_left = !row.left_rel.trim().is_empty();
+    let has_right = !row.right_rel.trim().is_empty();
+    match mode {
+        // 双向：只按修改时间判断；同名同时间但内容不同（无法比较）自动跳过。
+        0 => match row.kind {
+            hashscan::MirrorKind::UpdateLeft | hashscan::MirrorKind::OnlyLeft if has_left => Some(true),
+            hashscan::MirrorKind::UpdateRight | hashscan::MirrorKind::OnlyRight if has_right => Some(false),
+            _ => None,
+        },
+        // 以左边为准：左边存在就覆盖右边；左边缺失时把右边补到左边，避免误删。
+        1 => {
+            if has_left {
+                Some(true)
+            } else if has_right {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        // 以右边为准：右边存在就覆盖左边；右边缺失时把左边补到右边。
+        2 => {
+            if has_right {
+                Some(false)
+            } else if has_left {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn build_mirror_sync_plan(mode: i32, scope: MirrorSyncScope) -> Result<MirrorSyncPlan, String> {
+    let summary = HASH_MIRROR
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "没有可用的镜像比对结果。".to_string())?;
+    let context = HASH_MIRROR_CTX
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "没有可用的镜像比对目录。".to_string())?;
+    let mode_label = match mode {
+        0 => "双向".to_string(),
+        1 => "以左边为准".to_string(),
+        2 => "以右边为准".to_string(),
+        _ => return Err("无效的同步方式。".to_string()),
+    };
+    let scope_label = match &scope {
+        MirrorSyncScope::All => "全部比对结果".to_string(),
+        MirrorSyncScope::Row { .. } => "当前文件".to_string(),
+        MirrorSyncScope::Folder(rel) => format!("目录 {}", mirror_base_name(rel)),
+    };
+    let mut ops = Vec::new();
+    let mut skipped = 0usize;
+    for row in &summary.rows {
+        if !mirror_scope_matches(&scope, row) {
+            continue;
+        }
+        if row.kind == hashscan::MirrorKind::Same {
+            skipped += 1;
+            continue;
+        }
+        let Some(left_to_right) = mirror_sync_direction(row, mode) else {
+            skipped += 1;
+            continue;
+        };
+        let (src_rel, dst_rel, sha, size, mtime) = if left_to_right {
+            let dst = if row.right_rel.trim().is_empty() {
+                row.left_rel.clone()
+            } else {
+                row.right_rel.clone()
+            };
+            (
+                row.left_rel.clone(),
+                dst,
+                row.left_sha.clone(),
+                row.left_size,
+                row.left_mtime,
+            )
+        } else {
+            let dst = if row.left_rel.trim().is_empty() {
+                row.right_rel.clone()
+            } else {
+                row.left_rel.clone()
+            };
+            (
+                row.right_rel.clone(),
+                dst,
+                row.right_sha.clone(),
+                row.right_size,
+                row.right_mtime,
+            )
+        };
+        if src_rel.trim().is_empty() {
+            skipped += 1;
+            continue;
+        }
+        ops.push(MirrorSyncOp {
+            left_to_right,
+            src_rel,
+            dst_rel,
+            sha,
+            size,
+            mtime,
+        });
+    }
+    Ok(MirrorSyncPlan {
+        context,
+        ops,
+        skipped,
+        mode_label,
+        scope_label,
+    })
+}
+
+fn copy_mirror_file(src: &Path, dst: &Path) -> Result<(), String> {
+    let metadata = fs::metadata(src).map_err(|error| format!("读取源文件失败：{error}"))?;
+    if !metadata.is_file() {
+        return Err("源路径不是文件。".to_string());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建目标目录失败：{error}"))?;
+    }
+    fs::copy(src, dst).map_err(|error| format!("复制失败：{error}"))?;
+    // 保留源文件修改时间，否则下一次镜像比对会误判为“目标侧更新”。
+    if let Ok(modified) = metadata.modified() {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(dst)
+            .map_err(|error| format!("打开目标文件失败：{error}"))?;
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .map_err(|error| format!("写入目标时间戳失败：{error}"))?;
+    }
+    Ok(())
+}
+
+fn execute_mirror_sync(weak: &slint::Weak<AppWindow>, plan: MirrorSyncPlan) {
+    if HASH_MIRROR_SYNCING.swap(true, Ordering::SeqCst) {
+        show_info("同步进行中", "上一次同步还没有结束，请稍候。");
+        return;
+    }
+    if let Some(ui) = weak.upgrade() {
+        ui.set_hash_mirror_syncing(true);
+    }
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let mut copied = 0usize;
+        let mut failed = 0usize;
+        let mut errors = Vec::new();
+        let mut left_records = Vec::new();
+        let mut right_records = Vec::new();
+        for op in &plan.ops {
+            let (src_root, dst_root) = if op.left_to_right {
+                (&plan.context.left_root, &plan.context.right_root)
+            } else {
+                (&plan.context.right_root, &plan.context.left_root)
+            };
+            let Some(src) = mirror_path_under(src_root, &op.src_rel) else {
+                failed += 1;
+                continue;
+            };
+            let Some(dst) = mirror_path_under(dst_root, &op.dst_rel) else {
+                failed += 1;
+                continue;
+            };
+            match copy_mirror_file(&src, &dst) {
+                Ok(()) => {
+                    copied += 1;
+                    let record = hashscan::SyncedRecord {
+                        rel_path: op.dst_rel.clone(),
+                        sha256: op.sha.clone(),
+                        size: op.size,
+                        mtime: op.mtime,
+                    };
+                    if op.left_to_right {
+                        right_records.push(record);
+                    } else {
+                        left_records.push(record);
+                    }
+                }
+                Err(error) => {
+                    failed += 1;
+                    if errors.len() < 5 {
+                        errors.push(format!("{}：{error}", op.src_rel));
+                    }
+                }
+            }
+        }
+        let mut db_errors = Vec::new();
+        if let Err(error) = hashscan::write_synced_records(&plan.context.left_db, &left_records) {
+            db_errors.push(format!("左库回写失败：{error}"));
+        }
+        if let Err(error) = hashscan::write_synced_records(&plan.context.right_db, &right_records) {
+            db_errors.push(format!("右库回写失败：{error}"));
+        }
+        let mut message = format!(
+            "同步方式：{}；范围：{}\n复制 {} 个文件，跳过 {} 条，失败 {} 条。",
+            plan.mode_label, plan.scope_label, copied, plan.skipped, failed
+        );
+        if !errors.is_empty() {
+            message.push_str("\n\n失败示例：\n");
+            message.push_str(&errors.join("\n"));
+        }
+        if !db_errors.is_empty() {
+            message.push_str("\n\n");
+            message.push_str(&db_errors.join("\n"));
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            HASH_MIRROR_SYNCING.store(false, Ordering::SeqCst);
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            ui.set_hash_mirror_syncing(false);
+            if let Err(error) = run_hash_mirror(&ui) {
+                message.push_str(&format!("\n\n刷新比对失败：{error}"));
+            }
+            ui.set_tool_status(
+                format!("镜像同步完成：复制 {copied} 个文件，失败 {failed} 条").into(),
+            );
+            show_info("同步完成", &message);
+        });
+    });
+}
+
+fn prepare_mirror_sync(_ui: &AppWindow, mode: i32, scope: MirrorSyncScope) {
+    if HASH_MIRROR_SYNCING.load(Ordering::SeqCst) {
+        show_info("同步进行中", "上一次同步还没有结束，请稍候。");
+        return;
+    }
+    let plan = match build_mirror_sync_plan(mode, scope) {
+        Ok(plan) => plan,
+        Err(error) => {
+            show_error(&error);
+            return;
+        }
+    };
+    if plan.ops.is_empty() {
+        show_info(
+            "无需同步",
+            &format!(
+                "{}：没有可自动同步的文件。\n双向同步会跳过「无法比较」的行；这类文件请右键选择以左边 / 右边为准。",
+                plan.scope_label
+            ),
+        );
+        return;
+    }
+    let message = format!(
+        "同步方式：{}（{}）\n将复制 {} 个文件，跳过 {} 条（内容一致或无法比较）。\n目标侧同名文件会被覆盖，源文件修改时间会保留。\n\n是否继续？",
+        plan.mode_label, plan.scope_label, plan.ops.len(), plan.skipped
+    );
+    request_confirm(&message, PendingAction::HashMirrorSync(Box::new(plan)));
+}
+
+fn hash_mirror_file_row(row: &hashscan::MirrorRow) -> HashMirrorRow {
+    HashMirrorRow {
+        kind: row.kind.code(),
+        left_rel: row.left_rel.clone().into(),
+        right_rel: row.right_rel.clone().into(),
+        left_name: mirror_base_name(&row.left_rel).into(),
+        right_name: mirror_base_name(&row.right_rel).into(),
+        left_size: row.left_size.map(hash_size_text).unwrap_or_default().into(),
+        right_size: row.right_size.map(hash_size_text).unwrap_or_default().into(),
+        left_time: hashscan::fmt_time(row.left_mtime).into(),
+        right_time: hashscan::fmt_time(row.right_mtime).into(),
+        left_sha: row.left_sha.clone().into(),
+        right_sha: row.right_sha.clone().into(),
+        has_left: !row.left_rel.is_empty(),
+        has_right: !row.right_rel.is_empty(),
+        is_dir: false,
+        depth: 0,
+        expanded: false,
+        dir_key: "".into(),
+        selected: false,
+    }
+}
+
+fn mirror_row_key(left: &str, right: &str) -> String {
+    format!("{left}|{right}")
+}
+
+/// 按「主路径」建目录树：左边有就用左路径，只在右边就用右路径。
+/// 目录行左右两侧共用同一套节点，某侧没有该目录时该侧显示空占位。
+fn build_mirror_tree(rows: &[HashMirrorRow]) -> MirrorDirNode {
+    let mut root = MirrorDirNode::default();
+    for row in rows {
+        let placement = if !row.left_rel.is_empty() {
+            row.left_rel.as_str()
+        } else {
+            row.right_rel.as_str()
+        };
+        let parts = mirror_rel_parts(placement);
+        if parts.is_empty() {
+            continue;
+        }
+        let mark_left = row.kind != 4; // 4 = 只在右边
+        let mark_right = row.kind != 3; // 3 = 只在左边
+        let mut node = &mut root;
+        let mut prefix = String::new();
+        for part in &parts[..parts.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('\\');
+            }
+            prefix.push_str(part);
+            let key = prefix.to_lowercase();
+            let child = node
+                .children
+                .entry(key.clone())
+                .or_insert_with(|| MirrorDirNode {
+                    key,
+                    rel: prefix.clone(),
+                    name: (*part).to_string(),
+                    ..Default::default()
+                });
+            child.has_left |= mark_left;
+            child.has_right |= mark_right;
+            node = child;
+        }
+        node.files.push(row.clone());
+    }
+    root
+}
+
+fn push_mirror_file(out: &mut Vec<HashMirrorRow>, row: &HashMirrorRow, depth: i32) {
+    let mut file = row.clone();
+    file.depth = depth;
+    file.is_dir = false;
+    file.expanded = false;
+    file.dir_key = "".into();
+    out.push(file);
+}
+
+fn mirror_file_sort_key(row: &HashMirrorRow) -> &str {
+    if row.has_left {
+        row.left_name.as_str()
+    } else {
+        row.right_name.as_str()
+    }
+}
+
+fn flatten_mirror_tree(
+    node: &MirrorDirNode,
+    depth: i32,
+    collapsed: &HashSet<String>,
+    out: &mut Vec<HashMirrorRow>,
+) {
+    // 同级目录按 Windows 资源管理器的自然顺序排列（9 在 10 前，大小写不敏感），
+    // 再把该层文件排在子目录之后，保持「目录在前、文件在后」的目录树阅读顺序。
+    let mut children: Vec<&MirrorDirNode> = node.children.values().collect();
+    children.sort_by(|a, b| {
+        fsops::natural_cmp(&a.name, &b.name).then_with(|| a.key.cmp(&b.key))
+    });
+    for child in children {
+        let expanded = !collapsed.contains(&child.key);
+        out.push(HashMirrorRow {
+            kind: 6,
+            left_rel: if child.has_left {
+                child.rel.clone().into()
+            } else {
+                "".into()
+            },
+            right_rel: if child.has_right {
+                child.rel.clone().into()
+            } else {
+                "".into()
+            },
+            left_name: if child.has_left {
+                child.name.clone().into()
+            } else {
+                "".into()
+            },
+            right_name: if child.has_right {
+                child.name.clone().into()
+            } else {
+                "".into()
+            },
+            left_size: "".into(),
+            right_size: "".into(),
+            left_time: "".into(),
+            right_time: "".into(),
+            left_sha: "".into(),
+            right_sha: "".into(),
+            has_left: child.has_left,
+            has_right: child.has_right,
+            is_dir: true,
+            depth,
+            expanded,
+            dir_key: child.key.clone().into(),
+            selected: false,
+        });
+        if expanded {
+            flatten_mirror_tree(child, depth + 1, collapsed, out);
+        }
+    }
+    let mut root_files = node.files.clone();
+    root_files.sort_by(|a, b| {
+        fsops::natural_cmp(mirror_file_sort_key(a), mirror_file_sort_key(b))
+            .then_with(|| fsops::natural_cmp(&a.left_rel, &b.left_rel))
+            .then_with(|| fsops::natural_cmp(&a.right_rel, &b.right_rel))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+    for file in &root_files {
+        push_mirror_file(out, file, depth);
     }
 }
 
@@ -1709,34 +2374,39 @@ fn refresh_hash_mirror(ui: &AppWindow) {
     let summary = HASH_MIRROR.lock().unwrap().clone().unwrap_or_default();
     let filter = ui.get_hash_mirror_filter();
     let context = HASH_MIRROR_CTX.lock().unwrap().clone();
+    let collapsed = HASH_MIRROR_COLLAPSED.lock().unwrap().clone();
+    let selected = HASH_MIRROR_SELECTED.lock().unwrap().clone();
     let mut shown = 0usize;
-    let rows: Vec<HashMirrorRow> = summary
+    let file_rows: Vec<HashMirrorRow> = summary
         .rows
         .iter()
         .filter(|row| mirror_row_matches(row.kind, filter))
         .take(3000)
         .map(|row| {
             shown += 1;
-            HashMirrorRow {
-                kind: row.kind.code(),
-                left_rel: row.left_rel.clone().into(),
-                right_rel: row.right_rel.clone().into(),
-                left_size: row.left_size.map(hash_size_text).unwrap_or_default().into(),
-                right_size: row.right_size.map(hash_size_text).unwrap_or_default().into(),
-                left_time: hashscan::fmt_time(row.left_mtime).into(),
-                right_time: hashscan::fmt_time(row.right_mtime).into(),
-                left_sha: row.left_sha.clone().into(),
-                right_sha: row.right_sha.clone().into(),
-                has_left: !row.left_rel.is_empty(),
-                has_right: !row.right_rel.is_empty(),
-            }
+            let mut ui_row = hash_mirror_file_row(row);
+            ui_row.selected = selected
+                .as_ref()
+                .is_some_and(|key| *key == mirror_row_key(&row.left_rel, &row.right_rel));
+            ui_row
         })
         .collect();
+    let tree = build_mirror_tree(&file_rows);
+    let mut rows = Vec::new();
+    flatten_mirror_tree(&tree, 0, &collapsed, &mut rows);
     ui.set_hash_mirror_rows(ModelRc::new(VecModel::from(rows)));
     let plain_diff = summary
         .different
         .saturating_sub(summary.update_left + summary.update_right);
     let total = summary.rows.len();
+    ui.set_hash_mirror_count_all(total as i32);
+    ui.set_hash_mirror_count_left_newer(summary.update_left as i32);
+    ui.set_hash_mirror_count_right_newer(summary.update_right as i32);
+    ui.set_hash_mirror_count_different(plain_diff as i32);
+    ui.set_hash_mirror_count_only_left(summary.left_only as i32);
+    ui.set_hash_mirror_count_only_right(summary.right_only as i32);
+    ui.set_hash_mirror_count_same(summary.same as i32);
+    ui.set_hash_mirror_count_ambiguous(summary.ambiguous as i32);
     let note = if shown < total && filter == 0 {
         format!("，仅渲染前 {shown} 条")
     } else {
@@ -1744,11 +2414,12 @@ fn refresh_hash_mirror(ui: &AppWindow) {
     };
     ui.set_hash_mirror_summary(
         format!(
-            "全部 {total}｜一致 {}｜左侧更新 {}｜右侧更新 {}｜内容不同 {}｜只在左边 {}｜只在右边 {}{note}",
+            "全部 {total}｜一致 {}｜左侧更新 {}｜右侧更新 {}｜内容不同 {}｜无法比较 {}｜只在左边 {}｜只在右边 {}{note}",
             summary.same,
             summary.update_left,
             summary.update_right,
             plain_diff,
+            summary.ambiguous,
             summary.left_only,
             summary.right_only
         )
@@ -1763,6 +2434,53 @@ fn refresh_hash_mirror(ui: &AppWindow) {
     }
 }
 
+fn toggle_hash_mirror_dir(ui: &AppWindow, key: String) {
+    if key.is_empty() {
+        return;
+    }
+    {
+        let mut collapsed = HASH_MIRROR_COLLAPSED.lock().unwrap();
+        if !collapsed.remove(&key) {
+            collapsed.insert(key);
+        }
+    }
+    refresh_hash_mirror(ui);
+}
+
+fn collect_mirror_dir_keys(node: &MirrorDirNode, keys: &mut HashSet<String>) {
+    for child in node.children.values() {
+        keys.insert(child.key.clone());
+        collect_mirror_dir_keys(child, keys);
+    }
+}
+
+/// 当前比对结果里的全部目录键（含顶层），用于“全部收起”。
+fn mirror_all_dir_keys() -> HashSet<String> {
+    let summary = HASH_MIRROR.lock().unwrap();
+    let Some(summary) = summary.as_ref() else {
+        return HashSet::new();
+    };
+    let rows: Vec<HashMirrorRow> = summary.rows.iter().map(hash_mirror_file_row).collect();
+    let tree = build_mirror_tree(&rows);
+    let mut keys = HashSet::new();
+    collect_mirror_dir_keys(&tree, &mut keys);
+    keys
+}
+
+fn expand_all_hash_mirror_dirs(ui: &AppWindow) {
+    HASH_MIRROR_COLLAPSED.lock().unwrap().clear();
+    refresh_hash_mirror(ui);
+}
+
+fn collapse_all_hash_mirror_dirs(ui: &AppWindow) {
+    let keys = mirror_all_dir_keys();
+    let mut collapsed = HASH_MIRROR_COLLAPSED.lock().unwrap();
+    collapsed.clear();
+    collapsed.extend(keys);
+    drop(collapsed);
+    refresh_hash_mirror(ui);
+}
+
 fn run_hash_mirror(ui: &AppWindow) -> Result<(), String> {
     let context = HASH_MIRROR_CTX
         .lock()
@@ -1775,6 +2493,8 @@ fn run_hash_mirror(ui: &AppWindow) -> Result<(), String> {
         hashscan::compare_dbs(&context.left_db, &context.right_db, true)?
     };
     *HASH_MIRROR.lock().unwrap() = Some(summary);
+    HASH_MIRROR_COLLAPSED.lock().unwrap().clear();
+    HASH_MIRROR_SELECTED.lock().unwrap().take();
     ui.set_hash_mirror_filter(0);
     refresh_hash_mirror(ui);
     Ok(())
@@ -1935,6 +2655,13 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
         mode,
         recursive: true,
         sample_percent: ui.get_tool_number().clamp(1, 100) as usize,
+        slow: ui.get_hash_slow_scan(),
+    };
+    let fill_stats = if fill_only {
+        let info = hashscan::db_info(&db);
+        (info.records, info.unhashed)
+    } else {
+        (0usize, 0usize)
     };
     let db_for_rows = db.clone();
     HASH_SELECTED.lock().unwrap().clear();
@@ -1952,6 +2679,12 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
     ui.set_tool_progress(0);
     ui.set_tool_progress_text("0%".into());
     ui.set_hash_scan_summary("".into());
+    ui.set_hash_fill_mode(fill_only);
+    if fill_only {
+        ui.set_tool_progress_text(
+            format!("未算 {}/{}", fill_stats.1, fill_stats.0).into(),
+        );
+    }
     ui.set_tool_status(format!("正在{}：{}", if fill_only { "补全哈希" } else { "扫描" }, source.display()).into());
 
     hashscan::clear_cancel();
@@ -1959,13 +2692,18 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
     std::thread::spawn(move || {
         let mut scan_log = ScanLog::new(worker.clone());
         let started = std::time::Instant::now();
-        let mut progress = hash_progress_reporter(worker.clone(), "文件");
+        let mut progress = hash_progress_reporter(
+            worker.clone(),
+            "文件",
+            if fill_only { Some(fill_stats.0) } else { None },
+        );
         let result = if fill_only {
             hashscan::fill_missing_with_progress(
                 &db,
                 &source,
                 &mut |message, level| scan_log.push(message, level),
                 &mut progress,
+                options.slow,
             )
         } else {
             hashscan::run_with_progress(
@@ -1977,20 +2715,33 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
         match result {
             Ok(mut summary) => {
                 let was_cancelled = summary.cancelled;
-                let text = if was_cancelled {
+                let check_mode = !fill_only
+                    && matches!(
+                        mode,
+                        hashscan::Mode::Precheck | hashscan::Mode::Verify | hashscan::Mode::Sample
+                    );
+                let build_mode = !fill_only
+                    && matches!(mode, hashscan::Mode::Quick | hashscan::Mode::Full);
+                let detail = if fill_only {
+                    format!("补全 {} 条", summary.filled)
+                } else if build_mode {
                     format!(
-                        "已停止：已扫描 {} / {} 个文件｜结果 {} 条｜失败 {}",
-                        summary.processed,
-                        summary.files,
-                        summary.rows.len(),
-                        summary.errors
+                        "新增 {} 条｜变更 {} 条｜缺失 {} 条｜恢复 {} 条",
+                        summary.new, summary.changed, summary.missing, summary.restored
                     )
                 } else {
                     format!(
-                        "完成：文件 {}｜失败 {}",
-                        summary.files,
-                        summary.errors
+                        "差异 {} 条",
+                        summary.new + summary.changed + summary.missing + summary.restored
                     )
+                };
+                let text = if was_cancelled {
+                    format!(
+                        "已停止：已处理 {} / {} 个文件｜{}｜失败 {} 条",
+                        summary.processed, summary.files, detail, summary.errors
+                    )
+                } else {
+                    format!("完成：{}｜失败 {} 条", detail, summary.errors)
                 };
                 scan_log.push(
                     format!("{text}；耗时 {:.2} 秒", started.elapsed().as_secs_f64()),
@@ -1999,13 +2750,6 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
                 // 列表只保留“数据库 vs 本地”的差异项；一致的文件不显示。
                 // 改库模式（快速建档/完整建档）已经把差异写进库，结果只供回看，
                 // 不能再勾选写回；只读检查（预检/完整检查/库内抽查）才可分批写回。
-                let check_mode = !fill_only
-                    && matches!(
-                        mode,
-                        hashscan::Mode::Precheck | hashscan::Mode::Verify | hashscan::Mode::Sample
-                    );
-                let build_mode = !fill_only
-                    && matches!(mode, hashscan::Mode::Quick | hashscan::Mode::Full);
                 let mut rows = summary.rows;
                 rows.retain(|row| row.kind != hashscan::DiffKind::Same);
                 if build_mode {
@@ -2059,7 +2803,14 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
                         ui.set_tool_status(text_for_ui.into());
                         if !was_cancelled {
                             ui.set_tool_progress(100);
-                            ui.set_tool_progress_text(format!("{total_rows} 条").into());
+                            ui.set_tool_progress_text(
+                                if fill_only {
+                                    format!("未算 0/{}", fill_stats.0)
+                                } else {
+                                    format!("{total_rows} 条")
+                                }
+                                .into(),
+                            );
                         }
                         ui.set_tool_running(false);
                         if !was_cancelled && ui.get_hash_done_sound() {
@@ -2210,7 +2961,7 @@ fn start_hash_check_selected(weak: &slint::Weak<AppWindow>) {
     let worker = weak.clone();
     std::thread::spawn(move || {
         let mut check_log = ScanLog::new(worker.clone());
-        let mut progress = hash_progress_reporter(worker.clone(), "条");
+        let mut progress = hash_progress_reporter(worker.clone(), "条", None);
         let started = std::time::Instant::now();
         let result = hashscan::check_selected(
             &db,
@@ -2720,7 +3471,7 @@ fn execute_hash_merge(weak: &slint::Weak<AppWindow>, plan: hashscan::MergePlan) 
         let mut log = move |message: String, level: u8| {
             push_tool_log(&logger, message, i32::from(level));
         };
-        let mut progress = hash_progress_reporter(worker.clone(), "条");
+        let mut progress = hash_progress_reporter(worker.clone(), "条", None);
         let result = hashscan::merge_dbs_with_progress(&plan, &mut log, &mut progress);
         let ui_worker = worker.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -4572,7 +5323,12 @@ fn item_rows(plan: &rename_tools::Plan, limit: usize) -> Vec<RenameRow> {
         .take(limit)
         .map(|change| RenameRow {
             old: change.old.to_string_lossy().to_string().into(),
-            new: change.new.to_string_lossy().to_string().into(),
+            new: change
+                .new
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default()
+                .into(),
         })
         .collect()
 }
@@ -9117,6 +9873,24 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    ui.on_hash_search_reset({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            ui.set_hash_search("".into());
+            ui.set_hash_search_kind(0);
+            ui.set_hash_search_scope(0);
+            ui.set_hash_include_missing(true);
+            ui.set_hash_filter(0);
+            HASH_MULTI_ACTIVE.store(false, Ordering::SeqCst);
+            HASH_MULTI_ROWS.lock().unwrap().clear();
+            ui.set_hash_multi_view(false);
+            ui.set_hash_page(1);
+            refresh_hash_rows(&ui);
+            ui.set_tool_status("已重置搜索与筛选。".into());
+        }
+    });
+
     ui.on_hash_search_kind_set({
         let weak = weak.clone();
         move |kind| {
@@ -9709,8 +10483,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let len = HASH_ROOTS.lock().unwrap().len();
             if checked {
                 *HASH_ROOT_SELECTION.lock().unwrap() = (0..len).collect();
+                HASH_ROOT_ANCHOR.store(0, Ordering::SeqCst);
             } else {
                 HASH_ROOT_SELECTION.lock().unwrap().clear();
+                HASH_ROOT_ANCHOR.store(-1, Ordering::SeqCst);
             }
             refresh_hash_roots(&ui);
         }
@@ -9880,6 +10656,33 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    ui.on_hash_mirror_toggle_dir({
+        let weak = weak.clone();
+        move |key| {
+            if let Some(ui) = weak.upgrade() {
+                toggle_hash_mirror_dir(&ui, key.to_string());
+            }
+        }
+    });
+
+    ui.on_hash_mirror_expand_all({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                expand_all_hash_mirror_dirs(&ui);
+            }
+        }
+    });
+
+    ui.on_hash_mirror_collapse_all({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                collapse_all_hash_mirror_dirs(&ui);
+            }
+        }
+    });
+
     ui.on_hash_mirror_set_mode({
         let weak = weak.clone();
         move |mode| {
@@ -9941,6 +10744,77 @@ fn main() -> Result<(), slint::PlatformError> {
                 Ok(count) => ui.set_tool_status(format!("已导出 {count} 条镜像比对记录：{}", path.display()).into()),
                 Err(error) => show_error(&error),
             }
+        }
+    });
+
+    ui.on_hash_mirror_open_left({
+        let weak = weak.clone();
+        move |rel| {
+            let Some(ui) = weak.upgrade() else { return; };
+            open_mirror_side_folder(&ui, "left", rel.as_str());
+        }
+    });
+
+    ui.on_hash_mirror_open_right({
+        let weak = weak.clone();
+        move |rel| {
+            let Some(ui) = weak.upgrade() else { return; };
+            open_mirror_side_folder(&ui, "right", rel.as_str());
+        }
+    });
+
+    ui.on_hash_mirror_copy_left({
+        let weak = weak.clone();
+        move |rel| {
+            let Some(ui) = weak.upgrade() else { return; };
+            copy_mirror_side_path(&ui, "left", rel.as_str());
+        }
+    });
+
+    ui.on_hash_mirror_copy_right({
+        let weak = weak.clone();
+        move |rel| {
+            let Some(ui) = weak.upgrade() else { return; };
+            copy_mirror_side_path(&ui, "right", rel.as_str());
+        }
+    });
+
+    ui.on_hash_mirror_select_row({
+        let weak = weak.clone();
+        move |left, right| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let key = mirror_row_key(left.as_str(), right.as_str());
+            *HASH_MIRROR_SELECTED.lock().unwrap() = Some(key);
+            refresh_hash_mirror(&ui);
+        }
+    });
+
+    ui.on_hash_mirror_sync_all({
+        let weak = weak.clone();
+        move |mode| {
+            let Some(ui) = weak.upgrade() else { return; };
+            prepare_mirror_sync(&ui, mode, MirrorSyncScope::All);
+        }
+    });
+
+    ui.on_hash_mirror_sync_row({
+        let weak = weak.clone();
+        move |mode, left, right, is_dir| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let scope = if is_dir {
+                let rel = if !left.trim().is_empty() {
+                    left.to_string()
+                } else {
+                    right.to_string()
+                };
+                MirrorSyncScope::Folder(rel)
+            } else {
+                MirrorSyncScope::Row {
+                    left: left.to_string(),
+                    right: right.to_string(),
+                }
+            };
+            prepare_mirror_sync(&ui, mode, scope);
         }
     });
 
@@ -10159,6 +11033,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         );
                     }
                 }
+                Some(PendingAction::HashMirrorSync(plan)) => execute_mirror_sync(&weak, *plan),
                 None => {}
             }
         }
@@ -10186,6 +11061,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 | Some(PendingAction::HashMergeScan(_))
                 | Some(PendingAction::HashParentScan(_))
                 | Some(PendingAction::HashRootRemove(_))
+                | Some(PendingAction::HashMirrorSync(_))
                 | None => {}
             }
         }
@@ -10209,6 +11085,22 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Ok(raw) = std::env::var("FT_TEST_PAGE") {
         if let Ok(page) = raw.trim().parse::<i32>() {
             ui.set_current_page(page);
+        }
+    }
+
+    // 调试构建：FT_MIRROR_AUTO=1 时用前两个扫描目录直接打开镜像比对，便于本地回归。
+    #[cfg(debug_assertions)]
+    if std::env::var_os("FT_MIRROR_AUTO").is_some() {
+        refresh_hash_roots(&ui);
+        let entries = HASH_ROOTS.lock().unwrap().clone();
+        if entries.len() >= 2 {
+            open_hash_mirror(
+                &ui,
+                entries[1].path.clone(),
+                entries[1].db.clone(),
+                entries[0].path.clone(),
+                entries[0].db.clone(),
+            );
         }
     }
 
@@ -10258,6 +11150,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         mode: hashscan::Mode::Full,
                         recursive: true,
                         sample_percent: 0,
+                        slow: true,
                     },
                     &mut log,
                 );
@@ -10367,8 +11260,75 @@ fn main() -> Result<(), slint::PlatformError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_item_paths, hash_relative_time_at, wrap_dialog_message};
+    use super::{
+        build_mirror_tree, filter_item_paths, flatten_mirror_tree, hash_mirror_file_row,
+        hash_relative_time_at, wrap_dialog_message,
+    };
+    use crate::hashscan::{MirrorKind, MirrorRow};
+    use std::collections::HashSet;
     use std::path::PathBuf;
+
+    #[test]
+    fn mirror_tree_uses_natural_directory_order_and_collapses() {
+        let row = |left: &str| {
+            hash_mirror_file_row(&MirrorRow {
+                kind: MirrorKind::Same,
+                left_rel: left.to_string(),
+                right_rel: left.to_string(),
+                left_sha: String::new(),
+                right_sha: String::new(),
+                left_size: None,
+                right_size: None,
+                left_mtime: None,
+                right_mtime: None,
+            })
+        };
+        let rows = vec![
+            row("dir10\\10.txt"),
+            row("dir2\\2.txt"),
+            row("dir2\\nested\\z.txt"),
+            row("root10.txt"),
+            row("root2.txt"),
+        ];
+        let tree = build_mirror_tree(&rows);
+        let mut out = Vec::new();
+        flatten_mirror_tree(&tree, 0, &HashSet::new(), &mut out);
+        let labels: Vec<(String, bool)> = out
+            .iter()
+            .map(|entry| (entry.left_name.to_string(), entry.is_dir))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("dir2".to_string(), true),
+                ("nested".to_string(), true),
+                ("z.txt".to_string(), false),
+                ("2.txt".to_string(), false),
+                ("dir10".to_string(), true),
+                ("10.txt".to_string(), false),
+                ("root2.txt".to_string(), false),
+                ("root10.txt".to_string(), false),
+            ]
+        );
+
+        let collapsed = HashSet::from(["dir2".to_string()]);
+        let mut out = Vec::new();
+        flatten_mirror_tree(&tree, 0, &collapsed, &mut out);
+        let labels: Vec<(String, bool, bool)> = out
+            .iter()
+            .map(|entry| (entry.left_name.to_string(), entry.is_dir, entry.expanded))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("dir2".to_string(), true, false),
+                ("dir10".to_string(), true, true),
+                ("10.txt".to_string(), false, false),
+                ("root2.txt".to_string(), false, false),
+                ("root10.txt".to_string(), false, false),
+            ]
+        );
+    }
 
     #[test]
     fn hash_last_scan_uses_relative_time_with_absolute_stamp() {

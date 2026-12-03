@@ -114,7 +114,7 @@ export component HashRootDialog inherits Rectangle {
 
             Text {
                 height: 40px;
-                text: "配置：\{root.config-path}　点最左列的勾选框 / Ctrl / Shift 多选：「检查重复」找重复文件，「检查不重复」比对两个目录的镜像差异；「禁用」的目录不参与「全部已管理目录」跨库检索";
+                text: "配置：\{root.config-path}　左击行体单选，Ctrl / Shift 连选；最左列复选框独立切换；右键打开菜单；双击打开所在文件夹。「检查重复」找重复文件，「检查不重复」比对两个目录的镜像差异；禁用的目录不参与跨库检索。";
                 font-size: 13px;
                 color: Theme.muted;
                 vertical-alignment: center;
@@ -167,15 +167,17 @@ export component HashRootDialog inherits Rectangle {
                             spacing: 0;
 
                             for row[index] in root.roots : Rectangle {
-                                height: 32px;
-                                background: row.checked ? Theme.accent-soft : (Math.mod(index, 2) == 0 ? Theme.white : Theme.surface-subtle);
+                                height: 36px;
+                                background: row.checked ? Theme.accent-soft
+                                    : (row-touch.has-hover ? Theme.hover
+                                    : (Math.mod(index, 2) == 0 ? Theme.white : Theme.surface-subtle));
 
                                 row-touch := TouchArea {
                                     width: parent.width;
                                     height: parent.height;
                                     double-clicked => {
                                         root.selected-index = index;
-                                        root.set-current();
+                                        root.open-folder();
                                     }
                                     pointer-event(event) => {
                                         if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
@@ -200,10 +202,20 @@ export component HashRootDialog inherits Rectangle {
 
                                     Checkbox {
                                         width: 24px;
+                                        height: parent.height;
+                                        center-box: true;
                                         checked: row.checked;
                                         toggled(value) => {
                                             root.selected-index = index;
                                             root.check-row(index, value);
+                                        }
+                                        secondary-clicked(x, y) => {
+                                            root.selected-index = index;
+                                            root.menu-index = index;
+                                            root.menu-x = x - root.absolute-position.x;
+                                            root.menu-y = y - root.absolute-position.y;
+                                            root.menu-open = true;
+                                            root.context-menu(index);
                                         }
                                     }
                                     Text { horizontal-stretch: 1; text: row.path; font-size: 13px; color: row.db-missing ? Theme.danger : Theme.text-2; vertical-alignment: center; overflow: elide; }

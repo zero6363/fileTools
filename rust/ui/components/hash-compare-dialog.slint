@@ -3,6 +3,109 @@ import { HashMirrorRow } from "../models.slint";
 import { AppButton, ButtonKind } from "./app-button.slint";
 import { ScrollView } from "std-widgets.slint";
 
+/// 镜像比对筛选：轻量胶囊，不再用整块 primary 按钮抢视觉焦点。
+component MirrorFilterChip inherits Rectangle {
+    in property <string> label: "";
+    in property <int> count: 0;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 28px;
+    width: label-text.preferred-width + count-text.preferred-width + 24px;
+    border-radius: Theme.radius-control;
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.line-soft;
+    background: root.active
+        ? Theme.accent-soft
+        : (touch.has-hover ? Theme.hover : transparent);
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 5px;
+
+        label-text := Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? Theme.accent-ink : Theme.text-2;
+            vertical-alignment: center;
+        }
+        count-text := Text {
+            text: "\{root.count}";
+            font-size: 11.5px;
+            color: root.active ? Theme.accent : Theme.faint;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// 同步方向：双向 / 以左边为准 / 以右边为准。
+component MirrorModeChip inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 26px;
+    width: label-text.preferred-width + 20px;
+    border-radius: 5px;
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.line-soft;
+    background: root.active
+        ? Theme.accent-soft
+        : (touch.has-hover ? Theme.hover : transparent);
+
+    label-text := Text {
+        text: root.label;
+        font-size: 12.5px;
+        font-weight: root.active ? 600 : 500;
+        color: root.active ? Theme.accent-ink : Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// 右键菜单项：统一 32px 行高、悬停底色和禁用态。
+component MirrorMenuItem inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 100%;
+    height: 32px;
+    background: touch.has-hover && root.enabled ? Theme.hover : transparent;
+
+    Text {
+        x: 8px;
+        text: root.label;
+        font-size: 13px;
+        color: root.enabled ? Theme.text-2 : Theme.faint;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 /// ⑳ 检查不重复（镜像比对）：左右库按相对路径或 SHA256 对齐，界面参考 Python 版。
 export component HashCompareDialog inherits Rectangle {
     in property <bool> open: false;
@@ -14,12 +117,39 @@ export component HashCompareDialog inherits Rectangle {
     in property <string> summary-text: "";
     in property <string> left-count: "";
     in property <string> right-count: "";
+    // 筛选按钮上的全量计数；随一次比对结果刷新，不随当前筛选变化。
+    in property <int> count-all: 0;
+    in property <int> count-left-newer: 0;
+    in property <int> count-right-newer: 0;
+    in property <int> count-different: 0;
+    in property <int> count-only-left: 0;
+    in property <int> count-only-right: 0;
+    in property <int> count-same: 0;
+    in property <int> count-ambiguous: 0;
+    /// 当前同步方向：0 双向，1 以左边为准，2 以右边为准。
+    in property <int> sync-mode: 0;
+    in property <bool> syncing: false;
 
     callback close();
     callback set-mode(int);
     callback set-filter(int);
+    callback set-sync-mode(int);
+    callback toggle-dir(string);
+    callback expand-all();
+    callback collapse-all();
     callback swap();
     callback export-csv();
+    /// 文件行单选：把左右相对路径交给 Rust 记录，再刷新 selected 状态。
+    callback select-row(string, string);
+    /// 一键同步当前全部可同步文件，参数为 0 双向 / 1 左为准 / 2 右为准。
+    callback sync-all(int);
+    /// 右键同步单行：mode、左相对路径、右相对路径、是否目录。
+    callback sync-row(int, string, string, bool);
+    /// 镜像列表右键菜单：按当前行左 / 右侧相对路径执行。
+    callback open-left(string);
+    callback open-right(string);
+    callback copy-left(string);
+    callback copy-right(string);
 
     visible: root.open;
     z: 200;
@@ -44,6 +174,16 @@ export component HashCompareDialog inherits Rectangle {
         drop-shadow-blur: 32px;
         drop-shadow-color: #00000044;
         drop-shadow-offset-y: 10px;
+
+        // 右键菜单状态放在 card 上，避免重复行里 root 解析成行元素。
+        property <bool> menu-open: false;
+        property <length> menu-x: 0px;
+        property <length> menu-y: 0px;
+        property <string> menu-left-rel: "";
+        property <string> menu-right-rel: "";
+        property <bool> menu-has-left: false;
+        property <bool> menu-has-right: false;
+        property <bool> menu-is-dir: false;
 
         VerticalLayout {
             padding-left: 16px;
@@ -190,35 +330,96 @@ export component HashCompareDialog inherits Rectangle {
                 }
             }
 
+            // 同步方向与一键同步：放在顶部，避免和底部浏览操作混在一起。
+            HorizontalLayout {
+                height: 28px;
+                spacing: 6px;
+                Text { text: "同步方式"; font-size: 13px; font-weight: 600; color: Theme.text-2; vertical-alignment: center; }
+                MirrorModeChip { label: "双向"; active: root.sync-mode == 0; clicked => { root.set-sync-mode(0); } }
+                MirrorModeChip { label: "以左边为准"; active: root.sync-mode == 1; clicked => { root.set-sync-mode(1); } }
+                MirrorModeChip { label: "以右边为准"; active: root.sync-mode == 2; clicked => { root.set-sync-mode(2); } }
+                Text {
+                    text: "双向：较新覆盖较旧；按边：指定侧覆盖另一侧";
+                    font-size: 10.5px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                AppButton {
+                    label: root.syncing
+                        ? "同步中…"
+                        : root.sync-mode == 0
+                        ? "一键同步（双向）"
+                        : root.sync-mode == 1
+                        ? "一键同步（以左边为准）"
+                        : "一键同步（以右边为准）";
+                    compact: true;
+                    kind: ButtonKind.primary;
+                    enabled: root.rows.length > 0 && !root.syncing;
+                    clicked => { root.sync-all(root.sync-mode); }
+                }
+            }
+
             // 表头
             Rectangle {
                 height: 30px;
                 background: Theme.surface-subtle;
                 border-radius: 4px;
+                Text {
+                    x: 4px;
+                    width: (parent.width - 48px) / 2;
+                    text: "左：文件树 / 大小 / 修改时间";
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    x: 4px + (parent.width - 48px) / 2 + 4px;
+                    width: 32px;
+                    text: "状态";
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    color: Theme.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                Text {
+                    x: 4px + (parent.width - 48px) / 2 + 40px;
+                    width: (parent.width - 48px) / 2;
+                    text: "右：文件树 / 大小 / 修改时间";
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            VerticalLayout {
+                height: 30px;
+                spacing: 0px;
+                Text {
+                    text: "同一路径的文件左右同行；空的一侧显示「—」，表示只存在于另一侧。点目录行可展开 / 收起。";
+                    font-size: 11.5px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
                 HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    spacing: 6px;
-                    Text {
-                        horizontal-stretch: 1;
-                        text: "左：相对路径 / 大小 / 修改时间";
-                        font-size: 12.5px;
-                        font-weight: 600;
-                        color: Theme.muted;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        width: 24px;
-                        text: "";
-                    }
-                    Text {
-                        horizontal-stretch: 1;
-                        text: "右：相对路径 / 大小 / 修改时间";
-                        font-size: 12.5px;
-                        font-weight: 600;
-                        color: Theme.muted;
-                        vertical-alignment: center;
-                    }
+                    height: 18px;
+                    spacing: 8px;
+                    Text { text: "状态："; font-size: 11.5px; color: Theme.faint; vertical-alignment: center; }
+                    Text { text: "＝ 一致"; font-size: 11.5px; color: Theme.faint; vertical-alignment: center; }
+                    Text { text: "≠ 不同"; font-size: 11.5px; color: Theme.danger; vertical-alignment: center; }
+                    Text { text: "> 左侧较新"; font-size: 11.5px; color: Theme.warning; vertical-alignment: center; }
+                    Text { text: "< 右侧较新"; font-size: 11.5px; color: Theme.warning; vertical-alignment: center; }
+                    Text { text: "→ 只在左边"; font-size: 11.5px; color: Theme.accent; vertical-alignment: center; }
+                    Text { text: "← 只在右边"; font-size: 11.5px; color: Theme.accent; vertical-alignment: center; }
+                    Text { text: "? 无法比较"; font-size: 11.5px; color: Theme.state-rehash; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
                 }
             }
 
@@ -241,87 +442,197 @@ export component HashCompareDialog inherits Rectangle {
 
                     list := VerticalLayout {
                         width: parent.width;
-                        spacing: 1px;
+                        spacing: 0px;
 
                         for row[index] in root.rows : Rectangle {
-                            height: 38px;
-                            background: row.kind == 5 ? Theme.white
-                                : (row.kind == 3 || row.kind == 4 ? #FFF8EC : #FFF3F2);
+                            height: row.is-dir ? 30px : 36px;
+                            // 清爽版：目录行整条浅灰带，文件行不画外框，只用 1px 分隔线。
+                            background: row.is-dir ? Theme.surface-subtle
+                                : (row.selected ? Theme.selected : transparent);
 
-                            HorizontalLayout {
-                                padding-left: 6px;
-                                padding-right: 6px;
-                                spacing: 6px;
-
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    height: 32px;
-                                    y: 3px;
-                                    border-radius: 4px;
-                                    background: row.has-left ? Theme.white : transparent;
-                                    border-width: row.has-left ? 1px : 0px;
-                                    border-color: Theme.line-soft;
-
-                                    VerticalLayout {
-                                        padding-left: 6px;
-                                        padding-right: 6px;
-                                        spacing: 0px;
-                                        Text {
-                                            text: row.has-left ? row.left-rel : "—";
-                                            font-size: 12.5px;
-                                            color: row.has-left ? Theme.text-2 : Theme.faint;
-                                            vertical-alignment: center;
-                                            overflow: elide;
+                            if row.is-dir : dir-touch := TouchArea {
+                                width: parent.width;
+                                height: parent.height;
+                                mouse-cursor: pointer;
+                                pointer-event(event) => {
+                                    if (event.kind == PointerEventKind.up) {
+                                        if (event.button == PointerEventButton.right) {
+                                            card.menu-left-rel = row.left-rel;
+                                            card.menu-right-rel = row.right-rel;
+                                            card.menu-has-left = row.has-left;
+                                            card.menu-has-right = row.has-right;
+                                            card.menu-is-dir = true;
+                                            card.menu-x = dir-touch.absolute-position.x + dir-touch.mouse-x - card.absolute-position.x;
+                                            card.menu-y = dir-touch.absolute-position.y + dir-touch.mouse-y - card.absolute-position.y;
+                                            card.menu-open = true;
+                                        } else {
+                                            card.menu-open = false;
+                                            root.toggle-dir(row.dir-key);
                                         }
+                                    }
+                                }
+                            }
+
+                            if !row.is-dir : row-touch := TouchArea {
+                                width: parent.width;
+                                height: parent.height;
+                                mouse-cursor: pointer;
+                                pointer-event(event) => {
+                                    if (event.kind == PointerEventKind.up) {
+                                        root.select-row(row.left-rel, row.right-rel);
+                                        if (event.button == PointerEventButton.right) {
+                                            card.menu-left-rel = row.left-rel;
+                                            card.menu-right-rel = row.right-rel;
+                                            card.menu-has-left = row.has-left;
+                                            card.menu-has-right = row.has-right;
+                                            card.menu-is-dir = false;
+                                            card.menu-x = row-touch.absolute-position.x + row-touch.mouse-x - card.absolute-position.x;
+                                            card.menu-y = row-touch.absolute-position.y + row-touch.mouse-y - card.absolute-position.y;
+                                            card.menu-open = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !row.is-dir : Rectangle {
+                                y: parent.height - 1px;
+                                width: parent.width;
+                                height: 1px;
+                                background: Theme.line-soft;
+                            }
+
+                            Rectangle {
+                                x: 4px;
+                                width: (parent.width - 48px) / 2;
+                                height: parent.height - 4px;
+                                    y: 2px;
+                                    border-radius: 4px;
+                                    background: transparent;
+                                    border-width: 0px;
+                                    clip: true;
+
+                                    HorizontalLayout {
+                                        /// 目录按层级缩进；文件统一贴栏左，保证所有文件名左对齐。
+                                        padding-left: 4px + (row.is-dir ? row.depth * 14px : 0px);
+                                        padding-right: 6px;
+                                        spacing: 4px;
+
                                         Text {
-                                            text: row.has-left ? row.left-size + " · " + row.left-time : "";
-                                            font-size: 10.5px;
-                                            color: Theme.faint;
+                                            width: 14px;
+                                            text: row.is-dir ? (row.expanded ? "▾" : "▸") : "";
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: Theme.muted;
+                                            horizontal-alignment: center;
                                             vertical-alignment: center;
-                                            overflow: elide;
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 0px;
+                                            Text {
+                                                vertical-stretch: row.is-dir ? 1 : 0;
+                                                horizontal-alignment: left;
+                                                text: row.has-left ? row.left-name : "—";
+                                                font-size: row.is-dir ? 13px : 12.5px;
+                                                font-weight: row.is-dir ? 600 : 400;
+                                                color: row.has-left
+                                                    ? (row.is-dir ? Theme.text-2
+                                                        : (row.kind == 0 ? Theme.danger
+                                                        : (row.kind == 1 || row.kind == 2 ? Theme.warning
+                                                        : (row.kind == 3 || row.kind == 4 ? Theme.accent
+                                                        : (row.kind == 7 ? Theme.state-rehash : Theme.text-2)))))
+                                                    : Theme.faint;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            if !row.is-dir : Text {
+                                                text: row.has-left ? row.left-size + " · " + row.left-time : "";
+                                                font-size: 10.5px;
+                                                color: Theme.faint;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
                                         }
                                     }
                                 }
 
                                 Text {
-                                    width: 24px;
-                                    text: !row.has-left ? "→" : (!row.has-right ? "←" : (row.kind == 5 ? "=" : "≠"));
-                                    font-size: 16px;
+                                    x: 4px + (parent.width - 48px) / 2 + 4px;
+                                    width: 32px;
+                                    height: parent.height;
+                                    text: row.is-dir ? ""
+                                        : (row.kind == 3 ? "→"
+                                        : (row.kind == 4 ? "←"
+                                        : (row.kind == 5 ? "＝"
+                                        : (row.kind == 7 ? "?"
+                                        : (row.kind == 1 ? ">"
+                                        : (row.kind == 2 ? "<" : "≠"))))));
+                                    font-size: row.is-dir ? 12px : 15px;
                                     font-weight: 700;
-                                    color: row.kind == 5 ? Theme.faint : Theme.danger;
+                                    color: row.is-dir || row.kind == 5
+                                        ? Theme.faint
+                                        : (row.kind == 0 ? Theme.danger
+                                        : (row.kind == 1 || row.kind == 2 ? Theme.warning
+                                        : (row.kind == 7 ? Theme.state-rehash : Theme.accent)));
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                 }
 
                                 Rectangle {
-                                    horizontal-stretch: 1;
-                                    height: 32px;
-                                    y: 3px;
+                                    x: 4px + (parent.width - 48px) / 2 + 40px;
+                                    width: (parent.width - 48px) / 2;
+                                    height: parent.height - 4px;
+                                    y: 2px;
                                     border-radius: 4px;
-                                    background: row.has-right ? Theme.white : transparent;
-                                    border-width: row.has-right ? 1px : 0px;
-                                    border-color: Theme.line-soft;
+                                    background: transparent;
+                                    border-width: 0px;
+                                    clip: true;
 
-                                    VerticalLayout {
-                                        padding-left: 6px;
+                                    HorizontalLayout {
+                                        /// 目录按层级缩进；文件统一贴栏左，保证所有文件名左对齐。
+                                        padding-left: 4px + (row.is-dir ? row.depth * 14px : 0px);
                                         padding-right: 6px;
-                                        spacing: 0px;
+                                        spacing: 4px;
+
                                         Text {
-                                            text: row.has-right ? row.right-rel : "—";
-                                            font-size: 12.5px;
-                                            color: row.has-right ? Theme.text-2 : Theme.faint;
+                                            width: 14px;
+                                            text: row.is-dir ? (row.expanded ? "▾" : "▸") : "";
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: Theme.muted;
+                                            horizontal-alignment: center;
                                             vertical-alignment: center;
-                                            overflow: elide;
                                         }
-                                        Text {
-                                            text: row.has-right ? row.right-size + " · " + row.right-time : "";
-                                            font-size: 10.5px;
-                                            color: Theme.faint;
-                                            vertical-alignment: center;
-                                            overflow: elide;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 0px;
+                                            Text {
+                                                vertical-stretch: row.is-dir ? 1 : 0;
+                                                horizontal-alignment: left;
+                                                text: row.has-right ? row.right-name : "—";
+                                                font-size: row.is-dir ? 13px : 12.5px;
+                                                font-weight: row.is-dir ? 600 : 400;
+                                                color: row.has-right
+                                                    ? (row.is-dir ? Theme.text-2
+                                                        : (row.kind == 0 ? Theme.danger
+                                                        : (row.kind == 1 || row.kind == 2 ? Theme.warning
+                                                        : (row.kind == 3 || row.kind == 4 ? Theme.accent
+                                                        : (row.kind == 7 ? Theme.state-rehash : Theme.text-2)))))
+                                                    : Theme.faint;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            if !row.is-dir : Text {
+                                                text: row.has-right ? row.right-size + " · " + row.right-time : "";
+                                                font-size: 10.5px;
+                                                color: Theme.faint;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
                                         }
                                     }
-                                }
                             }
                         }
 
@@ -337,36 +648,98 @@ export component HashCompareDialog inherits Rectangle {
                 }
             }
 
-            // 分类筛选
+            // 分类筛选：轻量胶囊 + 独立计数，避免 7 个 primary 按钮抢焦点。
             HorizontalLayout {
                 height: 28px;
-                spacing: 5px;
-                AppButton { label: "全部"; compact: true; kind: root.filter-index == 0 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(0); } }
-                AppButton { label: "左侧有更新"; compact: true; kind: root.filter-index == 1 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(1); } }
-                AppButton { label: "右侧有更新"; compact: true; kind: root.filter-index == 2 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(2); } }
-                AppButton { label: "内容不同"; compact: true; kind: root.filter-index == 3 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(3); } }
-                AppButton { label: "只在左边"; compact: true; kind: root.filter-index == 4 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(4); } }
-                AppButton { label: "只在右边"; compact: true; kind: root.filter-index == 5 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(5); } }
-                AppButton { label: "内容一致"; compact: true; kind: root.filter-index == 6 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.set-filter(6); } }
+                spacing: 4px;
+                MirrorFilterChip { label: "全部"; count: root.count-all; active: root.filter-index == 0; clicked => { root.set-filter(0); } }
+                MirrorFilterChip { label: "左侧有更新"; count: root.count-left-newer; active: root.filter-index == 1; clicked => { root.set-filter(1); } }
+                MirrorFilterChip { label: "右侧有更新"; count: root.count-right-newer; active: root.filter-index == 2; clicked => { root.set-filter(2); } }
+                MirrorFilterChip { label: "内容不同"; count: root.count-different; active: root.filter-index == 3; clicked => { root.set-filter(3); } }
+                MirrorFilterChip { label: "无法比较"; count: root.count-ambiguous; active: root.filter-index == 7; clicked => { root.set-filter(7); } }
+                MirrorFilterChip { label: "只在左边"; count: root.count-only-left; active: root.filter-index == 4; clicked => { root.set-filter(4); } }
+                MirrorFilterChip { label: "只在右边"; count: root.count-only-right; active: root.filter-index == 5; clicked => { root.set-filter(5); } }
+                MirrorFilterChip { label: "内容一致"; count: root.count-same; active: root.filter-index == 6; clicked => { root.set-filter(6); } }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
-            }
-
-            Text {
-                height: 20px;
-                text: root.summary-text;
-                font-size: 12.5px;
-                color: Theme.muted;
-                vertical-alignment: center;
-                overflow: elide;
             }
 
             HorizontalLayout {
                 height: 32px;
                 spacing: 8px;
+                AppButton { label: "全部展开"; compact: true; kind: ButtonKind.ghost; enabled: root.rows.length > 0; clicked => { root.expand-all(); } }
+                AppButton { label: "全部收起"; compact: true; kind: ButtonKind.ghost; enabled: root.rows.length > 0; clicked => { root.collapse-all(); } }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
-                AppButton { label: "交换左右"; compact: true; kind: ButtonKind.secondary; clicked => { root.swap(); } }
-                AppButton { label: "导出 CSV"; compact: true; kind: ButtonKind.secondary; clicked => { root.export-csv(); } }
-                AppButton { label: "关闭"; compact: true; kind: ButtonKind.primary; clicked => { root.close(); } }
+                AppButton { label: "交换左右"; compact: true; kind: ButtonKind.secondary; enabled: root.rows.length > 0; clicked => { root.swap(); } }
+                AppButton { label: "导出 CSV"; compact: true; kind: ButtonKind.secondary; enabled: root.rows.length > 0; clicked => { root.export-csv(); } }
+                AppButton { label: "关闭"; compact: true; kind: ButtonKind.secondary; clicked => { root.close(); } }
+            }
+        }
+
+        // 文件 / 文件夹右键菜单：只对当前行生效，不做多选。
+        // 不再铺一层全屏“点击关闭”TouchArea：它会抢走菜单项的点击，
+        // 表现为点“打开所在文件夹 / 同步”完全没反应。
+        if card.menu-open : Rectangle {
+            x: Math.max(8px, Math.min(card.menu-x, card.width - 224px));
+            y: Math.max(8px, Math.min(card.menu-y, card.height - 248px));
+            width: 216px;
+            height: 242px;
+            z: 2;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.line-soft;
+            background: Theme.white;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: Theme.shadow-menu;
+            drop-shadow-offset-y: 3px;
+
+            VerticalLayout {
+                padding: 4px;
+                spacing: 0px;
+
+                MirrorMenuItem {
+                    label: "打开左边所在文件夹";
+                    enabled: card.menu-has-left;
+                    clicked => { card.menu-open = false; root.open-left(card.menu-left-rel); }
+                }
+                MirrorMenuItem {
+                    label: "打开右边所在文件夹";
+                    enabled: card.menu-has-right;
+                    clicked => { card.menu-open = false; root.open-right(card.menu-right-rel); }
+                }
+                MirrorMenuItem {
+                    label: "复制左侧文件路径";
+                    enabled: card.menu-has-left;
+                    clicked => { card.menu-open = false; root.copy-left(card.menu-left-rel); }
+                }
+                MirrorMenuItem {
+                    label: "复制右侧文件路径";
+                    enabled: card.menu-has-right;
+                    clicked => { card.menu-open = false; root.copy-right(card.menu-right-rel); }
+                }
+                Rectangle {
+                    height: 9px;
+                    Rectangle {
+                        y: 4px;
+                        width: parent.width;
+                        height: 1px;
+                        background: Theme.line-soft;
+                    }
+                }
+                MirrorMenuItem {
+                    label: "双向同步";
+                    enabled: !root.syncing;
+                    clicked => { card.menu-open = false; root.sync-row(0, card.menu-left-rel, card.menu-right-rel, card.menu-is-dir); }
+                }
+                MirrorMenuItem {
+                    label: "以左边为准同步";
+                    enabled: !root.syncing;
+                    clicked => { card.menu-open = false; root.sync-row(1, card.menu-left-rel, card.menu-right-rel, card.menu-is-dir); }
+                }
+                MirrorMenuItem {
+                    label: "以右边为准同步";
+                    enabled: !root.syncing;
+                    clicked => { card.menu-open = false; root.sync-row(2, card.menu-left-rel, card.menu-right-rel, card.menu-is-dir); }
+                }
             }
         }
     }

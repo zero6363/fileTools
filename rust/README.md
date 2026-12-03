@@ -28,10 +28,23 @@ rust\打包.bat --gnu      :: 改出 MinGW 版
 
 脚本内容全 ASCII（cmd 按 OEM 代码页解析 .bat，中文正文会被截断执行）。产物：
 
-- `dist\FileToolbox-Rust\FileToolbox-Rust.exe`
+- `dist\FileToolbox-Rust\FileToolbox-Rust.exe`（release 更新文件夹）
 - `dist\FileToolbox-Rust\bin\mozjpeg\`（cjpeg / jpegtran，⑬ 图片压缩用）
 - `dist\FileToolbox-Rust.zip`
 - 最后自动启动一次做冒烟，打印 PID
+
+debug 包走另一条固定更新文件夹：
+
+```cmd
+rust\打包-debug.bat       :: 或直接运行 rust\build-debug.bat
+```
+
+产物：
+
+- `dist\FileToolbox-Rust-debug\FileToolbox-Rust.exe`
+- `dist\FileToolbox-Rust-debug\bin\mozjpeg\`、`bin\ffmpeg\`（存在则一并更新）
+
+约定：release 包只更新 `dist\FileToolbox-Rust`，debug 包只更新 `dist\FileToolbox-Rust-debug`；两个目录不要互相覆盖。
 
 ## 无界面 CLI（差分测试用）
 
