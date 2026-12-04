@@ -2,6 +2,7 @@
 
 mod archives;
 mod cli;
+mod changes;
 mod audio_extract;
 mod docs;
 mod empty_dirs;
@@ -66,6 +67,10 @@ static HASH_ROOT_ANCHOR: AtomicI32 = AtomicI32::new(-1);
 static HASH_INFO_GEN: AtomicU64 = AtomicU64::new(0);
 static HASH_SELECTED: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+/// 硬盘分析：最近一次完整结果，供导出 CSV 使用。
+static CHANGE_REPORT: Mutex<Option<changes::ChangeReport>> = Mutex::new(None);
+/// 查询代际号：重复点击分析时，旧查询结果不能覆盖新结果。
+static CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
 /// Shift 连选的锚点（当前页行号）。
 static HASH_SELECT_ANCHOR: AtomicI32 = AtomicI32::new(-1);
 /// 「写入数据库」弹窗待执行内容：本页差异 / 当前筛选下全部差异。
@@ -5224,6 +5229,8 @@ fn handle_dropped_path(ui: &AppWindow, path: PathBuf, x: Option<(f32, f32)>) {
 #[derive(Clone, Default)]
 struct VideoRowState {
     meta: Option<encode::VideoMeta>,
+    /// 列表页同一次 ffprobe 读到的压制参数，开始压制时直接复用。
+    info: Option<encode::MediaInfo>,
     probed: bool,
     status: String,
     progress: i32,
@@ -5630,7 +5637,7 @@ fn video_select_range(ui: &AppWindow, start: i32, delta_y: f32, ctrl: bool, shif
     refresh_video_list(ui);
 }
 
-/// 后台逐个读取视频信息；列表顶部显示「正在读取视频信息… x/N」。
+/// 后台读取视频信息（4 线程）；列表顶部显示「正在读取视频信息… x/N」。
 fn spawn_video_meta_probe(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         if let Some(ui) = weak.upgrade() {
@@ -5639,12 +5646,28 @@ fn spawn_video_meta_probe(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
         }
         return;
     }
-    let total = paths.len();
+    // 已经读过信息的路径不再重复探测。
+    let targets: Vec<PathBuf> = {
+        let states = video_states().lock().unwrap();
+        paths
+            .into_iter()
+            .filter(|path| !states.get(path).map(|state| state.probed).unwrap_or(false))
+            .collect()
+    };
+    let total = targets.len();
+    if total == 0 {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_tool_video_loading(false);
+            ui.set_tool_video_loading_text("".into());
+        }
+        return;
+    }
     let initial = weak.clone();
+    let text = format!("正在读取视频信息… 0/{total}");
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = initial.upgrade() {
             ui.set_tool_video_loading(true);
-            ui.set_tool_video_loading_text(format!("正在读取视频信息… 0/{total}").into());
+            ui.set_tool_video_loading_text(text.into());
         }
     });
 
@@ -5652,8 +5675,8 @@ fn spawn_video_meta_probe(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
     std::thread::spawn(move || {
         let Some((_, Some(probe))) = ffmpeg::locate() else {
             let mut states = video_states().lock().unwrap();
-            for path in paths {
-                let state = states.entry(path).or_default();
+            for path in &targets {
+                let state = states.entry(path.clone()).or_default();
                 state.probed = true;
                 state.status = "无法读取信息".into();
             }
@@ -5668,32 +5691,28 @@ fn spawn_video_meta_probe(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
             });
             return;
         };
-        let mut done = 0usize;
-        for path in paths {
-            if !video_states()
-                .lock()
-                .unwrap()
-                .get(&path)
-                .map(|state| state.probed)
-                .unwrap_or(false)
+        let weak_cb = weak.clone();
+        encode::probe_videos_parallel(&probe, &targets, 4, move |done, path, result| {
+            let read_ok = result.is_some();
             {
-                let meta = encode::probe_video_meta(&probe, &path);
                 let mut states = video_states().lock().unwrap();
-                let state = states.entry(path).or_default();
+                let state = states.entry(path.to_path_buf()).or_default();
                 state.probed = true;
                 if state.status.is_empty() || state.status == "读取信息…" {
-                    state.status = if meta.is_some() {
+                    state.status = if read_ok {
                         "待压制".to_string()
                     } else {
                         "无法读取信息".to_string()
                     };
                 }
-                state.meta = meta;
+                if let Some(probed) = result {
+                    state.meta = Some(probed.meta);
+                    state.info = Some(probed.info);
+                }
             }
-            done += 1;
             if done == 1 || done % 3 == 0 || done == total {
                 let text = format!("正在读取视频信息… {done}/{total}");
-                let worker = weak.clone();
+                let worker = weak_cb.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = worker.upgrade() {
                         refresh_video_list(&ui);
@@ -5701,7 +5720,7 @@ fn spawn_video_meta_probe(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
                     }
                 });
             }
-        }
+        });
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
                 refresh_video_list(&ui);
@@ -5912,6 +5931,20 @@ fn begin_video_batch(weak: &slint::Weak<AppWindow>, request: VideoRequest) {
     ui.set_vc_overall_progress(0);
     ui.set_vc_overall_text(format!("0%（0/{count}）").into());
     ui.set_tool_status(format!("正在压制 {count} 个视频…").into());
+    // 列表页已经读过的参数直接带进批处理，压制时不再逐文件重跑 ffprobe。
+    let cached_infos: HashMap<PathBuf, encode::MediaInfo> = {
+        let states = video_states().lock().unwrap();
+        request
+            .files
+            .iter()
+            .filter_map(|path| {
+                states
+                    .get(path)
+                    .and_then(|state| state.info.clone())
+                    .map(|info| (path.clone(), info))
+            })
+            .collect()
+    };
     let weak = weak.clone();
     std::thread::spawn(move || {
         let logger = weak.clone();
@@ -5956,6 +5989,7 @@ fn begin_video_batch(weak: &slint::Weak<AppWindow>, request: VideoRequest) {
         let result = encode::run_explicit_with_progress(
             options,
             &request.files,
+            &cached_infos,
             &mut log,
             &mut on_progress,
         );
@@ -6429,6 +6463,7 @@ fn apply_path_field_drop(ui: &AppWindow, field: i32, path: &Path) -> bool {
             }
             _ => return false,
         },
+        22 if path.is_dir() => ui.set_change_root(text.into()),
         p if p > 3 && p != 5 && p != 6 && p != 7 && p != 8 => {
             if field == 1 {
                 ui.set_tool_output(text.into());
@@ -9168,7 +9203,7 @@ fn load_favorites() -> Vec<i32> {
         .map(|text| {
             text.lines()
                 .filter_map(|line| line.trim().parse::<i32>().ok())
-                .filter(|page| (0..=21).contains(page))
+                .filter(|page| (0..=22).contains(page))
                 .collect()
         })
         .unwrap_or_default()
@@ -9202,9 +9237,9 @@ fn nav_catalog(ui: &AppWindow) -> Vec<NavEntry> {
     catalog
 }
 
-/// 页码 → 是否收藏；长度固定 22（页码 0..21 直接当下标用）。
+/// 页码 → 是否收藏；长度固定 23（页码 0..22 直接当下标用）。
 fn favorite_mask(pages: &[i32]) -> Vec<bool> {
-    let mut mask = vec![false; 22];
+    let mut mask = vec![false; 23];
     for page in pages {
         if let Some(slot) = mask.get_mut(*page as usize) {
             *slot = true;
@@ -9226,7 +9261,7 @@ fn apply_favorites(ui: &AppWindow, pages: &[i32]) {
 }
 
 fn toggle_favorite(ui: &AppWindow, page: i32) {
-    if !(0..=21).contains(&page) {
+    if !(0..=22).contains(&page) {
         return;
     }
     let mut pages = FAVORITES
@@ -9306,9 +9341,309 @@ fn cursor_screen_position() -> Option<(i32, i32)> {
     }
 }
 
+fn change_roots_path() -> PathBuf {
+    hash_config_dir().join("change_roots.txt")
+}
+
+fn load_change_roots() -> Vec<String> {
+    let Ok(text) = fs::read_to_string(change_roots_path()) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for line in text.lines() {
+        let value = line.trim();
+        if value.is_empty() || roots.iter().any(|item: &String| item.eq_ignore_ascii_case(value)) {
+            continue;
+        }
+        roots.push(value.to_string());
+    }
+    roots
+}
+
+fn set_change_root_options(ui: &AppWindow, roots: &[String]) {
+    let options: Vec<slint::SharedString> = roots.iter().map(|item| item.as_str().into()).collect();
+    ui.set_change_root_options(ModelRc::new(VecModel::from(options)));
+}
+
+fn save_change_roots(ui: &AppWindow, roots: &[String]) -> Result<(), String> {
+    fs::write(change_roots_path(), roots.join("\n"))
+        .map_err(|error| format!("保存搜索范围失败：{error}"))?;
+    set_change_root_options(ui, roots);
+    Ok(())
+}
+
+/// 搜索开始就把范围记入管理列表；已存在时移到最前。
+fn remember_change_root(ui: &AppWindow, value: &str) -> Result<(), String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    let mut roots = load_change_roots();
+    roots.retain(|item| !item.eq_ignore_ascii_case(value));
+    roots.insert(0, value.to_string());
+    roots.truncate(100);
+    save_change_roots(ui, &roots)
+}
+
+fn init_change_page(ui: &AppWindow) {
+    set_change_root_options(ui, &load_change_roots());
+    if let Ok((start, end)) = changes::preset_range(0) {
+        let start = start.format("%Y-%m-%d").to_string();
+        let end = end.format("%Y-%m-%d").to_string();
+        ui.set_change_created_start(start.clone().into());
+        ui.set_change_created_end(end.clone().into());
+        ui.set_change_modified_start(start.into());
+        ui.set_change_modified_end(end.into());
+    }
+    ui.set_change_created_enabled(true);
+    ui.set_change_modified_enabled(false);
+    ui.set_change_modified_preset(0);
+    ui.set_change_size_enabled(false);
+    ui.set_change_include_subdirs(true);
+    ui.set_change_group_mode(1);
+    ui.set_change_status(
+        "默认递归子目录，查今天新建的文件；取消勾选可只查当前目录。".into(),
+    );
+}
+
+fn parse_date_range(
+    enabled: bool,
+    start: &str,
+    end: &str,
+    label: &str,
+) -> Result<Option<changes::DateRange>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    let start = start.trim();
+    let end = end.trim();
+    if start.is_empty() || end.is_empty() {
+        return Err(format!("启用{label}后请填写开始和结束日期"));
+    }
+    let start = chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d")
+        .map_err(|_| format!("{label}开始日期格式应为 YYYY-MM-DD"))?;
+    let end = chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d")
+        .map_err(|_| format!("{label}结束日期格式应为 YYYY-MM-DD"))?;
+    if start > end {
+        return Err(format!("{label}开始日期不能晚于结束日期"));
+    }
+    Ok(Some(changes::DateRange { start, end }))
+}
+
+fn parse_size_range(
+    enabled: bool,
+    min: &str,
+    max: &str,
+) -> Result<Option<changes::SizeRange>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    let parse = |text: &str, label: &str| -> Result<u64, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(0);
+        }
+        text.parse::<u64>()
+            .map_err(|_| format!("{label}必须是整数 MB：{text}"))
+    };
+    let min_mb = parse(min, "最小大小")?;
+    let max_mb = parse(max, "最大大小")?;
+    if min_mb == 0 && max_mb == 0 {
+        return Ok(None);
+    }
+    if max_mb > 0 && min_mb > max_mb {
+        return Err("最小大小不能大于最大大小".to_string());
+    }
+    Ok(Some(changes::SizeRange { min_mb, max_mb }))
+}
+
+fn change_query_from_ui(ui: &AppWindow) -> Result<changes::ChangeQuery, String> {
+    let created = parse_date_range(
+        ui.get_change_created_enabled(),
+        ui.get_change_created_start().as_str(),
+        ui.get_change_created_end().as_str(),
+        "创建时间",
+    )?;
+    let modified = parse_date_range(
+        ui.get_change_modified_enabled(),
+        ui.get_change_modified_start().as_str(),
+        ui.get_change_modified_end().as_str(),
+        "修改时间",
+    )?;
+    let size = parse_size_range(
+        ui.get_change_size_enabled(),
+        ui.get_change_size_min().as_str(),
+        ui.get_change_size_max().as_str(),
+    )?;
+
+    Ok(changes::ChangeQuery {
+        scope: ui.get_change_root().to_string(),
+        created,
+        modified,
+        size,
+        include_subdirs: ui.get_change_include_subdirs(),
+        group_mode: changes::GroupMode::from_index(ui.get_change_group_mode()),
+        limit: changes::DEFAULT_LIMIT,
+    })
+}
+
+fn apply_change_report(ui: &AppWindow, report: changes::ChangeReport) {
+    ui.set_change_query_text(report.query_text.clone().into());
+    ui.set_change_has_result(true);
+
+    let folder_rows: Vec<ChangeFolderRow> = report
+        .folders
+        .iter()
+        .take(changes::FOLDER_ROW_LIMIT)
+        .enumerate()
+        .map(|(index, folder)| ChangeFolderRow {
+            rank: (index + 1) as i32,
+            folder: folder.folder.clone().into(),
+            path: folder.path.clone().into(),
+            count: folder.count.to_string().into(),
+            size: changes::format_bytes(folder.size).into(),
+            share: folder.size_share as f32,
+            percent: changes::format_percent(folder.size_share).into(),
+        })
+        .collect();
+    ui.set_change_folder_rows(ModelRc::new(VecModel::from(folder_rows)));
+
+    ui.set_change_status(
+        format!(
+            "完成：{} 个文件 · {} · {} ms{}",
+            report.scanned,
+            changes::format_bytes(report.total_size),
+            report.elapsed_ms,
+            if report.truncated { "（已截断）" } else { "" }
+        )
+        .into(),
+    );
+}
+
+fn open_change_folder(ui: &AppWindow, index: i32) {
+    if index < 0 {
+        return;
+    }
+    let Some(report) = CHANGE_REPORT.lock().unwrap().clone() else {
+        return;
+    };
+    let Some(folder) = report.folders.get(index as usize) else {
+        return;
+    };
+    if folder.path.trim().is_empty() {
+        ui.set_change_status("这一行没有可打开的文件夹路径。".into());
+        return;
+    }
+    let path = PathBuf::from(&folder.path);
+    if !path.is_dir() {
+        ui.set_change_status(format!("文件夹不存在或暂时无法访问：{}", folder.path).into());
+        return;
+    }
+    match open_folder_shell(&path) {
+        Ok(()) => ui.set_change_status(format!("已打开文件夹：{}", folder.path).into()),
+        Err(error) => {
+            ui.set_change_status(format!("打开文件夹失败：{error}").into());
+        }
+    }
+}
+
+fn start_change_query(ui: &AppWindow) {
+    if ui.get_change_running() {
+        return;
+    }
+    let query = match change_query_from_ui(ui) {
+        Ok(query) => query,
+        Err(error) => {
+            post_dialog(DialogKind::Error, "参数有误", &error, false, "知道了");
+            return;
+        }
+    };
+
+    ui.set_change_running(true);
+    ui.set_change_has_result(false);
+    *CHANGE_REPORT.lock().unwrap() = None;
+    ui.set_change_status("正在查询 Everything 索引…".into());
+    ui.set_change_query_text(query.search_text().into());
+    if let Err(error) = remember_change_root(ui, &query.scope) {
+        post_dialog(DialogKind::Warning, "搜索范围未保存", &error, false, "知道了");
+    }
+
+    let weak = ui.as_weak();
+    let generation = CHANGE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        let result = changes::run_query(&query);
+        let _ = slint::invoke_from_event_loop(move || {
+            if CHANGE_GEN.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            ui.set_change_running(false);
+            match result {
+                Ok(report) => {
+                    apply_change_report(&ui, report.clone());
+                    *CHANGE_REPORT.lock().unwrap() = Some(report);
+                }
+                Err(error) => {
+                    ui.set_change_status("分析失败，请检查 Everything 与网络索引".into());
+                    post_dialog(DialogKind::Error, "硬盘分析失败", &error, false, "知道了");
+                }
+            }
+        });
+    });
+}
+
+fn export_change_csv(_ui: &AppWindow) {
+    let Some(report) = CHANGE_REPORT.lock().unwrap().clone() else {
+        post_dialog(
+            DialogKind::Warning,
+            "暂无可导出的结果",
+            "请先完成一次分析。",
+            false,
+            "知道了",
+        );
+        return;
+    };
+    let default_name = if report.start.is_empty() || report.end.is_empty() {
+        "硬盘分析-全部.csv".to_string()
+    } else {
+        format!(
+            "硬盘分析-{}-{}.csv",
+            report.start.replace('-', ""),
+            report.end.replace('-', "")
+        )
+    };
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("导出硬盘分析明细")
+        .set_file_name(&default_name)
+        .add_filter("CSV 文件", &["csv"])
+        .save_file()
+    else {
+        return;
+    };
+    match report.write_csv(&path) {
+        Ok(()) => post_dialog(
+            DialogKind::Success,
+            "导出完成",
+            &format!("已写入：\n{}", path.display()),
+            false,
+            "知道了",
+        ),
+        Err(error) => post_dialog(DialogKind::Error, "导出失败", &error, false, "知道了"),
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     // 差分测试入口：--cli 时不初始化窗口，直接跑工具函数。
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.iter().any(|arg| arg == "--changes-probe") {
+        if let Err(error) = changes::run_probe() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if cli::has_flag(&argv) {
         std::process::exit(cli::run(&argv));
     }
@@ -9347,10 +9682,203 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_ffmpeg_ready(ffmpeg_ready());
     start_encoder_detect(&ui.as_weak());
     if let Some(page) = std::env::args().find_map(|arg| arg.strip_prefix("--page=").and_then(|v| v.parse::<i32>().ok())) {
-        ui.set_current_page(page.clamp(0, 21));
+        ui.set_current_page(page.clamp(0, 22));
         ui.set_tool_log_expanded(false);
     }
     setup_favorites(&ui);
+    init_change_page(&ui);
+    {
+        let weak = ui.as_weak();
+        ui.on_change_browse_root({
+            let weak = weak.clone();
+            move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if ui.get_change_running() {
+                    return;
+                }
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("选择要分析的目录（本机或已映射的网络盘）")
+                    .pick_folder()
+                {
+                    ui.set_change_root(path.to_string_lossy().to_string().into());
+                }
+            }
+        });
+        ui.on_change_paste_root({
+            let weak = weak.clone();
+            move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(path) = clipboard_source() {
+                    ui.set_change_root(path.to_string_lossy().to_string().into());
+                }
+            }
+        });
+        ui.on_change_created_preset_changed({
+            let weak = weak.clone();
+            move |index| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if let Ok((start, end)) = changes::preset_range(index) {
+                    ui.set_change_created_start(start.format("%Y-%m-%d").to_string().into());
+                    ui.set_change_created_end(end.format("%Y-%m-%d").to_string().into());
+                }
+            }
+        });
+        ui.on_change_modified_preset_changed({
+            let weak = weak.clone();
+            move |index| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if let Ok((start, end)) = changes::preset_range(index) {
+                    ui.set_change_modified_start(start.format("%Y-%m-%d").to_string().into());
+                    ui.set_change_modified_end(end.format("%Y-%m-%d").to_string().into());
+                }
+            }
+        });
+        ui.on_change_open_root_dialog({
+            let weak = weak.clone();
+            move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                set_change_root_options(&ui, &load_change_roots());
+                ui.set_change_root_dialog_open(true);
+            }
+        });
+        ui.on_change_close_root_dialog({
+            let weak = weak.clone();
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_change_root_dialog_open(false);
+                }
+            }
+        });
+        ui.on_change_add_root_current({
+            let weak = weak.clone();
+            move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let value = ui.get_change_root().to_string();
+                if value.trim().is_empty() {
+                    post_dialog(
+                        DialogKind::Warning,
+                        "搜索范围为空",
+                        "请先在搜索范围里填写路径或 Everything 语法。",
+                        false,
+                        "知道了",
+                    );
+                    return;
+                }
+                if let Err(error) = remember_change_root(&ui, &value) {
+                    post_dialog(DialogKind::Error, "保存失败", &error, false, "知道了");
+                }
+            }
+        });
+        ui.on_change_browse_add_root({
+            let weak = weak.clone();
+            move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("添加搜索范围")
+                    .pick_folder()
+                else {
+                    return;
+                };
+                let value = path.to_string_lossy().to_string();
+                if let Err(error) = remember_change_root(&ui, &value) {
+                    post_dialog(DialogKind::Error, "保存失败", &error, false, "知道了");
+                    return;
+                }
+                ui.set_change_root(value.into());
+            }
+        });
+        ui.on_change_remove_root({
+            let weak = weak.clone();
+            move |index| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let mut roots = load_change_roots();
+                if index < 0 || index as usize >= roots.len() {
+                    return;
+                }
+                roots.remove(index as usize);
+                if let Err(error) = save_change_roots(&ui, &roots) {
+                    post_dialog(DialogKind::Error, "保存失败", &error, false, "知道了");
+                }
+            }
+        });
+        ui.on_change_set_root_current({
+            let weak = weak.clone();
+            move |index| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let roots = load_change_roots();
+                if index < 0 || index as usize >= roots.len() {
+                    return;
+                }
+                ui.set_change_root(roots[index as usize].clone().into());
+                ui.set_change_root_dialog_open(false);
+            }
+        });
+        ui.on_change_clear_roots({
+            let weak = weak.clone();
+            move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if let Err(error) = save_change_roots(&ui, &[]) {
+                    post_dialog(DialogKind::Error, "保存失败", &error, false, "知道了");
+                }
+            }
+        });
+        ui.on_change_group_mode_changed({
+            let weak = weak.clone();
+            move |index| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                ui.set_change_group_mode(index);
+                if ui.get_change_has_result() && !ui.get_change_running() {
+                    start_change_query(&ui);
+                }
+            }
+        });
+        ui.on_change_analyze({
+            let weak = weak.clone();
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    start_change_query(&ui);
+                }
+            }
+        });
+        ui.on_change_export_csv({
+            let weak = weak.clone();
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    export_change_csv(&ui);
+                }
+            }
+        });
+        ui.on_change_open_folder({
+            let weak = weak.clone();
+            move |index| {
+                if let Some(ui) = weak.upgrade() {
+                    open_change_folder(&ui, index);
+                }
+            }
+        });
+    }
     restore_window_state(&ui);
     restore_hash_column_widths(&ui);
     // 资源管理器拖入文件：Slint 1.19 后端不转发 OS DroppedFile，

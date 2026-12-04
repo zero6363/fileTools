@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>20 ReSoBackup 备份 · UI 预览（1204×761）</title>
+<style>
+  :root{
+    --ink:#171a2b; --text:#232838; --text-2:#363d53; --text-3:#4a546c;
+    --muted:#4f5870; --faint:#687188;
+    --line:#d6dae7; --line-soft:#e6e9f2; --field:#c9cfe0;
+    --nav:#f7f8fc; --hover:#eff2fb;
+    --accent:#4655b8; --accent-ink:#333e97; --accent-soft:#eceffb;
+    --chip:#f1f3f9; --surface:#f2f4fa;
+    --success:#1d6b46; --warning:#8a5a12; --danger:#a33a3a;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:1204px;height:761px;overflow:hidden}
+  body{background:#fff;color:var(--text);font-family:"Microsoft YaHei UI","Microsoft YaHei",sans-serif;font-size:16px;line-height:1.4;-webkit-font-smoothing:antialiased}
+  .app{display:flex;width:1204px;height:761px}
+
+  /* ---------- 侧栏 ---------- */
+  .nav{width:268px;flex:0 0 268px;background:var(--nav);border-right:1px solid var(--line);display:flex;flex-direction:column}
+  .brand{height:62px;flex:0 0 62px;padding:0 20px;display:flex;align-items:center;gap:10px}
+  .mark{width:36px;height:36px;border-radius:8px;background:var(--accent-soft);color:var(--accent-ink);font-size:20px;font-weight:600;display:flex;align-items:center;justify-content:center}
+  .brand-text{display:flex;flex-direction:column;gap:1px}
+  .brand-name{font-size:20px;font-weight:600;color:var(--ink);line-height:1.1}
+  .brand-sub{font-size:14px;color:var(--muted);line-height:1.2}
+  .nav-scroll{flex:1;min-height:0;overflow:hidden;position:relative;padding-top:2px}
+  .nav-scroll::after{content:"";position:absolute;right:3px;top:34%;width:3px;height:44%;border-radius:2px;background:#dfe3ee}
+  .nav-cat{height:30px;display:flex;align-items:center;padding:0 20px;font-size:15px;font-weight:500;color:var(--muted)}
+  .nav-item{position:relative;height:36px;display:flex;align-items:center;gap:8px;padding:0 14px 0 20px;font-size:18px;color:var(--text-3)}
+  .nav-item .num{width:24px;flex:0 0 24px;font-size:15px;color:var(--faint);font-variant-numeric:tabular-nums}
+  .nav-item.active{background:var(--accent-soft);color:#1b2140;font-weight:600}
+  .nav-item.active::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent)}
+  .nav-item.active .num{color:var(--accent-ink)}
+  .nav-foot{height:48px;flex:0 0 48px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 20px;font-size:14px;color:var(--muted)}
+  .nav-status{display:flex;align-items:center;gap:7px}
+  .dot{display:inline-block;width:6px;height:6px;border-radius:50%;flex:0 0 6px;background:#9aa3b8;vertical-align:1px}
+  .dot.ok{background:var(--success)}
+  .dot.warn{background:var(--warning)}
+  .dot.run{background:var(--accent)}
+
+  /* ---------- 主区 ---------- */
+  .main{flex:1;min-width:0;height:761px;padding:28px 40px 0;display:flex;flex-direction:column}
+  .page-head{height:66px;flex:0 0 66px}
+  .page-title{font-size:27px;font-weight:600;color:var(--ink);line-height:32px}
+  .page-sub{margin-top:4px;font-size:16px;color:var(--muted);line-height:22px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:780px}
+
+  /* ---------- 模式行 ---------- */
+  .mode-row{margin-top:8px;height:32px;flex:0 0 32px;display:flex;align-items:center;justify-content:space-between;gap:20px}
+  .seg{width:200px;height:32px;background:var(--chip);border:1px solid var(--line);border-radius:6px;padding:3px;display:flex;gap:3px;cursor:pointer;user-select:none}
+  .seg span{flex:1;height:24px;border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:15.5px;color:var(--text-3);white-space:nowrap}
+  .seg span.on{background:#fff;border:1px solid var(--line-soft);color:var(--accent-ink);font-weight:600}
+  .mode-hint{font-size:14.5px;color:var(--faint);white-space:nowrap}
+
+  /* ---------- 面板 ---------- */
+  .panel{margin-top:12px;height:370px;flex:0 0 370px;border:1px solid var(--line-soft);border-radius:8px;background:#fff;padding:20px;display:flex;flex-direction:column;gap:10px}
+  .group{flex:0 0 52px;height:52px;display:flex;flex-direction:column;gap:2px;min-width:0}
+  .group.tall{flex:0 0 72px;height:72px;gap:4px}
+  .fieldrow{height:32px;display:flex;align-items:center;gap:12px;min-width:0}
+  .label{width:92px;flex:0 0 92px;font-size:15.5px;color:var(--text-2);line-height:32px;white-space:nowrap}
+  .pathline{flex:0 0 auto;display:flex;align-items:center;gap:8px;min-width:0}
+  .input{height:32px;border:1px solid var(--field);border-radius:6px;background:#fff;padding:0 10px;font-size:16px;color:var(--ink);display:flex;align-items:center;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .input.path{width:480px;flex:0 0 480px}
+  .input.pw{width:220px;flex:0 0 220px;color:var(--text-3);letter-spacing:1px}
+  .input.num{width:132px;flex:0 0 132px;justify-content:flex-start;font-variant-numeric:tabular-nums}
+  .btn{height:32px;padding:0 13px;border-radius:6px;border:1px solid transparent;background:#fff;color:var(--text);font-family:inherit;font-size:16px;font-weight:500;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap}
+  .btn.secondary{border-color:var(--field)}
+  .btn.primary{background:var(--accent);color:#fff;min-width:90px;padding:0 13px}
+  .btn.success{background:var(--success);color:#fff;min-width:90px;padding:0 13px}
+  .btn.ghost{background:transparent;color:var(--text-2);min-width:58px;padding:0 13px}
+  .btn.link{background:transparent;color:var(--accent);padding:0 13px}
+  .unit{font-size:15px;color:var(--text-2);white-space:nowrap}
+  .micro{font-size:14.5px;color:var(--faint);line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .subline{height:18px;display:flex;align-items:center;gap:7px;margin-left:104px;font-size:14.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .subline .dot{width:6px;height:6px}
+  .grow{flex:1;min-width:0}
+  .shares{display:flex;align-items:center;gap:8px;flex:1;min-width:0}
+  .shares .unit.any{margin-left:4px}
+  .shares .hintright{font-size:14.5px;color:var(--faint);white-space:nowrap}
+
+  .check{display:inline-flex;align-items:center;gap:8px;font-size:15px;color:var(--text-2);white-space:nowrap}
+  .box{display:inline-block;width:14px;height:14px;flex:0 0 14px;border:1px solid #98a0b6;border-radius:3px;background:#fff;position:relative;vertical-align:-2px}
+  .box.on{background:var(--accent);border-color:var(--accent)}
+  .box.on::after{content:"";position:absolute;left:4px;top:1px;width:4px;height:8px;border-right:1.5px solid #fff;border-bottom:1.5px solid #fff;transform:rotate(45deg)}
+  .pw-label{font-size:15px;color:var(--text-2);white-space:nowrap;margin-left:2px}
+  .inline-hint{font-size:14px;color:var(--muted);white-space:nowrap}
+
+  .estimate{height:40px;flex:0 0 40px;display:flex;align-items:flex-start;min-width:0}
+  .estimate.tall{height:60px;flex:0 0 60px}
+  .est-label{width:92px;flex:0 0 92px;font-size:15.5px;color:var(--text-2);line-height:20px}
+  .est-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:0;line-height:20px;margin-left:12px}
+  .est-main{font-size:15px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .est-sub{font-size:14.5px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+  .actions{height:32px;flex:0 0 32px;display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:auto}
+
+  /* ---------- 日志 ---------- */
+  .log{margin-top:12px;height:150px;flex:0 0 150px;border:1px solid var(--line-soft);border-radius:8px;background:var(--surface);position:relative;overflow:hidden;padding:10px 10px 10px 20px;display:flex;flex-direction:column;gap:7px}
+  .log::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--accent)}
+  .log-head{height:18px;flex:0 0 18px;display:flex;align-items:center;gap:6px}
+  .log-title{font-size:15px;font-weight:600;color:var(--accent-ink);white-space:nowrap}
+  .log-actions{margin-left:auto;display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--accent)}
+  .log-actions .muted{color:var(--faint)}
+  .log-body{flex:1;min-height:0;overflow:hidden;font-family:"Cascadia Mono","Consolas",monospace;font-size:12.5px;line-height:20px;color:var(--text-2);white-space:pre;display:flex;flex-direction:column}
+  .log-body .t{color:var(--muted)}
+  .log-body .ok{color:var(--success)}
+  .log-body .warn{color:var(--warning)}
+
+  .status{height:22px;flex:0 0 22px;margin-top:4px;display:flex;align-items:center;font-size:14.5px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+  .screen{display:none;flex-direction:column;flex:1;min-height:0}
+  .screen.on{display:flex}
+</style>
+</head>
+<body data-mode="backup">
+<div class="app">
+
+  <aside class="nav">
+    <div class="brand">
+      <div class="mark">文</div>
+      <div class="brand-text">
+        <div class="brand-name">文件工具箱</div>
+        <div class="brand-sub">r3.2.3 · Rust</div>
+      </div>
+    </div>
+
+    <div class="nav-scroll">
+      <div class="nav-cat">媒体处理</div>
+      <div class="nav-item"><span class="num">09</span>视频合并</div>
+      <div class="nav-item"><span class="num">10</span>视频横竖屏识别</div>
+      <div class="nav-item"><span class="num">11</span>音轨提取</div>
+      <div class="nav-item"><span class="num">14</span>视频字幕清理</div>
+
+      <div class="nav-cat">图片</div>
+      <div class="nav-item"><span class="num">12</span>WebP 转 JPG</div>
+      <div class="nav-item"><span class="num">13</span>图片压缩</div>
+
+      <div class="nav-cat">文本</div>
+      <div class="nav-item"><span class="num">15</span>图片生成 MD</div>
+      <div class="nav-item"><span class="num">16</span>TXT 转图片</div>
+      <div class="nav-item"><span class="num">17</span>TXT 合并</div>
+      <div class="nav-item"><span class="num">18</span>TXT 重命名</div>
+
+      <div class="nav-cat">备份</div>
+      <div class="nav-item"><span class="num">19</span>加密包分类</div>
+      <div class="nav-item active"><span class="num">20</span>ReSoBackup 备份</div>
+      <div class="nav-item"><span class="num">21</span>硬盘哈希扫描</div>
+      <div class="nav-item"><span class="num">22</span>Robocopy 极速复制</div>
+    </div>
+
+    <div class="nav-foot">
+      <div class="nav-status"><span class="dot ok"></span>本页无需 FFmpeg</div>
+      <div>设置</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="page-head">
+      <div class="page-title">20 ReSoBackup 备份</div>
+      <div class="page-sub">把文件切成 N 份，任意 K 份即可恢复；可选 AES-256-GCM 加密与隐藏文件名。</div>
+    </div>
+
+    <div class="mode-row">
+      <div class="seg" id="seg"><span data-mode="backup" class="on">备份</span><span data-mode="restore">恢复</span></div>
+      <div class="mode-hint">与 Go/Python 版逐字节兼容</div>
+    </div>
+
+    <section class="screen on" id="backup">
+      <div class="panel">
+        <div class="group">
+          <div class="fieldrow">
+            <div class="label">源文件：</div>
+            <div class="pathline">
+              <div class="input path">D:\导出\report.zip</div>
+              <button class="btn link">粘贴</button>
+              <button class="btn secondary">浏览...</button>
+            </div>
+          </div>
+          <div class="subline"><span class="dot ok"></span>2.10 GB · 可读</div>
+        </div>
+
+        <div class="group">
+          <div class="fieldrow">
+            <div class="label">输出目录：</div>
+            <div class="pathline">
+              <div class="input path">D:\Backup</div>
+              <button class="btn link">粘贴</button>
+              <button class="btn secondary">浏览...</button>
+            </div>
+          </div>
+          <div class="subline">留空 = 源文件所在目录</div>
+        </div>
+
+        <div class="group">
+          <div class="fieldrow">
+            <div class="label">分片：</div>
+            <div class="shares">
+              <div class="input num">8</div>
+              <span class="unit">份</span>
+              <span class="unit any">任意</span>
+              <div class="input num">5</div>
+              <span class="unit">份可恢复</span>
+              <div class="grow"></div>
+              <span class="hintright">单片约 420 MB</span>
+            </div>
+          </div>
+          <div class="subline">冗余 3 份（可丢失 3 份）· 存储膨胀约 1.60×</div>
+        </div>
+
+        <div class="group">
+          <div class="fieldrow">
+            <div class="label">加密：</div>
+            <label class="check"><span class="box on"></span>AES-256-GCM 加密</label>
+            <span class="pw-label">密码</span>
+            <div class="input pw">••••••••</div>
+            <label class="check"><span class="box"></span>隐藏文件名</label>
+          </div>
+          <div class="subline">加密后分片不可直接读取；隐藏文件名后前缀变为不可读串</div>
+        </div>
+
+        <div class="estimate">
+          <div class="est-label">预计</div>
+          <div class="est-text">
+            <div class="est-main">将生成 report.rs.001 … report.rs.008 + report.rsmeta</div>
+            <div class="est-sub">输出到 D:\Backup；不会修改或删除源文件</div>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button class="btn ghost">重置</button>
+          <button class="btn primary">开始备份</button>
+        </div>
+      </div>
+
+      <section class="log">
+        <div class="log-head">
+          <div class="log-title">运行日志</div>
+          <div class="log-actions"><span>自动换行</span><span>复制</span><span>清空</span><span class="muted">收起</span></div>
+        </div>
+        <div class="log-body">
+          <div><span class="t">10:42:01</span>  参数：8 片 / 阈值 5（冗余 3 份，膨胀约 1.60x）</div>
+          <div><span class="t">10:42:01</span>  输入：report.zip，2.10 GB；输出：D:\Backup</div>
+          <div><span class="t">10:42:02</span>  派生密钥完成（scrypt）；开始 RS 编码 8 份…</div>
+          <div><span class="t">10:42:07</span>  分片 4/8 已写入 D:\Backup\report.rs.004</div>
+          <div><span class="t">10:42:11</span>  <span class="ok">完成：8 片，元数据 report.rsmeta，耗时 9.4 秒</span></div>
+        </div>
+      </section>
+
+      <div class="status">已就绪 · 8 个分片 · 不会修改源文件</div>
+    </section>
+
+    <section class="screen" id="restore">
+      <div class="panel">
+        <div class="group tall">
+          <div class="fieldrow">
+            <div class="label">分片：</div>
+            <div class="pathline">
+              <div class="input path">D:\Backup\report.rsmeta</div>
+              <button class="btn link">粘贴</button>
+              <button class="btn secondary">浏览...</button>
+            </div>
+          </div>
+          <div class="subline"><span class="dot ok"></span>report.zip · 2.10 GB · 8 份 / 任意 5 份 · 已加密</div>
+          <div class="subline">支持 .rsmeta / .rs001 · 恢复后校验 SHA-256</div>
+        </div>
+
+        <div class="group">
+          <div class="fieldrow">
+            <div class="label">密码：</div>
+            <div class="pathline">
+              <div class="input pw">••••••••</div>
+              <span class="inline-hint">已加密，需填写</span>
+            </div>
+          </div>
+          <div class="subline">密码错误时不会清空输入，可直接重试</div>
+        </div>
+
+        <div class="group">
+          <div class="fieldrow">
+            <div class="label">输出目录：</div>
+            <div class="pathline">
+              <div class="input path">D:\Backup\rebuild</div>
+              <button class="btn link">粘贴</button>
+              <button class="btn secondary">浏览...</button>
+            </div>
+          </div>
+          <div class="subline">留空 = 分片目录\rebuild</div>
+        </div>
+
+        <div class="estimate tall">
+          <div class="est-label">预计</div>
+          <div class="est-text">
+            <div class="est-main">输出 D:\Backup\rebuild\report.zip</div>
+            <div class="est-sub">读取 5 个分片，合并后校验 SHA-256</div>
+            <div class="est-sub">目标已存在时自动加 _1，不覆盖</div>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button class="btn ghost">重置</button>
+          <button class="btn success">开始恢复</button>
+        </div>
+      </div>
+
+      <section class="log">
+        <div class="log-head">
+          <div class="log-title">运行日志</div>
+          <div class="log-actions"><span>自动换行</span><span>复制</span><span>清空</span><span class="muted">收起</span></div>
+        </div>
+        <div class="log-body">
+          <div><span class="t">10:51:18</span>  读取元数据 report.rsmeta：8 片 / 阈值 5 / 已加密</div>
+          <div><span class="t">10:51:18</span>  原文件名 report.zip；输出 D:\Backup\rebuild</div>
+          <div><span class="t">10:51:19</span>  校验分片头：8/8 可读；开始读取 5 个分片…</div>
+          <div><span class="t">10:51:21</span>  合并 5 个分片 → report.zip；校验 SHA-256…</div>
+          <div><span class="t">10:51:24</span>  <span class="ok">完成：D:\Backup\rebuild\report.zip，耗时 6.2 秒</span></div>
+        </div>
+      </section>
+
+      <div class="status">已就绪 · 需 5 个分片 · 输出不覆盖</div>
+    </section>
+  </main>
+
+</div>
+<script>
+  const seg = document.getElementById('seg');
+  function setMode(mode){
+    document.body.dataset.mode = mode;
+    document.querySelectorAll('.screen').forEach(el => el.classList.toggle('on', el.id === mode));
+    document.querySelectorAll('#seg span').forEach(el => el.classList.toggle('on', el.dataset.mode === mode));
+  }
+  seg.addEventListener('click', e => {
+    const target = e.target.closest('span[data-mode]');
+    if (target) setMode(target.dataset.mode);
+  });
+  const params = new URLSearchParams(location.search);
+  if (params.get('mode') === 'restore') setMode('restore');
+</script>
+</body>
+</html>
+
+

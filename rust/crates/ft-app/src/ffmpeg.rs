@@ -471,6 +471,56 @@ pub fn probe_audio_tracks(probe: &Path, path: &Path) -> Option<Vec<(String, Stri
     Some(tracks)
 }
 
+/// 一次 ffprobe 全量 JSON（streams + format）。
+///
+/// 视频信息（宽高、旋转、时长、pix_fmt、色彩、DOVI、音轨、字幕）全在这一个结果里。
+/// 单次调用约 80–110ms，几乎全是进程启动成本；按字段拆成多次调用会成倍变慢。
+pub fn probe_json(probe: &Path, path: &Path) -> Option<serde_json::Value> {
+    let args: Vec<String> = [
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_streams",
+        "-show_format",
+    ]
+    .iter()
+    .map(|item| item.to_string())
+    .chain([path.to_string_lossy().to_string()])
+    .collect();
+    let (code, text) = run(probe, &args).ok()?;
+    if code != 0 {
+        return None;
+    }
+    serde_json::from_str(&text).ok()
+}
+
+/// 流旋转角：优先 side_data（新 ffprobe），退回 tags.rotate；归一到 (-180, 180]。
+pub fn stream_rotation(stream: &serde_json::Value) -> i64 {
+    let raw = stream
+        .get("side_data_list")
+        .and_then(|item| item.as_array())
+        .and_then(|list| {
+            list.iter()
+                .find_map(|side| side.get("rotation").and_then(|value| value.as_f64()))
+        })
+        .or_else(|| {
+            stream
+                .get("tags")
+                .and_then(|tags| tags.get("rotate"))
+                .and_then(|value| value.as_str())
+                .and_then(|value| value.parse::<f64>().ok())
+        });
+    let Some(value) = raw else { return 0 };
+    let mut angle = value.round() as i64 % 360;
+    if angle > 180 {
+        angle -= 360;
+    } else if angle < -180 {
+        angle += 360;
+    }
+    angle
+}
+
 /// 读取 `key=value` 形式的流信息（`-of default=noprint_wrappers=1`）。
 pub fn probe_fields(probe: &Path, path: &Path, entries: &str, stream: Option<&str>) -> Option<String> {
     let mut args: Vec<String> = vec![

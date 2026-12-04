@@ -1,10 +1,10 @@
 # 文件工具箱 · Rust 桌面版
 
-Windows 上的本地批量文件处理合集：把 **21 个常用工具**放进同一个窗口，左侧纵向菜单切换即可使用。当前主线用 **Rust + Slint** 重写，所有操作都在本机完成，不联网、不上传文件。
+Windows 上的本地批量文件处理合集：把 **22 个常用工具**放进同一个窗口，左侧纵向菜单切换即可使用。当前主线用 **Rust + Slint** 重写，所有操作都在本机完成，不联网、不上传文件。
 
 > **设计原则：只做整理，不做破坏。** 移动、重命名、覆盖类操作都带防覆盖策略：同名跳过或自动改名、两阶段重命名、先预览后执行；宁可跳过，也不误删、误覆盖。
 
-当前版本：**r3.3.7** · [下载最新 Release](https://github.com/zero6363/fileTools/releases/latest)
+当前版本：**r3.3.8** · [下载最新 Release](https://github.com/zero6363/fileTools/releases/latest)
 
 ## 功能一览
 
@@ -31,6 +31,7 @@ Windows 上的本地批量文件处理合集：把 **21 个常用工具**放进�
 | 19 | ReSoBackup 备份 | Reed-Solomon 纠删码分片备份，任意 K 份即可恢复，可选 AES-256-GCM 加密 |
 | 20 | 硬盘哈希扫描 | 冷数据建档 + 增量校验：五种模式、差异跨页多选写回、多目录管理、跨库检索、镜像比对 |
 | 21 | Robocopy 极速复制 | 封装系统 Robocopy，多线程 `/MT`、断点续传 `/Z`，相同文件自动跳过 |
+| 22 | 硬盘分析 | 通过 Everything SDK + 网络索引，按创建 / 修改时间与大小范围统计文件夹增长排行 |
 
 ## 硬盘哈希扫描（20）
 
@@ -43,10 +44,26 @@ Windows 上的本地批量文件处理合集：把 **21 个常用工具**放进�
 - **长时间扫描不假死**：结果表只生成当前页 500 行，路径解析、库统计放到后台线程；实测枚举 `D:\` 52 万文件时窗口保持可响应。
 - **低速扫描**：默认开启，按约 50 MB/s 节流读取；取消状态在本次运行内保持，重启恢复默认开启。
 
+## 硬盘分析（22）
+
+回答「今天新增了什么、哪个文件夹涨得最多」，本机和 NAS 可以一起查。
+
+- **数据源**：本机 Everything 1.5 + Network Index；SDK 嵌入 exe，不需要额外安装客户端。
+- **搜索范围**：可直接输入路径或 Everything 高级语法；路径会按「包含子目录」自动转成递归前缀或 `parent:`，搜索过的范围自动进管理列表，下拉直接复用。
+- **范围条件**：创建时间、修改时间、文件大小各自独立勾选，均为范围搜索；未勾选的条件不会写进查询。
+- **查询阶段过滤**：`dc:` / `dm:`、`size:` 直接写进 Everything 搜索表达式，避免先全量拉回本地再筛。
+- **统计视图**：文件数与总大小合并为一行状态文字；文件夹增长排行（默认按所在文件夹汇总，按体积降序，页面展示前 50）。页面不再显示归档文件和时间分布。
+- **表格**：固定列宽、单行省略；文件夹行右击可「打开所在目录」，双击同效。
+- **导出**：CSV 含全部文件明细；页面不再显示文件明细和类型构成。
+- **默认**：创建时间勾选为今天，包含子目录默认勾选，文件夹排行默认按所在文件夹。
+- **前置条件**：Everything 需勾选 `Index date created`，并在「工具 → 选项 → 索引 → 网络」连上 NAS 的 Everything Server。
+
+详见 [硬盘分析设计说明](docs/disk-analysis.md)。
+
 ## 下载与运行
 
 - **系统**：Windows 10 / 11（64 位）。
-- **单文件 exe**：从 [Releases](https://github.com/zero6363/fileTools/releases/latest) 下载 `FileToolbox-Rust.exe`，放到任意文件夹双击运行，无需安装。
+- **单文件 exe**：从 [Releases](https://github.com/zero6363/fileTools/releases/latest) 下载 `文件工具箱.exe`，放到任意文件夹双击运行，无需安装。
 - **图片压缩**：把 `bin/mozjpeg/` 放在 exe 同目录；缺失时会回退到内置编码器。
 - **FFmpeg**：不内置。视频压制 / 合并 / 音轨提取需要系统 PATH 或程序目录旁的 `bin/ffmpeg/ffmpeg.exe`；没有 FFmpeg 不影响其它工具。
 - **配置与日志**：统一写入 `%APPDATA%\FileToolbox-Rust\`，不写系统目录；删除该目录即可恢复默认。
@@ -72,7 +89,7 @@ cargo build --release -p ft-app     # 构建 release
 - **UI**：Slint 1.19，单窗口 + 左侧导航，页面按需构建。
 - **业务**：Rust；SQLite（`rusqlite` bundled）保存哈希索引；FFmpeg 负责视频 / 音频处理。
 - **平台**：Windows 10 / 11 x64，静态 CRT；无 WebView2、无 Node/TS 构建步骤。
-- **测试**：`cargo test -p ft-app` 136 项通过；另有 Python ↔ Rust 差分脚本覆盖主要文件操作。
+- **测试**：`cargo test -p ft-app` 157 项通过；另有 Python ↔ Rust 差分脚本覆盖主要文件操作。
 
 ## 项目结构
 
@@ -111,5 +128,8 @@ fileTools/
 
 - [Rust 构建、打包、CLI 与模块说明](rust/README.md)
 - [哈希扫描 UI 交互规范](docs/ui/21-hashscan-ui-interactions.md)
+- [硬盘分析设计说明](docs/disk-analysis.md)
+- [硬盘分析 UI 交互与视觉调整方案](docs/disk-analysis-ui-review.md)
 - [Rust 迁移计划](docs/archive/rust-migration-plan.md)
 - [更新记录](https://github.com/zero6363/fileTools/releases)
+

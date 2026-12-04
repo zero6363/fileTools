@@ -1,0 +1,584 @@
+import { Theme } from "../theme.slint";
+import {
+    ChangeFolderRow,
+} from "../models.slint";
+import { PageHeader } from "../components/page-header.slint";
+import { TextField } from "../components/text-field.slint";
+import { Segmented } from "../components/segmented.slint";
+import { EditableCombo } from "../components/editable-combo.slint";
+import { Checkbox } from "../components/checkbox.slint";
+import { ChangeRootDialog } from "../components/change-root-dialog.slint";
+import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
+
+component FieldLabel inherits Text {
+    width: 92px;
+    font-size: 15.5px;
+    color: Theme.text-2;
+    vertical-alignment: center;
+}
+
+component TableHeadText inherits Text {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: Theme.faint;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component ChangePage inherits Rectangle {
+    in-out property <string> root-text: "";
+    in property <[string]> root-options: [];
+    in-out property <bool> created-enabled: true;
+    in-out property <string> created-start: "";
+    in-out property <string> created-end: "";
+    in-out property <int> created-preset-index: 0;
+    in-out property <bool> modified-enabled: false;
+    in-out property <string> modified-start: "";
+    in-out property <string> modified-end: "";
+    in-out property <int> modified-preset-index: -1;
+    in-out property <bool> size-enabled: false;
+    in-out property <string> size-min: "";
+    in-out property <string> size-max: "";
+    in-out property <bool> include-subdirs: true;
+    in-out property <int> group-mode: 1;
+    in-out property <bool> root-dialog-open: false;
+    in-out property <bool> running: false;
+    in-out property <string> status: "选择范围后开始分析；默认递归子目录，查今天新建的文件。";
+
+    in property <string> query-text: "";
+    in property <bool> has-result: false;
+
+    in property <[ChangeFolderRow]> folder-rows: [];
+
+    // 表格列宽：数字列固定，文件夹列吸收剩余宽度；长名称单行省略，不参与行高计算。
+    property <length> col-rank: 38px;
+    property <length> col-count: 64px;
+    property <length> col-size: 92px;
+    property <length> col-share: 210px;
+    property <length> col-folder-min: 260px;
+
+    property <int> selected-folder-index: -1;
+    property <bool> folder-menu-open: false;
+    property <int> folder-menu-index: -1;
+    property <length> folder-menu-x: 0px;
+    property <length> folder-menu-y: 0px;
+
+    callback open-folder(int);
+
+    callback browse-root();
+    callback paste-root();
+    callback created-preset-changed(int);
+    callback modified-preset-changed(int);
+    callback open-root-dialog();
+    callback close-root-dialog();
+    callback add-root-current();
+    callback browse-add-root();
+    callback remove-root(int);
+    callback set-root-current(int);
+    callback clear-roots();
+    callback group-mode-changed(int);
+    callback start();
+    callback export-csv();
+
+    background: Theme.white;
+
+    ScrollView {
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: max(page-body.preferred-height, max(self.height, 860px));
+        vertical-scrollbar-policy: as-needed;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+        page-body := VerticalLayout {
+            width: parent.width;
+            padding-top: Theme.page-pad-top;
+            padding-bottom: 16px;
+            padding-left: Theme.page-pad-x;
+            padding-right: Theme.page-pad-x;
+            spacing: 0px;
+
+            PageHeader {
+                title: "22 硬盘分析";
+                description: "按时间与大小范围筛选，统计文件夹增长排行；搜索范围支持 Everything 高级语法。";
+            }
+
+            Rectangle { height: 10px; background: transparent; }
+
+            // 查询条件
+            Rectangle {
+                height: self.preferred-height;
+                border-radius: Theme.radius-panel;
+                background: #fbfcff;
+                border-width: 1px;
+                border-color: Theme.line-soft;
+
+                VerticalLayout {
+                    padding-top: 14px;
+                    padding-bottom: 14px;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 9px;
+
+                    HorizontalLayout {
+                        height: 34px;
+                        spacing: 8px;
+
+                        FieldLabel { text: "搜索范围："; }
+                        EditableCombo {
+                            width: 370px;
+                            text <=> root.root-text;
+                            options: root.root-options;
+                            placeholder: "路径或 Everything 语法";
+                        }
+                        AppButton {
+                            label: "管理";
+                            kind: ButtonKind.secondary;
+                            clicked => { root.open-root-dialog(); }
+                        }
+                        AppButton {
+                            label: "浏览";
+                            kind: ButtonKind.secondary;
+                            clicked => { root.browse-root(); }
+                        }
+                        AppButton {
+                            label: "粘贴";
+                            kind: ButtonKind.link;
+                            clicked => { root.paste-root(); }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "自动加入";
+                            font-size: 13.5px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 34px;
+                        spacing: 8px;
+
+                        Rectangle { width: 92px; background: transparent; }
+                        Checkbox {
+                            width: 100px;
+                            label: "创建时间";
+                            checked <=> root.created-enabled;
+                        }
+                        TextField {
+                            width: 118px;
+                            text <=> root.created-start;
+                            enabled: root.created-enabled;
+                            placeholder: "YYYY-MM-DD";
+                            edited(value) => { root.created-preset-index = -1; }
+                        }
+                        Text {
+                            width: 18px;
+                            text: "至";
+                            font-size: 15px;
+                            color: Theme.faint;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TextField {
+                            width: 118px;
+                            text <=> root.created-end;
+                            enabled: root.created-enabled;
+                            placeholder: "YYYY-MM-DD";
+                            edited(value) => { root.created-preset-index = -1; }
+                        }
+                        Segmented {
+                            width: 230px;
+                            options: ["今天", "近 7 天", "近 30 天"];
+                            current-index <=> root.created-preset-index;
+                            enabled: root.created-enabled;
+                            changed(index) => { root.created-preset-changed(index); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 34px;
+                        spacing: 8px;
+
+                        Rectangle { width: 92px; background: transparent; }
+                        Checkbox {
+                            width: 100px;
+                            label: "修改时间";
+                            checked <=> root.modified-enabled;
+                        }
+                        TextField {
+                            width: 118px;
+                            text <=> root.modified-start;
+                            enabled: root.modified-enabled;
+                            placeholder: "YYYY-MM-DD";
+                            edited(value) => { root.modified-preset-index = -1; }
+                        }
+                        Text {
+                            width: 18px;
+                            text: "至";
+                            font-size: 15px;
+                            color: Theme.faint;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TextField {
+                            width: 118px;
+                            text <=> root.modified-end;
+                            enabled: root.modified-enabled;
+                            placeholder: "YYYY-MM-DD";
+                            edited(value) => { root.modified-preset-index = -1; }
+                        }
+                        Segmented {
+                            width: 230px;
+                            options: ["今天", "近 7 天", "近 30 天"];
+                            current-index <=> root.modified-preset-index;
+                            enabled: root.modified-enabled;
+                            changed(index) => { root.modified-preset-changed(index); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 34px;
+                        spacing: 8px;
+
+                        Rectangle { width: 92px; background: transparent; }
+                        Checkbox {
+                            width: 100px;
+                            label: "文件大小";
+                            checked <=> root.size-enabled;
+                        }
+                        TextField {
+                            width: 78px;
+                            text <=> root.size-min;
+                            enabled: root.size-enabled;
+                            placeholder: "最小";
+                        }
+                        Text {
+                            width: 26px;
+                            text: "MB";
+                            font-size: 14px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            width: 18px;
+                            text: "至";
+                            font-size: 15px;
+                            color: Theme.faint;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TextField {
+                            width: 78px;
+                            text <=> root.size-max;
+                            enabled: root.size-enabled;
+                            placeholder: "最大";
+                        }
+                        Text {
+                            width: 26px;
+                            text: "MB";
+                            font-size: 14px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                        }
+                        Checkbox {
+                            width: 126px;
+                            label: "包含子目录";
+                            checked <=> root.include-subdirs;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "不勾选 = parent:";
+                            font-size: 13px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 34px;
+                        spacing: 10px;
+
+                        Rectangle { width: 92px; background: transparent; }
+                        AppButton {
+                            label: root.running ? "分析中…" : "开始分析";
+                            kind: ButtonKind.primary;
+                            enabled: !root.running;
+                            clicked => { root.start(); }
+                        }
+                        AppButton {
+                            label: "导出 CSV";
+                            kind: ButtonKind.secondary;
+                            enabled: root.has-result && !root.running;
+                            clicked => { root.export-csv(); }
+                        }
+                    }
+
+                    Text {
+                        height: 22px;
+                        text: root.status;
+                        font-size: 14.5px;
+                        color: root.running
+                            ? Theme.accent-ink
+                            : (root.has-result ? Theme.text-2 : Theme.faint);
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if root.query-text != "" : Text {
+                        height: 18px;
+                        text: "Everything：\{root.query-text}";
+                        font-size: 13px;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            Rectangle { height: 12px; background: transparent; }
+
+            // 文件夹增长排行
+            Rectangle {
+                height: root.folder-rows.length == 0
+                    ? 220px
+                    : 42px + 32px + 2px + Math.min(6, root.folder-rows.length) * 36px + 10px;
+                border-radius: Theme.radius-panel;
+                background: Theme.white;
+                border-width: 1px;
+                border-color: Theme.line;
+
+                VerticalLayout {
+                    spacing: 0;
+
+                    HorizontalLayout {
+                        height: 42px;
+                        padding-left: 14px;
+                        padding-right: 12px;
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "文件夹增长排行";
+                            font-size: 16px;
+                            font-weight: 600;
+                            color: Theme.ink;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            width: 74px;
+                            text: "按体积占比";
+                            font-size: 13px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                        Segmented {
+                            width: 178px;
+                            options: ["一级文件夹", "所在文件夹"];
+                            current-index <=> root.group-mode;
+                            changed(index) => { root.group-mode-changed(index); }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.line-soft; }
+
+                    Rectangle {
+                        height: 32px;
+                        background: Theme.surface-subtle;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 10px;
+
+                            TableHeadText { width: root.col-rank; text: "#"; }
+                            TableHeadText { horizontal-stretch: 1; text: "文件夹"; }
+                            TableHeadText { width: root.col-count; text: "文件数"; horizontal-alignment: right; }
+                            TableHeadText { width: root.col-size; text: "体积"; horizontal-alignment: right; }
+                            TableHeadText { width: root.col-share; text: "占比"; }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.line-soft; }
+
+                    if root.folder-rows.length == 0 : Text {
+                        vertical-stretch: 1;
+                        text: root.has-result
+                            ? "该范围内没有匹配文件。试试关闭时间或大小条件，或检查搜索范围。"
+                            : "还没有分析结果。选择范围后点击“开始分析”。";
+                        font-size: 14.5px;
+                        color: Theme.faint;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    if root.folder-rows.length > 0 : ListView {
+                        vertical-stretch: 1;
+                        content-height: root.folder-rows.length * 36px;
+                        vertical-scrollbar-policy: as-needed;
+
+                        for row[index] in root.folder-rows : Rectangle {
+                            height: 36px;
+                            background: root.selected-folder-index == index
+                                ? Theme.selected
+                                : (row-touch.has-hover ? Theme.hover : Theme.white);
+
+                            row-touch := TouchArea {
+                                height: parent.height;
+                                mouse-cursor: pointer;
+                                pointer-event(event) => {
+                                    if (event.kind == PointerEventKind.up
+                                        && event.button == PointerEventButton.right) {
+                                        root.selected-folder-index = index;
+                                        root.folder-menu-index = index;
+                                        root.folder-menu-x = self.absolute-position.x + self.mouse-x - root.absolute-position.x;
+                                        root.folder-menu-y = self.absolute-position.y + self.mouse-y - root.absolute-position.y;
+                                        root.folder-menu-open = true;
+                                    } else if (event.kind == PointerEventKind.up
+                                        && event.button == PointerEventButton.left) {
+                                        root.selected-folder-index = index;
+                                    }
+                                }
+                                double-clicked => { root.open-folder(index); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 10px;
+
+                                Text {
+                                    width: root.col-rank;
+                                    text: row.rank;
+                                    font-size: 13.5px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    min-width: root.col-folder-min;
+                                    height: parent.height;
+                                    text: row.folder;
+                                    font-size: 14px;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    wrap: no-wrap;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    width: root.col-count;
+                                    text: row.count;
+                                    font-size: 14px;
+                                    color: Theme.text-2;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    width: root.col-size;
+                                    text: row.size;
+                                    font-size: 14px;
+                                    color: Theme.text-2;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                HorizontalLayout {
+                                    width: root.col-share;
+                                    height: parent.height;
+                                    spacing: 8px;
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 8px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 4px;
+                                        background: Theme.line-soft;
+
+                                        Rectangle {
+                                            x: 0px;
+                                            width: parent.width * row.share;
+                                            height: parent.height;
+                                            border-radius: 4px;
+                                            background: Theme.accent;
+                                        }
+                                    }
+                                    Text {
+                                        width: 54px;
+                                        text: row.percent;
+                                        font-size: 13px;
+                                        color: Theme.text-2;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                y: parent.height - 1px;
+                                width: parent.width;
+                                height: 1px;
+                                background: Theme.line-soft;
+                            }
+                        }
+                    }
+                }
+            }
+
+        }
+    }
+
+    // 文件夹排行右键菜单
+    if root.folder-menu-open : TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.folder-menu-open = false; }
+    }
+
+    if root.folder-menu-open : Rectangle {
+        x: Math.max(4px, Math.min(root.folder-menu-x, root.width - 184px));
+        y: Math.max(4px, Math.min(root.folder-menu-y, root.height - 52px));
+        width: 184px;
+        height: 44px;
+        border-radius: Theme.radius-control;
+        border-width: 1px;
+        border-color: Theme.line-soft;
+        background: Theme.white;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: Theme.shadow-menu;
+        drop-shadow-offset-y: 3px;
+
+        Text {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            text: "打开所在目录";
+            font-size: 15px;
+            color: Theme.text-2;
+            vertical-alignment: center;
+        }
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: pointer;
+            clicked => {
+                root.folder-menu-open = false;
+                root.open-folder(root.folder-menu-index);
+            }
+        }
+    }
+
+    if root.root-dialog-open : ChangeRootDialog {
+        open: true;
+        roots: root.root-options;
+        add-current => { root.add-root-current(); }
+        browse-add => { root.browse-add-root(); }
+        remove(index) => { root.remove-root(index); }
+        set-current(index) => { root.set-root-current(index); }
+        clear => { root.clear-roots(); }
+        close => { root.close-root-dialog(); }
+    }
+}

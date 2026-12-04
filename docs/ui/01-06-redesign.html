@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文件工具箱 · 01–06 界面与交互优化预览（1204×761）</title>
+<style>
+  :root{
+    --ink:#171a2b; --text:#232838; --text-2:#363d53; --text-3:#4a546c;
+    --muted:#4f5870; --faint:#687188;
+    --line:#d6dae7; --line-soft:#e6e9f2; --field:#c9cfe0;
+    --nav:#f7f8fc; --hover:#eff2fb; --selected:#e8ecf9;
+    --accent:#4655b8; --accent-ink:#333e97; --accent-soft:#eceffb;
+    --chip:#f1f3f9; --success:#1d6b46; --warn:#8a5a12; --danger:#a33a3a;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:1204px;height:761px;overflow:hidden}
+  body{background:#fff;color:var(--text);font-family:"Microsoft YaHei UI","Microsoft YaHei",sans-serif;font-size:16px;line-height:1.4;-webkit-font-smoothing:antialiased}
+  .screen{display:none;width:1204px;height:761px}
+  .screen.on{display:flex}
+
+  /* ---------- 侧栏 ---------- */
+  .nav{width:268px;flex:0 0 268px;background:var(--nav);border-right:1px solid var(--line);display:flex;flex-direction:column}
+  .brand{height:62px;flex:0 0 62px;padding:0 20px;display:flex;align-items:center;gap:10px}
+  .mark{width:36px;height:36px;border-radius:8px;background:var(--accent-soft);color:var(--accent-ink);font-size:20px;font-weight:600;display:flex;align-items:center;justify-content:center}
+  .brand-text{display:flex;flex-direction:column;gap:1px}
+  .brand-name{font-size:20px;font-weight:600;color:var(--ink);line-height:1.1}
+  .brand-sub{font-size:14px;color:var(--muted);line-height:1.2}
+  .nav-scroll{flex:1;min-height:0;overflow:hidden;position:relative}
+  .nav-scroll::after{content:"";position:absolute;right:3px;top:0;width:3px;height:62%;border-radius:2px;background:#dfe3ee}
+  .nav-slot{display:block}
+  .nav-cat{height:30px;display:flex;align-items:center;padding:0 20px;font-size:15px;font-weight:500;color:var(--muted)}
+  .nav-item{position:relative;height:36px;display:flex;align-items:center;gap:8px;padding:0 14px 0 20px;font-size:18px;color:var(--text-3)}
+  .nav-item .num{width:24px;flex:0 0 24px;font-size:15px;color:var(--faint);font-variant-numeric:tabular-nums}
+  .nav-item.active{background:var(--accent-soft);color:#1b2140;font-weight:600}
+  .nav-item.active::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent)}
+  .nav-item.active .num{color:var(--accent-ink)}
+  .nav-foot{height:48px;flex:0 0 48px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 20px;font-size:14px;color:var(--muted)}
+  .nav-status{display:flex;align-items:center;gap:7px}
+  .dot{display:inline-block;width:6px;height:6px;border-radius:50%;flex:0 0 6px;background:#9aa3b8;vertical-align:1px}
+  .dot.ok{background:var(--success)} .dot.run{background:var(--accent)} .dot.warn{background:var(--warn)} .dot.bad{background:var(--danger)}
+
+  /* ---------- 主区 ---------- */
+  .main{flex:1;min-width:0;height:761px;padding:28px 40px 0;display:flex;flex-direction:column}
+  .page-head{height:66px;flex:0 0 66px;display:flex;align-items:flex-start;justify-content:space-between;gap:20px}
+  .page-title{font-size:27px;font-weight:600;color:var(--ink);line-height:32px}
+  .page-sub{margin-top:4px;font-size:16px;color:var(--muted);line-height:22px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:760px}
+  .head-link{font-size:15px;color:var(--accent-ink);padding-top:6px;white-space:nowrap}
+  .content{flex:1;min-height:0;padding-top:12px;padding-bottom:10px;display:flex;flex-direction:column;gap:10px;overflow:hidden}
+
+  /* ---------- 表单 ---------- */
+  .form{width:856px;display:flex;flex-direction:column;gap:8px}
+  .row{display:grid;grid-template-columns:100px 1fr;gap:12px;align-items:center;min-height:32px}
+  .label{font-size:15.5px;color:var(--text-2)}
+  .pathline{display:flex;align-items:center;gap:8px;min-width:0}
+  .field{height:32px;border:1px solid var(--field);border-radius:6px;background:#fff;display:flex;align-items:center;padding:0 10px;font-size:16px;color:var(--ink);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .field.mono{font-family:"Cascadia Mono","Consolas",monospace;font-size:14.5px;color:var(--text-2)}
+  .field.grow{flex:1}
+  .field .chev{margin-left:auto;color:var(--faint);font-size:12px;padding-left:8px}
+  .field.focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(70,85,184,.14)}
+  .btn{height:32px;padding:0 13px;border-radius:6px;border:1px solid transparent;background:#fff;color:var(--text);font-family:inherit;font-size:16px;font-weight:500;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+  .btn.secondary{border-color:var(--field)}
+  .btn.primary{background:var(--accent);color:#fff}
+  .btn.danger{background:var(--danger);color:#fff}
+  .btn.ghost{background:transparent;color:var(--text-2)}
+  .btn.link{background:transparent;color:var(--accent);padding:0 3px}
+  .btn.sm{height:28px;font-size:14.5px;padding:0 10px}
+  .btn[disabled]{opacity:.45}
+  .hint{font-size:14.5px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .subline{display:flex;align-items:center;gap:7px;font-size:14.5px;color:var(--muted);margin-left:112px;margin-top:-2px}
+  .checkline{display:flex;align-items:center;gap:26px;padding-left:112px;height:26px}
+  .check{display:inline-flex;align-items:center;gap:8px;font-size:15.5px;color:var(--text-2);white-space:nowrap}
+  .box{display:inline-block;width:14px;height:14px;flex:0 0 14px;border:1px solid #98a0b6;border-radius:3px;background:#fff;position:relative;vertical-align:-2px}
+  .box.on{background:var(--accent);border-color:var(--accent)}
+  .box.on::after{content:"";position:absolute;left:4px;top:1px;width:4px;height:8px;border-right:1.5px solid #fff;border-bottom:1.5px solid #fff;transform:rotate(45deg)}
+
+  .seg{display:inline-flex;height:32px;padding:3px;gap:3px;background:var(--chip);border:1px solid var(--line);border-radius:6px}
+  .seg span{height:24px;padding:0 14px;border-radius:4px;display:flex;align-items:center;font-size:15.5px;color:var(--text-3);white-space:nowrap}
+  .seg span.on{background:#fff;color:var(--accent-ink);font-weight:600;border:1px solid var(--line-soft)}
+  .seg.fill{display:flex;width:100%}
+  .seg.fill span{flex:1;justify-content:center;padding:0 8px}
+
+  .numfield{width:140px;height:32px;border:1px solid var(--field);border-radius:6px;display:flex;align-items:center;overflow:hidden;background:#fff}
+  .numval{flex:1;text-align:center;font-size:16px;color:var(--ink);font-variant-numeric:tabular-nums}
+  .numstep{width:28px;height:100%;border-left:1px solid var(--line-soft);display:flex;align-items:center;justify-content:center;font-size:15px;color:var(--muted)}
+
+  .chips{display:flex;align-items:center;gap:6px}
+  .chip{height:26px;padding:0 10px;border:1px solid var(--line);border-radius:4px;background:#fff;font-size:14px;color:var(--muted);display:flex;align-items:center}
+  .chip.on{background:var(--accent-soft);border-color:#c9cfe0;color:var(--accent-ink);font-weight:600}
+
+  /* ---------- 计划 / 信息 ---------- */
+  .plan{min-height:70px;background:#fbfbfe;border:1px solid var(--line);border-radius:8px;padding:10px 14px;display:flex;align-items:center;gap:14px}
+  .plan-tag{font-size:15px;font-weight:600;color:var(--accent-ink);white-space:nowrap}
+  .plan-main{font-size:16px;color:var(--ink);line-height:1.35}
+  .plan-sub{font-size:14px;color:var(--faint);margin-top:3px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:620px}
+  .plan .grow{flex:1}
+
+  .statline{display:flex;align-items:center;gap:22px;font-size:15px;color:var(--muted);height:34px}
+  .statline b{font-size:17px;color:var(--ink);font-weight:600;margin-right:3px;font-variant-numeric:tabular-nums}
+  .statline .ok{color:var(--success)} .statline .warn{color:var(--warn)}
+
+  /* ---------- 日志 ---------- */
+  .log{flex:0 0 48px;border:1px solid var(--line-soft);border-radius:8px;background:var(--chip);overflow:hidden;margin-top:auto}
+  .log.open{flex:0 0 150px}
+  .log.fill{flex:1;min-height:150px;display:flex;flex-direction:column}
+  .log.fill .log-body{flex:1}
+  .log-head{height:46px;display:flex;align-items:center;gap:8px;padding:0 12px 0 16px;border-left:4px solid var(--accent);font-size:15px;font-weight:600;color:var(--accent-ink)}
+  .log-count{font-size:13.5px;font-weight:400;color:var(--faint)}
+  .log .grow{flex:1}
+  .log-act{font-size:13px;color:var(--faint);padding:0 6px;height:20px;display:flex;align-items:center;border-radius:3px}
+  .log-act.on{color:var(--accent)}
+  .log-body{padding:0 16px 10px 20px;font-family:"Cascadia Mono","Consolas",monospace;font-size:13.5px;line-height:22px;color:var(--text-2);background:#fbfbfe;border-top:1px solid var(--line-soft)}
+  .log-body .t{color:var(--faint);margin-right:10px}
+  .log-body .ok{color:var(--success)}
+
+  /* ---------- 表格 / 列表 ---------- */
+  .table{border:1px solid var(--line);border-radius:8px;overflow:hidden;display:flex;flex-direction:column;min-height:0;background:#fff}
+  .thead,.trow{display:grid;align-items:center;padding:0 12px}
+  .thead{height:34px;flex:0 0 34px;background:#f2f4fa;border-bottom:1px solid var(--line);font-size:14px;font-weight:600;color:var(--text-3)}
+  .trow{height:34px;flex:0 0 34px;border-bottom:1px solid var(--line-soft);font-size:15px;color:var(--text)}
+  .trow:last-child{border-bottom:0}
+  .thead>div:first-child,.trow>div:first-child{display:flex;align-items:center}
+  .plan b,.statline b{font-weight:600}
+  .trow.hover{background:var(--hover)}
+  .trow .mono{font-family:"Cascadia Mono","Consolas",monospace;font-size:14px;color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .muted{color:var(--faint)}
+  .toolbar{height:40px;flex:0 0 40px;display:flex;align-items:center;gap:10px;font-size:15px;color:var(--muted)}
+  .toolbar .grow{flex:1}
+
+  /* ---------- 双列表 ---------- */
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:10px;flex:1;min-height:0}
+  .list{border:1px solid var(--line-soft);border-radius:8px;background:#f2f4fa;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+  .list-head{height:34px;flex:0 0 34px;padding:0 12px;display:flex;align-items:center;justify-content:space-between;font-size:14.5px;font-weight:600;color:var(--muted);border-bottom:1px solid var(--line-soft)}
+  .list-head .n{font-size:13px;font-weight:400;color:var(--faint)}
+  .list-body{flex:1;min-height:0;background:#fff;overflow:hidden;padding-top:2px}
+  .list-row{height:32px;display:flex;align-items:center;padding:0 10px;font-size:14.5px;color:var(--text-2);font-family:"Cascadia Mono","Consolas",monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .list-row.hover{background:var(--hover)}
+  .list-row.muted{color:var(--faint)}
+  .hbar{height:10px;flex:0 0 10px;display:flex;align-items:center;padding:0 12px;background:#fff;border-top:1px solid var(--line-soft)}
+  .hbar .track{flex:1;height:3px;border-radius:2px;background:#e2e6f0;position:relative}
+  .hbar .thumb{position:absolute;left:0;top:0;height:3px;width:56%;border-radius:2px;background:#b3bbcf}
+
+  /* ---------- 标签页 ---------- */
+  .tabs{height:36px;flex:0 0 36px;display:flex;align-items:flex-end;gap:2px;border-bottom:1px solid var(--line-soft)}
+  .tab{height:34px;padding:0 10px;display:flex;align-items:center;gap:7px;font-size:15.5px;color:var(--muted);border-bottom:2px solid transparent;white-space:nowrap}
+  .tab b{font-size:14px;font-weight:600;color:var(--text-3);font-variant-numeric:tabular-nums}
+  .tab.on{color:var(--accent-ink);font-weight:600;border-bottom-color:var(--accent)}
+  .tab.on b{color:var(--accent-ink)}
+  .search{margin-left:auto;width:210px;height:30px;border:1px solid var(--field);border-radius:6px;background:#fff;display:flex;align-items:center;padding:0 9px;font-size:14px;color:var(--faint);gap:6px}
+  .search .ico{margin-left:auto;color:var(--text-3);font-size:15px}
+
+  /* ---------- 示例条 ---------- */
+  .example{min-height:44px;border:1px solid var(--line-soft);border-radius:6px;background:#fff;display:flex;align-items:center;gap:10px;padding:0 12px;font-size:14px;color:var(--muted)}
+  .example .mono{font-family:"Cascadia Mono","Consolas",monospace;font-size:14px;color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .example .arrow{color:var(--faint)}
+  .example .new{color:var(--accent-ink);font-weight:500}
+  .example .grow{flex:1}
+
+  /* ---------- 弹层之外的动作条 ---------- */
+  .actionbar{height:58px;flex:0 0 58px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:16px}
+  .note{font-size:15px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .actions{display:flex;align-items:center;gap:8px}
+
+  /* ---------- 06 分段 ---------- */
+  .selbar{height:46px;flex:0 0 46px;background:#fbfbfe;border:1px solid var(--line-soft);border-radius:8px;display:flex;align-items:center;gap:10px;padding:0 14px}
+  .badge{width:22px;height:22px;border-radius:50%;background:var(--accent-soft);color:var(--accent-ink);font-size:13px;font-weight:600;display:flex;align-items:center;justify-content:center;flex:0 0 22px}
+  .stage-title{font-size:16px;font-weight:600;color:var(--ink);white-space:nowrap}
+  .selbar .meta{font-size:15px;color:var(--muted)}
+  .selbar .grow{flex:1}
+  .stage-head{height:26px;flex:0 0 26px;display:flex;align-items:center;gap:8px}
+  .stage-head .grow{flex:1}
+  .stage-head .right{font-size:14.5px;color:var(--faint);white-space:nowrap}
+  .ins{background:var(--accent-soft);color:var(--accent-ink);border-radius:3px;padding:0 2px}
+  .warn-dot{width:6px;height:6px;border-radius:50%;background:var(--warn);display:inline-block;margin-right:6px;vertical-align:1px}
+</style>
+</head>
+<body>
+
+<!-- ============ 01 文件分组 ============ -->
+<section class="screen" data-p="1">
+  <aside class="nav">
+    <div class="brand"><div class="mark">文</div><div class="brand-text"><div class="brand-name">文件工具箱</div><div class="brand-sub">r3.2.3 · Rust</div></div></div>
+    <div class="nav-scroll"><div class="nav-slot" data-active="01"></div></div>
+    <div class="nav-foot"><div class="nav-status"><span class="dot"></span>本页无需 FFmpeg</div><span>设置</span></div>
+  </aside>
+  <main class="main">
+    <div class="page-head"><div><div class="page-title">01 文件分组</div><div class="page-sub">按数量或修改月份分到子文件夹，原文件不覆盖。</div></div><div class="head-link">使用说明</div></div>
+    <div class="content">
+      <div class="form">
+        <div class="row"><div class="label">源目录：</div><div class="pathline"><div class="field mono grow">D:\待整理\2026 旅行照片</div><button class="btn secondary">浏览</button><button class="btn link">粘贴</button></div></div>
+        <div class="subline"><span class="dot ok"></span>已读取 2,847 个 .jpg（含 12 个子文件夹）· 23 个同名文件将跳过</div>
+        <div class="row"><div class="label">分组方式：</div><div style="display:flex;align-items:center;gap:14px"><div class="seg"><span class="on">按数量分组</span><span>按年月分组</span></div><span class="hint">按数量：每 N 个一组，最后一组不足也单独成组</span></div></div>
+        <div class="row"><div class="label">文件后缀：</div><div style="display:flex;align-items:center;gap:14px"><div class="field" style="width:200px">.jpg<span class="chev">▾</span></div><span class="hint">可直接输入；* = 全部文件</span></div></div>
+        <div class="row"><div class="label">每组数量：</div><div style="display:flex;align-items:center;gap:10px"><div class="numfield"><span class="numval">1500</span><span class="numstep">−</span><span class="numstep">+</span></div><span style="font-size:15.5px;color:var(--text-3)">个 / 组</span><div class="chips"><span class="chip">500</span><span class="chip">1000</span><span class="chip on">1500</span><span class="chip">2000</span></div></div></div>
+        <div class="row"><div class="label">文件夹前缀：</div><div style="display:flex;align-items:center;gap:14px"><div class="field" style="width:200px">jpg</div><span class="hint">生成 jpg_1、jpg_2 …；改后缀时自动跟随，手动改过后不再覆盖</span></div></div>
+        <div class="row"><div class="label">排序方式：</div><div style="display:flex;align-items:center;gap:10px"><div class="field" style="width:150px">文件名<span class="chev">▾</span></div><div class="field" style="width:108px">升序<span class="chev">▾</span></div><span class="hint">先按此顺序排列，再依次切分</span></div></div>
+        <div class="checkline"><span class="check"><span class="box on"></span>包含子文件夹</span><span class="hint">勾选后子目录文件会平铺进目标组，不保留原层级</span></div>
+        <div class="plan" style="margin-top:4px">
+          <div class="plan-tag">预计结果</div>
+          <div><div class="plan-main">将创建 <b>2</b> 个文件夹：jpg_1（1,500 个）· jpg_2（1,347 个）</div><div class="plan-sub">12 个子文件夹已平铺计入；跳过 23 个同名文件；不会覆盖、不删除原文件</div></div>
+          <div class="grow"></div><button class="btn link">重新统计</button>
+        </div>
+      </div>
+      <div class="log fill open">
+        <div class="log-head">运行日志<span class="log-count">4 条</span><span class="grow"></span><span class="log-act on">自动换行</span><span class="log-act">复制</span><span class="log-act">清空</span><span class="log-act">收起</span></div>
+        <div class="log-body">
+          <div><span class="t">10:42:03</span>扫描完成 · 2,847 个 .jpg（含 12 个子文件夹）</div>
+          <div><span class="t">10:42:03</span>排序：文件名 + 升序；分组：每 1,500 个一组</div>
+          <div><span class="t">10:42:03</span>发现 23 个同名文件，执行时自动跳过</div>
+          <div><span class="t">10:42:04</span><span class="ok">预计创建 2 个文件夹，预计耗时 3 秒</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="actionbar"><div class="note">已就绪 · 2,847 个文件 · 2 个分组</div><div class="actions"><button class="btn primary">开始分组</button></div></div>
+  </main>
+</section>
+
+<!-- ============ 02 文件名添加路径 ============ -->
+<section class="screen" data-p="2">
+  <aside class="nav">
+    <div class="brand"><div class="mark">文</div><div class="brand-text"><div class="brand-name">文件工具箱</div><div class="brand-sub">r3.2.3 · Rust</div></div></div>
+    <div class="nav-scroll"><div class="nav-slot" data-active="02"></div></div>
+    <div class="nav-foot"><div class="nav-status"><span class="dot"></span>本页无需 FFmpeg</div><span>设置</span></div>
+  </aside>
+  <main class="main">
+    <div class="page-head"><div><div class="page-title">02 文件名添加路径</div><div class="page-sub">把目录层级写进文件名，先预览再执行；路径超 255 字符跳过。</div></div><div class="head-link">使用说明</div></div>
+    <div class="content">
+      <div class="form" style="gap:8px">
+        <div class="row"><div class="label">源目录：</div><div class="pathline"><div class="field mono grow">D:\照片库\2026</div><button class="btn secondary">浏览</button><button class="btn link">粘贴</button></div></div>
+        <div class="subline"><span class="dot ok"></span>将读取 1,204 个文件 · 2 层子目录</div>
+        <div class="checkline"><span class="check"><span class="box on"></span>递归子目录</span><span class="check"><span class="box on"></span>带上输入文件夹名称</span></div>
+        <div class="example"><span>命名示例</span><span class="mono">2026\01 春节\IMG_0001.JPG</span><span class="arrow">→</span><span class="mono new">2026-01 春节-IMG_0001.JPG</span><span class="grow"></span><span>用 “-” 连接层级；后缀不变</span></div>
+      </div>
+      <div class="tabs">
+        <div class="tab on">全部 <b>1,204</b></div><div class="tab">将变更 <b>1,198</b></div><div class="tab">超长跳过 <b>3</b></div><div class="tab">未变更 <b>3</b></div>
+        <div class="search">搜索路径<input readonly class="ico" value="⌕" style="border:0;background:transparent;width:18px;font-size:15px;color:#4a546c"></div>
+      </div>
+      <div class="pair" style="flex:1;min-height:0">
+        <div class="list">
+          <div class="list-head">原名（相对路径）<span class="n">1,204</span></div>
+          <div class="list-body">
+            <div class="list-row">2026\01 春节\IMG_0001.JPG</div>
+            <div class="list-row">2026\01 春节\IMG_0002.JPG</div>
+            <div class="list-row">2026\02 元宵\DSC_0421.JPG</div>
+            <div class="list-row hover">2026\02 元宵\初一\DSC_0422.JPG</div>
+            <div class="list-row">2026\03 清明\P1002398.JPG</div>
+            <div class="list-row">2026\03 清明\素材\P1002399.JPG</div>
+            <div class="list-row">2026\04 劳动节\VID_001.mp4</div>
+            <div class="list-row">2026\04 劳动节\VID_002.mp4</div>
+          </div>
+          <div class="hbar"><div class="track"><div class="thumb"></div></div></div>
+        </div>
+        <div class="list">
+          <div class="list-head">改名后（相对路径）<span class="n">1,198 项待执行</span></div>
+          <div class="list-body">
+            <div class="list-row">2026-01 春节-IMG_0001.JPG</div>
+            <div class="list-row">2026-01 春节-IMG_0002.JPG</div>
+            <div class="list-row">2026-02 元宵-DSC_0421.JPG</div>
+            <div class="list-row hover">2026-02 元宵-初一-DSC_0422.JPG</div>
+            <div class="list-row">2026-03 清明-P1002398.JPG</div>
+            <div class="list-row">2026-03 清明-素材-P1002399.JPG</div>
+            <div class="list-row">2026-04 劳动节-VID_001.mp4</div>
+            <div class="list-row">2026-04 劳动节-VID_002.mp4</div>
+          </div>
+          <div class="hbar"><div class="track"><div class="thumb" style="width:44%"></div></div></div>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;height:22px;font-size:14.5px;color:var(--faint)"><span>预览于 10:42 · 1,198 项待执行 · 3 项超长将跳过</span><span class="grow"></span><span style="color:var(--accent-ink)">查看跳过项</span></div>
+      <div class="log"><div class="log-head">运行日志<span class="log-count">0 条</span><span class="grow"></span><span class="log-act on">自动换行</span><span class="log-act">复制</span><span class="log-act">清空</span><span class="log-act">展开</span></div></div>
+    </div>
+    <div class="actionbar"><div class="note">预览已生成，执行前请确认清单</div><div class="actions"><button class="btn ghost">清空预览</button><button class="btn secondary">重新预览</button><button class="btn primary">执行重命名</button></div></div>
+  </main>
+</section>
+
+<!-- ============ 03 移动到根目录 ============ -->
+<section class="screen" data-p="3">
+  <aside class="nav">
+    <div class="brand"><div class="mark">文</div><div class="brand-text"><div class="brand-name">文件工具箱</div><div class="brand-sub">r3.2.3 · Rust</div></div></div>
+    <div class="nav-scroll"><div class="nav-slot" data-active="03"></div></div>
+    <div class="nav-foot"><div class="nav-status"><span class="dot"></span>本页无需 FFmpeg</div><span>设置</span></div>
+  </aside>
+  <main class="main">
+    <div class="page-head"><div><div class="page-title">03 移动到根目录</div><div class="page-sub">把子目录文件统一上移到根目录；默认跳过同名，不覆盖。</div></div><div class="head-link">使用说明</div></div>
+    <div class="content">
+      <div class="form">
+        <div class="row"><div class="label">根目录：</div><div class="pathline"><div class="field mono grow">D:\下载\合集</div><button class="btn secondary">浏览</button><button class="btn link">粘贴</button></div></div>
+        <div class="subline"><span class="dot ok"></span>已发现 1,204 个文件 · 87 个空文件夹 · 23 个同名冲突</div>
+        <div class="row"><div class="label">范围：</div><div style="display:flex;align-items:center;gap:14px"><div class="seg"><span class="on">所有层级</span><span>仅一级</span></div><span class="hint">所有层级：递归收集全部子目录里的文件</span></div></div>
+        <div class="row"><div class="label">同名文件：</div><div style="display:flex;align-items:center;gap:14px"><div class="seg"><span class="on">跳过</span><span>自动重命名</span></div><span class="hint">跳过时原文件保留在原子目录，不移动</span></div></div>
+        <div class="checkline"><span class="check"><span class="box on"></span>移动完成后删除空的子文件夹</span></div>
+        <div class="plan" style="min-height:96px;margin-top:4px">
+          <div class="plan-tag">执行计划</div>
+          <div style="min-width:0">
+            <div class="plan-main">移动 <b>1,181</b> 个 · 跳过 <b>23</b> 个 · 删除 <b>87</b> 个空文件夹</div>
+            <div class="plan-sub">冲突示例：合集\2023\IMG_001.jpg → 根目录已有同名文件，将跳过</div>
+            <div class="plan-sub">冲突示例：合集\2024\导出\DSC_0421.jpg → 根目录已有同名文件，将跳过</div>
+          </div>
+          <div class="grow"></div><button class="btn link">查看全部冲突</button>
+        </div>
+        <div class="statline" style="padding-left:2px"><span><span class="dot ok"></span> 目标可写</span><span><span class="dot ok"></span> 剩余空间 42 GB</span><span><span class="dot warn"></span> 23 个同名将跳过</span></div>
+      </div>
+      <div class="log fill open">
+        <div class="log-head">运行日志<span class="log-count">5 条</span><span class="grow"></span><span class="log-act on">自动换行</span><span class="log-act">复制</span><span class="log-act">清空</span><span class="log-act">收起</span></div>
+        <div class="log-body">
+          <div><span class="t">10:41:58</span>扫描完成 · 1,204 个文件、87 个空文件夹</div>
+          <div><span class="t">10:41:58</span>冲突：合集\2023\IMG_001.jpg → 同名，跳过</div>
+          <div><span class="t">10:41:58</span>冲突：合集\2024\导出\DSC_0421.jpg → 同名，跳过</div>
+          <div><span class="t">10:41:59</span>空目录：87 个将在移动完成后删除</div>
+          <div><span class="t">10:41:59</span><span class="ok">已生成执行计划，等待确认</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="actionbar"><div class="note">移动后不进入回收站，请确认计划</div><div class="actions"><button class="btn primary">开始移动</button></div></div>
+  </main>
+</section>
+
+<!-- ============ 04 删除空文件夹 ============ -->
+<section class="screen" data-p="4">
+  <aside class="nav">
+    <div class="brand"><div class="mark">文</div><div class="brand-text"><div class="brand-name">文件工具箱</div><div class="brand-sub">r3.2.3 · Rust</div></div></div>
+    <div class="nav-scroll"><div class="nav-slot" data-active="04"></div></div>
+    <div class="nav-foot"><div class="nav-status"><span class="dot"></span>本页无需 FFmpeg</div><span>设置</span></div>
+  </aside>
+  <main class="main">
+    <div class="page-head"><div><div class="page-title">04 删除空文件夹</div><div class="page-sub">递归清理空目录，所选根目录保留；删除前先列出清单。</div></div><div class="head-link">使用说明</div></div>
+    <div class="content">
+      <div class="form" style="width:856px">
+        <div class="row"><div class="label">目标目录：</div><div class="pathline"><div class="field mono grow">D:\备份\旧项目</div><button class="btn secondary">浏览</button><button class="btn link">粘贴</button></div></div>
+        <div class="subline"><span class="dot warn"></span>发现 87 个空文件夹（最深 6 级）· 合计 0 B</div>
+      </div>
+      <div class="toolbar"><button class="btn sm secondary">全选</button><button class="btn sm ghost">反选</button><span>已选 <b style="color:var(--ink)">87</b> / 87 个</span><span class="grow"></span><span class="hint">可取消勾选个别目录；根目录本身不删除</span><button class="btn sm secondary">刷新预览</button></div>
+      <div class="table" style="flex:1;min-height:0">
+        <div class="thead" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div>相对路径</div><div>层级</div><div>大小</div></div>
+        <div class="trow" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div class="mono">旧项目\2023\素材\未使用</div><div class="muted">3 级</div><div class="muted">0 B</div></div>
+        <div class="trow" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div class="mono">旧项目\2023\素材\备份\临时</div><div class="muted">4 级</div><div class="muted">0 B</div></div>
+        <div class="trow" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div class="mono">旧项目\2024\导出\temp</div><div class="muted">3 级</div><div class="muted">0 B</div></div>
+        <div class="trow" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div class="mono">旧项目\2024\导出\旧版\2022</div><div class="muted">4 级</div><div class="muted">0 B</div></div>
+        <div class="trow" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div class="mono">旧项目\2024\会议记录\空</div><div class="muted">3 级</div><div class="muted">0 B</div></div>
+        <div class="trow" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div class="mono">旧项目\2025\设计\切图\未采用</div><div class="muted">4 级</div><div class="muted">0 B</div></div>
+        <div class="trow" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div class="mono">旧项目\2025\设计\切图\未采用\old</div><div class="muted">5 级</div><div class="muted">0 B</div></div>
+        <div class="trow" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div class="mono">旧项目\2025\归档\2021\空目录</div><div class="muted">4 级</div><div class="muted">0 B</div></div>
+        <div class="trow" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div class="mono">旧项目\2025\归档\2022\空目录\深层</div><div class="muted">5 级</div><div class="muted">0 B</div></div>
+        <div class="trow" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div class="mono">旧项目\临时\新建文件夹 (2)</div><div class="muted">2 级</div><div class="muted">0 B</div></div>
+        <div class="trow" style="grid-template-columns:34px minmax(0,1fr) 96px 80px"><div><span class="box on"></span></div><div class="mono">旧项目\2026\素材\空</div><div class="muted">3 级</div><div class="muted">0 B</div></div>
+      </div>
+      <div class="log"><div class="log-head">运行日志<span class="log-count">0 条</span><span class="grow"></span><span class="log-act on">自动换行</span><span class="log-act">复制</span><span class="log-act">清空</span><span class="log-act">展开</span></div></div>
+    </div>
+    <div class="actionbar"><div class="note">删除后不进入回收站，根目录会保留</div><div class="actions"><button class="btn danger">开始清理（87）</button></div></div>
+  </main>
+</section>
+
+<!-- ============ 05 实况图分组 ============ -->
+<section class="screen" data-p="5">
+  <aside class="nav">
+    <div class="brand"><div class="mark">文</div><div class="brand-text"><div class="brand-name">文件工具箱</div><div class="brand-sub">r3.2.3 · Rust</div></div></div>
+    <div class="nav-scroll"><div class="nav-slot" data-active="05"></div></div>
+    <div class="nav-foot"><div class="nav-status"><span class="dot"></span>本页无需 FFmpeg</div><span>设置</span></div>
+  </aside>
+  <main class="main">
+    <div class="page-head"><div><div class="page-title">05 实况图分组</div><div class="page-sub">分流实况图与静态图，可提取实况图内嵌视频；只处理当前层。</div></div><div class="head-link">使用说明</div></div>
+    <div class="content">
+      <div class="form">
+        <div class="row"><div class="label">图片目录：</div><div class="pathline"><div class="field mono grow">D:\iPhone 导出\2026-11</div><button class="btn secondary">浏览</button><button class="btn link">粘贴</button></div></div>
+        <div class="subline"><span class="dot ok"></span>已识别 328 张图片 · 实况 96 · 静态 232 · 可提取视频 96 个（约 1.2 GB）</div>
+        <div class="row"><div class="label">处理动作：</div><div style="display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;align-items:center;gap:12px;height:36px"><span class="check"><span class="box on"></span>实况图 → LivePhotos\</span><span class="grow"></span><span class="hint">96 张 · 保留原文件名，重名时自动加 _1</span></div>
+          <div style="display:flex;align-items:center;gap:12px;height:36px"><span class="check"><span class="box on"></span>静态图 → StaticPhotos\</span><span class="grow"></span><span class="hint">232 张 · 不修改文件内容</span></div>
+          <div style="display:flex;align-items:center;gap:12px;height:36px"><span class="check"><span class="box on"></span>提取内嵌视频 → LivePhotos\videos\</span><span class="grow"></span><span class="hint">96 个 .mp4 · 约 1.2 GB</span></div>
+        </div></div>
+        <div class="plan" style="min-height:86px;margin-top:4px;align-items:flex-start;padding-top:12px">
+          <div class="plan-tag">输出预览</div>
+          <div style="min-width:0;display:flex;flex-direction:column;gap:4px">
+            <div class="plan-sub" style="font-family:'Cascadia Mono',Consolas,monospace;font-size:14px;color:var(--text-2);margin:0">D:\iPhone 导出\2026-11\LivePhotos\IMG_2041.HEIC</div>
+            <div class="plan-sub" style="font-family:'Cascadia Mono',Consolas,monospace;font-size:14px;color:var(--text-2);margin:0">D:\iPhone 导出\2026-11\LivePhotos\videos\IMG_2041.mp4</div>
+            <div class="plan-sub" style="font-family:'Cascadia Mono',Consolas,monospace;font-size:14px;color:var(--text-2);margin:0">D:\iPhone 导出\2026-11\StaticPhotos\IMG_2042.JPG</div>
+          </div>
+          <div class="grow"></div><button class="btn link">打开输出目录</button>
+        </div>
+        <div class="statline" style="padding-left:2px"><span>已处理 <b>0</b> / 328</span><span>实况 <b>96</b></span><span>静态 <b>232</b></span><span>视频 <b>96</b></span><span>失败 <b>0</b></span></div>
+      </div>
+      <div class="log fill open">
+        <div class="log-head">运行日志<span class="log-count">5 条</span><span class="grow"></span><span class="log-act on">自动换行</span><span class="log-act">复制</span><span class="log-act">清空</span><span class="log-act">收起</span></div>
+        <div class="log-body">
+          <div><span class="t">10:39:12</span>识别完成 · 328 张，实况 96、静态 232</div>
+          <div><span class="t">10:39:12</span><span class="ok">[实况] IMG_2041.HEIC → LivePhotos</span></div>
+          <div><span class="t">10:39:12</span><span class="ok">[视频] IMG_2041.mp4 → LivePhotos\videos</span></div>
+          <div><span class="t">10:39:12</span>[静态] IMG_2042.JPG → StaticPhotos</div>
+          <div><span class="t">10:39:13</span>输出目录将在开始时创建；预计耗时 2 分钟</div>
+        </div>
+      </div>
+    </div>
+    <div class="actionbar"><div class="note">将移动 328 张图片、写入 96 个视频</div><div class="actions"><button class="btn primary">开始处理</button></div></div>
+  </main>
+</section>
+
+<!-- ============ 06 文件名处理 ============ -->
+<section class="screen" data-p="6">
+  <aside class="nav">
+    <div class="brand"><div class="mark">文</div><div class="brand-text"><div class="brand-name">文件工具箱</div><div class="brand-sub">r3.2.3 · Rust</div></div></div>
+    <div class="nav-scroll"><div class="nav-slot" data-active="06"></div></div>
+    <div class="nav-foot"><div class="nav-status"><span class="dot"></span>本页无需 FFmpeg</div><span>设置</span></div>
+  </aside>
+  <main class="main">
+    <div class="page-head"><div><div class="page-title">06 文件名处理</div><div class="page-sub">四种模式改写文件名；先预览，确认后执行，不覆盖。</div></div><div class="head-link">使用说明</div></div>
+    <div class="content" style="gap:8px">
+      <div class="selbar"><span class="badge">1</span><span class="stage-title">选择文件</span><span class="meta">已选 1,204 个文件 · 1 个文件夹</span><span class="grow"></span><button class="btn sm ghost">展开列表</button><button class="btn sm ghost">清空</button></div>
+      <div class="stage-head"><span class="badge">2</span><span class="stage-title">设置规则</span><span class="grow"></span><span class="right">默认只改主文件名，后缀位置不变</span></div>
+      <div class="seg fill" style="height:34px"><span>序号重命名</span><span class="on">添加文字</span><span>替换文字</span><span>删除文字</span></div>
+      <div style="display:flex;align-items:center;gap:12px;height:32px;padding-left:2px">
+        <span class="label" style="width:84px">添加文字：</span><div class="field" style="width:220px">2026-</div>
+        <span class="label" style="width:96px;text-align:right">第几位开始：</span><div class="numfield" style="width:112px"><span class="numval">1</span><span class="numstep">−</span><span class="numstep">+</span></div>
+        <span class="check" style="margin-left:8px"><span class="box"></span>包括后缀名</span>
+      </div>
+      <div class="example" style="min-height:38px"><span>效果示例</span><span class="mono">IMG_0001.JPG</span><span class="arrow">→</span><span class="mono new"><span class="ins">2026-</span>IMG_0001.JPG</span><span class="grow"></span><span>插入位置 1 = 主文件名最前</span></div>
+      <div class="stage-head" style="margin-top:2px"><span class="badge">3</span><span class="stage-title">预览与执行</span><span class="grow"></span><span class="right">1,198 项将变更 · 6 项未变更</span></div>
+      <div class="pair" style="flex:1;min-height:0">
+        <div class="list">
+          <div class="list-head">原名（完整路径）<span class="n">1,204</span></div>
+          <div class="list-body">
+            <div class="list-row">D:\照片\2026\IMG_0001.JPG</div>
+            <div class="list-row">D:\照片\2026\IMG_0002.JPG</div>
+            <div class="list-row">D:\照片\2026\IMG_0003.JPG</div>
+            <div class="list-row">D:\照片\2026\DSC_0421.JPG</div>
+            <div class="list-row hover">D:\照片\2026\DSC_0422.JPG</div>
+            <div class="list-row">D:\照片\2026\P1002398.JPG</div>
+            <div class="list-row muted">D:\照片\2026\2026-封面.JPG</div>
+          </div>
+          <div class="hbar"><div class="track"><div class="thumb"></div></div></div>
+        </div>
+        <div class="list">
+          <div class="list-head">改名后（完整路径）<span class="n">1,198 项待执行</span></div>
+          <div class="list-body">
+            <div class="list-row">D:\照片\2026\2026-IMG_0001.JPG</div>
+            <div class="list-row">D:\照片\2026\2026-IMG_0002.JPG</div>
+            <div class="list-row">D:\照片\2026\2026-IMG_0003.JPG</div>
+            <div class="list-row">D:\照片\2026\2026-DSC_0421.JPG</div>
+            <div class="list-row hover">D:\照片\2026\2026-DSC_0422.JPG</div>
+            <div class="list-row">D:\照片\2026\2026-P1002398.JPG</div>
+            <div class="list-row muted"><span class="warn-dot"></span>已是 2026- 开头，跳过</div>
+          </div>
+          <div class="hbar"><div class="track"><div class="thumb" style="width:52%"></div></div></div>
+        </div>
+      </div>
+      <div class="log"><div class="log-head">执行日志<span class="log-count">0 条</span><span class="grow"></span><span class="log-act on">自动换行</span><span class="log-act">复制</span><span class="log-act">清空</span><span class="log-act">展开</span></div></div>
+    </div>
+    <div class="actionbar"><div class="note">预览于 10:42 · 参数未变更</div><div class="actions"><button class="btn secondary">重新预览</button><button class="btn primary">执行重命名</button></div></div>
+  </main>
+</section>
+
+<script>
+const NAV_GROUPS = [
+  ["文件整理", [["01","文件分组"],["02","文件名添加路径"],["03","移动到根目录"],["04","删除空文件夹"],["05","实况图分组"],["06","文件名处理"]]],
+  ["媒体处理", [["08","视频常用压制"],["09","视频合并"],["10","视频横竖屏识别"],["11","音轨提取"],["14","视频字幕清理"]]],
+  ["图片", [["12","WebP 转 JPG"],["13","图片压缩"]]],
+  ["文本", [["15","图片生成 MD"],["16","TXT 转图片"],["17","TXT 合并"],["18","TXT 重命名"]]],
+  ["校验与备份", [["19","加密包分类"],["20","ReSoBackup 备份"],["21","硬盘哈希扫描"],["22","Robocopy 极速复制"]]]
+];
+document.querySelectorAll('.nav-slot').forEach(slot => {
+  const active = slot.dataset.active;
+  slot.innerHTML = NAV_GROUPS.map(([title, items]) =>
+    `<div class="nav-cat">${title}</div>` +
+    items.map(([num, label]) =>
+      `<div class="nav-item ${num === active ? 'active' : ''}"><span class="num">${num}</span>${label}</div>`
+    ).join('')
+  ).join('');
+});
+const p = new URLSearchParams(location.search).get('p');
+document.querySelectorAll('.screen').forEach(s => s.classList.toggle('on', s.dataset.p === p));
+if (!p) document.querySelector('.screen').classList.add('on');
+</script>
+</body>
+</html>

@@ -15,6 +15,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use crate::ffmpeg;
 use crate::fsops;
@@ -195,53 +198,77 @@ struct Item {
 }
 
 fn probe_item(probe: &Path, path: &Path) -> Option<Item> {
-    let text = ffmpeg::probe_fields(
-        probe,
-        path,
-        "stream=codec_name,width,height,pix_fmt,profile,level,r_frame_rate,sample_aspect_ratio,field_order,color_transfer:stream_tags=rotate",
-        Some("v:0"),
-    )?;
-    let codec = ffmpeg::field_value(&text, "codec_name").unwrap_or_default();
+    let value = ffmpeg::probe_json(probe, path)?;
+    let streams = value.get("streams")?.as_array()?;
+    let video = streams
+        .iter()
+        .find(|stream| stream.get("codec_type").and_then(|item| item.as_str()) == Some("video"))?;
+    let text = |key: &str| {
+        video
+            .get(key)
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let codec = text("codec_name");
     if codec.is_empty() {
         return None;
     }
     let number = |key: &str| {
-        ffmpeg::field_value(&text, key)
-            .and_then(|value| value.parse::<u32>().ok())
-            .unwrap_or(0)
+        video
+            .get(key)
+            .and_then(|item| item.as_u64())
+            .unwrap_or(0) as u32
     };
-    let rotation = ffmpeg::field_value(&text, "rotate")
-        .and_then(|value| value.parse::<f64>().ok())
-        .map(|value| value.round() as i64)
-        .unwrap_or(0);
-    let audio = ffmpeg::probe_audio_tracks(probe, path)
-        .unwrap_or_default()
-        .into_iter()
+    let rotation = ffmpeg::stream_rotation(video);
+    let audio: Vec<(String, String)> = streams
+        .iter()
+        .filter(|stream| stream.get("codec_type").and_then(|item| item.as_str()) == Some("audio"))
+        .map(|stream| {
+            let codec = stream
+                .get("codec_name")
+                .and_then(|item| item.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let channels = stream
+                .get("channels")
+                .and_then(|item| item.as_u64())
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            (codec, channels)
+        })
         .collect();
-    let duration = ffmpeg::probe_fields(probe, path, "format=duration", None)
-        .and_then(|text| ffmpeg::field_value(&text, "duration"))
-        .and_then(|value| value.parse::<f64>().ok())
+    let duration = value
+        .get("format")
+        .and_then(|format| format.get("duration"))
+        .and_then(|item| item.as_str())
+        .and_then(|item| item.parse::<f64>().ok())
         .unwrap_or(0.0);
     let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-    let color_transfer = ffmpeg::field_value(&text, "color_transfer")
-        .unwrap_or_default()
-        .to_lowercase();
+    let color_transfer = text("color_transfer").to_lowercase();
+    let field_order = {
+        let order = text("field_order");
+        if order.is_empty() {
+            "unknown".to_string()
+        } else {
+            order.to_lowercase()
+        }
+    };
     Some(Item {
         path: path.to_path_buf(),
         signature: Signature {
             codec,
             width: number("width"),
             height: number("height"),
-            pix_fmt: ffmpeg::field_value(&text, "pix_fmt").unwrap_or_default(),
-            profile: ffmpeg::field_value(&text, "profile").unwrap_or_default(),
-            level: ffmpeg::field_value(&text, "level")
-                .and_then(|value| value.parse::<i32>().ok())
-                .unwrap_or(-1),
-            frame_rate: ffmpeg::field_value(&text, "r_frame_rate").unwrap_or_default(),
-            sar: ffmpeg::field_value(&text, "sample_aspect_ratio").unwrap_or_default(),
-            field_order: ffmpeg::field_value(&text, "field_order")
-                .unwrap_or_else(|| "unknown".to_string())
-                .to_lowercase(),
+            pix_fmt: text("pix_fmt"),
+            profile: text("profile"),
+            level: video
+                .get("level")
+                .and_then(|item| item.as_i64())
+                .unwrap_or(-1) as i32,
+            frame_rate: text("r_frame_rate"),
+            sar: text("sample_aspect_ratio"),
+            field_order,
             rotation,
             hdr: matches!(color_transfer.as_str(), "smpte2084" | "arib-std-b67"),
             audio,
@@ -307,25 +334,57 @@ fn file_meta(item: Item) -> FileMeta {
     }
 }
 
-/// 逐文件读取参数。每读完一个文件回调一次 (已完成, 总数)，供界面画读取进度。
+/// 逐文件读取参数（4 线程并发，与 Python 版一致）。
+/// 每读完一个文件回调一次 (已完成, 总数)，供界面画读取进度。
+/// 结果数组保持输入顺序；读失败的文件只计入 unreadable。
 pub fn probe_files(
     files: &[PathBuf],
-    mut progress: impl FnMut(usize, usize),
+    mut progress: impl FnMut(usize, usize) + Send,
 ) -> (Vec<FileMeta>, usize) {
-    let mut metas = Vec::new();
-    let mut unreadable = 0usize;
     let total = files.len();
     let Some((_, Some(probe))) = ffmpeg::locate() else {
         progress(total, total);
-        return (metas, total);
+        return (Vec::new(), total);
     };
-    for (index, path) in files.iter().enumerate() {
-        match probe_item(&probe, path) {
-            Some(item) => metas.push(file_meta(item)),
-            None => unreadable += 1,
-        }
-        progress(index + 1, total);
+    if total == 0 {
+        return (Vec::new(), 0);
     }
+    let slots: Vec<Mutex<Option<FileMeta>>> = (0..total).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let progress = Mutex::new(&mut progress);
+    let workers = 4.min(total);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let slots = &slots;
+            let next = &next;
+            let done = &done;
+            let progress = &progress;
+            let probe = &probe;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= total {
+                        break;
+                    }
+                    if let Some(item) = probe_item(probe, &files[index]) {
+                        *slots[index].lock().unwrap() = Some(file_meta(item));
+                    }
+                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Ok(mut callback) = progress.lock() {
+                        (*callback)(finished, total);
+                    }
+                }
+            });
+        }
+    });
+    let mut metas = Vec::new();
+    for slot in slots {
+        if let Some(meta) = slot.into_inner().unwrap() {
+            metas.push(meta);
+        }
+    }
+    let unreadable = total - metas.len();
     (metas, unreadable)
 }
 
@@ -1837,6 +1896,46 @@ pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn bench_probe_files() {
+        use std::time::Instant;
+        let list = std::env::var("FT_PROBE_BENCH").unwrap_or_default();
+        let paths: Vec<PathBuf> = list
+            .split(';')
+            .filter(|item| !item.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if paths.is_empty() {
+            println!("FT_PROBE_BENCH 为空，跳过基准");
+            return;
+        }
+        let start = Instant::now();
+        let (metas, unreadable) = probe_files(&paths, |_, _| {});
+        let elapsed = start.elapsed();
+        let count = paths.len() as f64;
+        for meta in &metas {
+            println!(
+                "{} | {} | {} | {}fps | {}",
+                meta.path
+                    .file_name()
+                    .map(|value| value.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                meta.resolution,
+                meta.codec,
+                meta.fps,
+                meta.audio
+            );
+        }
+        println!(
+            "合并页探测 {} 个：{:.0}ms（{:.1}ms/个），失败 {}",
+            metas.len(),
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0 / count,
+            unreadable
+        );
+    }
 
     fn item(name: &str, codec: &str, ext: &str) -> (&'static str, Signature, PlanItem) {
         let sig = Signature {

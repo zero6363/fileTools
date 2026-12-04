@@ -157,6 +157,21 @@ export struct HashDupRow {
     detail: string,
 }
 
+// ㉒ 硬盘分析：文件夹排行
+export struct ChangeFolderRow {
+    rank: int,
+    folder: string,
+    /// 文件夹真实路径，右键菜单用
+    path: string,
+    count: string,
+    size: string,
+    /// 体积占比 0..1
+    share: float,
+    /// 体积占比文本，例如 5%
+    percent: string,
+}
+
+// ㉒ 硬盘分析：归档文件
 /// 目录输入框把自身位置注册给原生拖放路由；拖到框上时填路径而不是加列表。
 export global PathDropBridge {
     callback register(int, int, length, length, length, length);

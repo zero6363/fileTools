@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { NavEntry, LogLine, RenameRow, MergeRow, VideoItem, ImageItem, HashRow, HashRoot, HashMirrorRow, HashDupRow, HashHistoryRow, PathDropBridge } from "models.slint";
+import { NavEntry, LogLine, RenameRow, MergeRow, VideoItem, ImageItem, HashRow, HashRoot, HashMirrorRow, HashDupRow, HashHistoryRow, ChangeFolderRow, PathDropBridge } from "models.slint";
 import { Favorites, Nav } from "favorites.slint";
 import { Sidebar } from "components/sidebar.slint";
 import { GroupingPage } from "pages/grouping.slint";
@@ -13,6 +13,7 @@ import { VideoMergePage } from "pages/video-merge.slint";
 import { ImageCompressPage } from "pages/image-compress-page.slint";
 import { ResoBackupPage } from "pages/resobackup.slint";
 import { HashScanPage } from "pages/hash-scan-page.slint";
+import { ChangePage } from "pages/change-page.slint";
 import { HashRootDialog } from "components/hash-root-dialog.slint";
 import { HashCompareDialog } from "components/hash-compare-dialog.slint";
 import { HashDupDialog } from "components/hash-dup-dialog.slint";
@@ -279,6 +280,29 @@ export component AppWindow inherits Window {
     /// 所有页面日志默认折叠；由 apply_tool_defaults 在切页时重置。
     in-out property <bool> tool-log-expanded: false;
 
+    // ㉒ 硬盘分析
+    in-out property <string> change-root: "";
+    in-out property <[string]> change-root-options: [];
+    in-out property <bool> change-created-enabled: true;
+    in-out property <string> change-created-start: "";
+    in-out property <string> change-created-end: "";
+    in-out property <int> change-created-preset: 0;
+    in-out property <bool> change-modified-enabled: false;
+    in-out property <string> change-modified-start: "";
+    in-out property <string> change-modified-end: "";
+    in-out property <int> change-modified-preset: -1;
+    in-out property <bool> change-size-enabled: false;
+    in-out property <string> change-size-min: "";
+    in-out property <string> change-size-max: "";
+    in-out property <bool> change-include-subdirs: true;
+    in-out property <int> change-group-mode: 1;
+    in-out property <bool> change-root-dialog-open: false;
+    in-out property <bool> change-running: false;
+    in-out property <string> change-status: "选择范围后开始分析；默认只查当前目录今天新建的文件。";
+    in-out property <string> change-query-text: "";
+    in-out property <bool> change-has-result: false;
+    in-out property <[ChangeFolderRow]> change-folder-rows: [];
+
     // ⑧ 专用参数区（与 Python 版一致）
     in-out property <int> vc-mode: 0;
     in-out property <int> vc-codec: 1;
@@ -401,6 +425,21 @@ export component AppWindow inherits Window {
     callback hash-select-none();
     callback hash-write-db();
     callback hash-check-selected();
+    callback change-browse-root();
+    callback change-paste-root();
+    callback change-created-preset-changed(int);
+    callback change-modified-preset-changed(int);
+    callback change-open-root-dialog();
+    callback change-close-root-dialog();
+    callback change-add-root-current();
+    callback change-browse-add-root();
+    callback change-remove-root(int);
+    callback change-set-root-current(int);
+    callback change-clear-roots();
+    callback change-group-mode-changed(int);
+    callback change-analyze();
+    callback change-export-csv();
+    callback change-open-folder(int);
     callback tool-files-dropped([string]);
     pure callback tool-dropped-files(data-transfer) -> [string];
 
@@ -535,6 +574,7 @@ export component AppWindow inherits Window {
         { num: "19", label: "ReSoBackup 备份", page: 19 },
         { num: "20", label: "硬盘哈希扫描", page: 20 },
         { num: "21", label: "Robocopy 极速复制", page: 21 },
+        { num: "22", label: "硬盘分析", page: 22 },
     ];
 
     property <[string]> titles: [
@@ -560,6 +600,7 @@ export component AppWindow inherits Window {
         "19 ReSoBackup 备份",
         "20 硬盘哈希扫描",
         "21 Robocopy 极速复制",
+        "22 硬盘分析",
     ];
 
     property <[string]> descriptions: [
@@ -585,6 +626,7 @@ export component AppWindow inherits Window {
         "Reed-Solomon 分片备份与恢复。",
         "文件哈希库建档、预检与校验。",
         "封装系统 Robocopy，多线程与断点续传。",
+        "按创建/修改时间与大小范围筛选，统计文件夹增长排行，支持 Everything 高级语法。",
     ];
 
     property <[string]> tool-tips: [
@@ -1143,7 +1185,50 @@ export component AppWindow inherits Window {
                 check-selected => { root.hash-check-selected(); }
             }
 
-            if root.current-page > 3 && root.current-page != 5 && root.current-page != 6 && root.current-page != 7 && root.current-page != 8 && root.current-page != 13 && root.current-page != 19 && root.current-page != 20 : GenericToolPage {
+            if root.current-page == 22 : ChangePage {
+                width: parent.width;
+                height: parent.height;
+
+                root-text <=> root.change-root;
+                root-options: root.change-root-options;
+                created-enabled <=> root.change-created-enabled;
+                created-start <=> root.change-created-start;
+                created-end <=> root.change-created-end;
+                created-preset-index <=> root.change-created-preset;
+                modified-enabled <=> root.change-modified-enabled;
+                modified-start <=> root.change-modified-start;
+                modified-end <=> root.change-modified-end;
+                modified-preset-index <=> root.change-modified-preset;
+                size-enabled <=> root.change-size-enabled;
+                size-min <=> root.change-size-min;
+                size-max <=> root.change-size-max;
+                include-subdirs <=> root.change-include-subdirs;
+                group-mode <=> root.change-group-mode;
+                root-dialog-open <=> root.change-root-dialog-open;
+                running <=> root.change-running;
+                status <=> root.change-status;
+                query-text: root.change-query-text;
+                has-result: root.change-has-result;
+                folder-rows: root.change-folder-rows;
+
+                browse-root => { root.change-browse-root(); }
+                paste-root => { root.change-paste-root(); }
+                created-preset-changed(index) => { root.change-created-preset-changed(index); }
+                modified-preset-changed(index) => { root.change-modified-preset-changed(index); }
+                open-root-dialog => { root.change-open-root-dialog(); }
+                close-root-dialog => { root.change-close-root-dialog(); }
+                add-root-current => { root.change-add-root-current(); }
+                browse-add-root => { root.change-browse-add-root(); }
+                remove-root(index) => { root.change-remove-root(index); }
+                set-root-current(index) => { root.change-set-root-current(index); }
+                clear-roots => { root.change-clear-roots(); }
+                group-mode-changed(index) => { root.change-group-mode-changed(index); }
+                start => { root.change-analyze(); }
+                export-csv => { root.change-export-csv(); }
+                open-folder(index) => { root.change-open-folder(index); }
+            }
+
+            if root.current-page > 3 && root.current-page != 5 && root.current-page != 6 && root.current-page != 7 && root.current-page != 8 && root.current-page != 13 && root.current-page != 19 && root.current-page != 20 && root.current-page != 22 : GenericToolPage {
                 width: parent.width;
                 height: parent.height;
                 page-title: root.titles[root.current-page];

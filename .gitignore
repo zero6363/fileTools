@@ -59,3 +59,8 @@ desktop.ini
 
 # 截图归档包（体积大，仅本地保留）
 docs/ui/00-screenshots-archive-*.zip
+
+# 本地备份、设计探索与中间运行产物
+/backups/
+/design/
+/ui-design-runs/

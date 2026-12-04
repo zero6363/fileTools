@@ -120,8 +120,9 @@ enum WorkerEvent {
     },
 }
 
+/// ⑧ 压制需要的全部参数（一次 ffprobe JSON 得到）。
 #[derive(Debug, Clone, Default)]
-struct MediaInfo {
+pub struct MediaInfo {
     width: u32,
     height: u32,
     duration: f64,
@@ -399,74 +400,6 @@ fn json_track_text(stream: &serde_json::Value, group: &str, key: &str) -> String
         .and_then(|value| value.as_str())
         .unwrap_or("")
         .to_string()
-}
-
-fn probe_subtitles(probe: &Path, path: &Path) -> Vec<SubTrack> {
-    let args: Vec<String> = [
-        "-v",
-        "error",
-        "-select_streams",
-        "s",
-        "-show_entries",
-        "stream=index,codec_name:stream_tags=language,title:stream_disposition=forced,default",
-        "-of",
-        "json",
-    ]
-    .iter()
-    .map(|value| value.to_string())
-    .chain([path.to_string_lossy().to_string()])
-    .collect();
-    let Ok((0, text)) = ffmpeg::run(probe, &args) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Vec::new();
-    };
-    value
-        .get("streams")
-        .and_then(|streams| streams.as_array())
-        .map(|streams| {
-            streams
-                .iter()
-                .map(|stream| SubTrack {
-                    index: stream
-                        .get("index")
-                        .and_then(|value| value.as_i64())
-                        .unwrap_or(0),
-                    codec: stream
-                        .get("codec_name")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("")
-                        .to_lowercase(),
-                    lang: json_track_text(stream, "tags", "language").to_lowercase(),
-                    title: json_track_text(stream, "tags", "title"),
-                    forced: json_track_bool(stream, "disposition", "forced"),
-                    default: json_track_bool(stream, "disposition", "default"),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn probe_dovi(probe: &Path, path: &Path) -> bool {
-    let args: Vec<String> = [
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream_side_data=side_data_type",
-        "-of",
-        "json",
-    ]
-    .iter()
-    .map(|value| value.to_string())
-    .chain([path.to_string_lossy().to_string()])
-    .collect();
-    match ffmpeg::run(probe, &args) {
-        Ok((0, text)) => text.to_uppercase().contains("DOVI"),
-        _ => false,
-    }
 }
 
 /// yuv420p10le -> (420, 10)；nv12 -> (420, 8)
@@ -836,76 +769,137 @@ fn dv_vbv_kbps(width: u32, height: u32) -> i64 {
     (rate.round() as i64).clamp(3000, 200000)
 }
 
-fn probe_media(probe: &Path, path: &Path) -> MediaInfo {
+fn streams_of(value: &serde_json::Value) -> &[serde_json::Value] {
+    value
+        .get("streams")
+        .and_then(|item| item.as_array())
+        .map(|list| list.as_slice())
+        .unwrap_or(&[])
+}
+
+fn stream_kind(stream: &serde_json::Value) -> &str {
+    stream
+        .get("codec_type")
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+}
+
+fn video_stream(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    streams_of(value)
+        .iter()
+        .find(|stream| stream_kind(stream) == "video")
+}
+
+fn has_dovi(stream: &serde_json::Value) -> bool {
+    stream
+        .get("side_data_list")
+        .and_then(|item| item.as_array())
+        .map(|list| {
+            list.iter().any(|side| {
+                side.get("side_data_type")
+                    .and_then(|value| value.as_str())
+                    .map(|text| text.to_uppercase().contains("DOVI"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// 时长：容器 duration 优先，缺失时退回视频流自己的 duration。
+fn parse_duration(value: &serde_json::Value, video: Option<&serde_json::Value>) -> f64 {
+    value
+        .get("format")
+        .and_then(|format| format.get("duration"))
+        .and_then(|item| item.as_str())
+        .and_then(|item| item.parse::<f64>().ok())
+        .or_else(|| {
+            video
+                .and_then(|stream| stream.get("duration"))
+                .and_then(|item| item.as_str())
+                .and_then(|item| item.parse::<f64>().ok())
+        })
+        .unwrap_or(0.0)
+}
+
+fn parse_audio_codecs(value: &serde_json::Value) -> Vec<String> {
+    streams_of(value)
+        .iter()
+        .filter(|stream| stream_kind(stream) == "audio")
+        .filter_map(|stream| {
+            stream
+                .get("codec_name")
+                .and_then(|item| item.as_str())
+                .map(|codec| codec.to_lowercase())
+        })
+        .collect()
+}
+
+fn parse_subtitles(value: &serde_json::Value) -> Vec<SubTrack> {
+    streams_of(value)
+        .iter()
+        .filter(|stream| stream_kind(stream) == "subtitle")
+        .map(|stream| SubTrack {
+            index: stream
+                .get("index")
+                .and_then(|item| item.as_i64())
+                .unwrap_or(0),
+            codec: stream
+                .get("codec_name")
+                .and_then(|item| item.as_str())
+                .unwrap_or("")
+                .to_lowercase(),
+            lang: json_track_text(stream, "tags", "language").to_lowercase(),
+            title: json_track_text(stream, "tags", "title"),
+            forced: json_track_bool(stream, "disposition", "forced"),
+            default: json_track_bool(stream, "disposition", "default"),
+        })
+        .collect()
+}
+
+fn parse_media_info(value: &serde_json::Value) -> MediaInfo {
     let mut info = MediaInfo::default();
-    if let Some(text) = ffmpeg::probe_fields(
-        probe,
-        path,
-        "format=duration:stream=width,height:stream_tags=rotate",
-        Some("v:0"),
-    ) {
-        if let Some(value) = ffmpeg::field_value(&text, "width") {
-            info.width = value.parse().unwrap_or(0);
-        }
-        if let Some(value) = ffmpeg::field_value(&text, "height") {
-            info.height = value.parse().unwrap_or(0);
-        }
-        if let Some(value) = ffmpeg::field_value(&text, "duration") {
-            info.duration = value.parse().unwrap_or(0.0);
-        }
-        if let Some(value) = ffmpeg::field_value(&text, "rotate") {
-            info.rotation = value.parse::<f64>().unwrap_or(0.0).round() as i64;
-        }
-    }
-    if info.rotation == 0 {
-        // 新版本 ffprobe 把旋转放在 side_data 里
-        if let Some(text) = ffmpeg::probe_fields(
-            probe,
-            path,
-            "stream_side_data=rotation",
-            Some("v:0"),
-        ) {
-            if let Some(value) = ffmpeg::field_value(&text, "rotation") {
-                info.rotation = value.parse::<f64>().unwrap_or(0.0).round() as i64;
-            }
-        }
-    }
-    info.audio_codecs = ffmpeg::probe_audio_tracks(probe, path)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(codec, _)| codec)
-        .collect();
-    info.subs = probe_subtitles(probe, path);
-    info.dovi = probe_dovi(probe, path);
-    if let Some(text) = ffmpeg::probe_fields(probe, path, "stream=pix_fmt", Some("v:0")) {
-        if let Some(value) = ffmpeg::field_value(&text, "pix_fmt") {
-            let (chroma, depth) = parse_pix_fmt(&value);
+    let video = video_stream(value);
+    if let Some(video) = video {
+        info.width = video.get("width").and_then(|item| item.as_u64()).unwrap_or(0) as u32;
+        info.height = video
+            .get("height")
+            .and_then(|item| item.as_u64())
+            .unwrap_or(0) as u32;
+        info.rotation = ffmpeg::stream_rotation(video);
+        info.dovi = has_dovi(video);
+        if let Some(pix_fmt) = video.get("pix_fmt").and_then(|item| item.as_str()) {
+            let (chroma, depth) = parse_pix_fmt(pix_fmt);
             info.chroma = chroma;
             info.bit_depth = depth;
         }
-    }
-    if let Some(text) = ffmpeg::probe_fields(
-        probe,
-        path,
-        "stream=color_primaries,color_transfer,color_space",
-        Some("v:0"),
-    ) {
-        info.color_primaries = ffmpeg::field_value(&text, "color_primaries")
-            .unwrap_or_default()
-            .trim_matches('"')
+        info.color_primaries = video
+            .get("color_primaries")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
             .to_string();
-        info.color_trc = ffmpeg::field_value(&text, "color_transfer")
-            .unwrap_or_default()
-            .trim_matches('"')
+        info.color_trc = video
+            .get("color_transfer")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
             .to_string();
-        info.color_space = ffmpeg::field_value(&text, "color_space")
-            .unwrap_or_default()
-            .trim_matches('"')
+        info.color_space = video
+            .get("color_space")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
             .to_string();
         info.hdr = info.color_primaries == "bt2020"
             || matches!(info.color_trc.as_str(), "smpte2084" | "arib-std-b67");
     }
+    info.duration = parse_duration(value, video);
+    info.audio_codecs = parse_audio_codecs(value);
+    info.subs = parse_subtitles(value);
     info
+}
+
+fn probe_media(probe: &Path, path: &Path) -> MediaInfo {
+    ffmpeg::probe_json(probe, path)
+        .map(|value| parse_media_info(&value))
+        .unwrap_or_default()
 }
 
 fn duration_label(seconds: f64) -> String {
@@ -945,43 +939,27 @@ fn parse_fps(value: Option<&serde_json::Value>) -> f64 {
     }
 }
 
-/// ⑧ 一次 ffprobe JSON 读取列表所需的时长 / 分辨率 / 帧率 / 编码 / 字幕。
-pub fn probe_video_meta(probe: &Path, path: &Path) -> Option<VideoMeta> {
-    let args: Vec<String> = [
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,pix_fmt:stream_tags=language",
-        "-of",
-        "json",
-    ]
-    .iter()
-    .map(|item| item.to_string())
-    .chain([path.to_string_lossy().to_string()])
-    .collect();
-    let (code, text) = ffmpeg::run(probe, &args).ok()?;
-    if code != 0 {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let duration = value
-        .get("format")
-        .and_then(|format| format.get("duration"))
-        .and_then(|item| item.as_str())
-        .and_then(|item| item.parse::<f64>().ok())
-        .unwrap_or(0.0);
-    let streams = value.get("streams")?.as_array()?;
-    let video = streams
-        .iter()
-        .find(|stream| stream.get("codec_type").and_then(|item| item.as_str()) == Some("video"))?;
-    let width = video.get("width").and_then(|item| item.as_u64()).unwrap_or(0);
-    let height = video.get("height").and_then(|item| item.as_u64()).unwrap_or(0);
+/// 从同一次 JSON 里取列表要显示的字段。
+fn parse_video_meta(value: &serde_json::Value, path: &Path) -> Option<VideoMeta> {
+    let video = video_stream(value)?;
+    let duration = parse_duration(value, Some(video));
+    let width = video
+        .get("width")
+        .and_then(|item| item.as_u64())
+        .unwrap_or(0);
+    let height = video
+        .get("height")
+        .and_then(|item| item.as_u64())
+        .unwrap_or(0);
     let codec = video
         .get("codec_name")
         .and_then(|item| item.as_str())
         .unwrap_or("")
         .to_string();
-    let pix_fmt = video.get("pix_fmt").and_then(|item| item.as_str()).unwrap_or("");
+    let pix_fmt = video
+        .get("pix_fmt")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
     let (chroma, depth) = parse_pix_fmt(pix_fmt);
     let codec_text = if codec.is_empty() {
         "—".to_string()
@@ -992,17 +970,20 @@ pub fn probe_video_meta(probe: &Path, path: &Path) -> Option<VideoMeta> {
     };
     let fps = {
         let avg = parse_fps(video.get("avg_frame_rate"));
-        if avg > 0.0 { avg } else { parse_fps(video.get("r_frame_rate")) }
+        if avg > 0.0 {
+            avg
+        } else {
+            parse_fps(video.get("r_frame_rate"))
+        }
     };
-    let subs: Vec<&serde_json::Value> = streams
+    let subs: Vec<&serde_json::Value> = streams_of(value)
         .iter()
         .filter(|stream| {
-            let kind = stream.get("codec_type").and_then(|item| item.as_str());
             let codec = stream
                 .get("codec_name")
                 .and_then(|item| item.as_str())
                 .unwrap_or("");
-            kind == Some("subtitle") && TEXT_SUB_CODECS.contains(&codec)
+            stream_kind(stream) == "subtitle" && TEXT_SUB_CODECS.contains(&codec)
         })
         .collect();
     let subtitle_text = if !subs.is_empty() {
@@ -1041,6 +1022,59 @@ pub fn probe_video_meta(probe: &Path, path: &Path) -> Option<VideoMeta> {
         codec_text,
         subtitle_text,
     })
+}
+
+/// 列表探测结果：显示字段 + 压制参数，来自同一次 ffprobe。
+#[derive(Debug, Clone)]
+pub struct ProbedVideo {
+    pub meta: VideoMeta,
+    pub info: MediaInfo,
+}
+
+/// ⑧ 一次 ffprobe 读取列表所需的全部信息（显示字段 + 压制参数）。
+pub fn probe_video_full(probe: &Path, path: &Path) -> Option<ProbedVideo> {
+    let value = ffmpeg::probe_json(probe, path)?;
+    let meta = parse_video_meta(&value, path)?;
+    let info = parse_media_info(&value);
+    Some(ProbedVideo { meta, info })
+}
+
+/// 并行读取多个视频（列表页用，4 线程是 Python 版验证过的并发度）。
+/// 每完成一个回调 `(已完成数, 路径, 结果)`；结果按完成顺序到达，不保证输入顺序。
+pub fn probe_videos_parallel<F>(probe: &Path, paths: &[PathBuf], workers: usize, mut on_done: F)
+where
+    F: FnMut(usize, &Path, Option<ProbedVideo>) + Send,
+{
+    let total = paths.len();
+    if total == 0 {
+        return;
+    }
+    let workers = workers.clamp(1, 8).min(total);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let callback = Mutex::new(&mut on_done);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let next = &next;
+            let done = &done;
+            let callback = &callback;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= total {
+                        break;
+                    }
+                    let path = &paths[index];
+                    let result = probe_video_full(probe, path);
+                    let finished =
+                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if let Ok(mut callback) = callback.lock() {
+                        (*callback)(finished, path.as_path(), result);
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// 与 Python 版 default_quality 一致：AV1 QSV=34/其余=36；HEVC QSV=24/其余=29。
@@ -1482,7 +1516,7 @@ pub fn collect_videos_with_progress(
 
 pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary, String> {
     let files = collect_videos(&options.source, options.recursive)?;
-    run_inner(options, files, false, log, None)
+    run_inner(options, files, false, &HashMap::new(), log, None)
 }
 
 /// ⑧ 待处理列表：显式给出的视频文件；输出留空时成品写在各自源文件旁边。
@@ -1491,23 +1525,26 @@ pub fn run_explicit(
     files: &[PathBuf],
     log: &mut impl FnMut(String, u8),
 ) -> Result<Summary, String> {
-    run_inner(options, files.to_vec(), true, log, None)
+    run_inner(options, files.to_vec(), true, &HashMap::new(), log, None)
 }
 
 /// 同 `run_explicit`，额外回调每个文件的 ffmpeg 进度。
+/// `cached` 是列表页已经探测好的参数，命中时不再重复跑 ffprobe。
 pub fn run_explicit_with_progress(
     options: Options,
     files: &[PathBuf],
+    cached: &HashMap<PathBuf, MediaInfo>,
     log: &mut impl FnMut(String, u8),
     progress: &mut impl FnMut(ProgressUpdate),
 ) -> Result<Summary, String> {
-    run_inner(options, files.to_vec(), true, log, Some(progress))
+    run_inner(options, files.to_vec(), true, cached, log, Some(progress))
 }
 
 fn run_inner(
     options: Options,
     files: Vec<PathBuf>,
     per_file_output: bool,
+    cached: &HashMap<PathBuf, MediaInfo>,
     log: &mut impl FnMut(String, u8),
     mut progress: Option<&mut dyn FnMut(ProgressUpdate)>,
 ) -> Result<Summary, String> {
@@ -1616,6 +1653,7 @@ fn run_inner(
             let options = &options;
             let ffmpeg_path = &ffmpeg_path;
             let probe = &probe;
+            let cached = cached;
             let fixed_out = fixed_out.as_deref();
             let encoder = encoder_name.as_deref();
             scope.spawn(move || {
@@ -1630,6 +1668,7 @@ fn run_inner(
                         options,
                         ffmpeg_path,
                         probe,
+                        cached,
                         fixed_out,
                         encoder,
                         libx265_dolby,
@@ -1724,6 +1763,7 @@ fn process_one(
     options: &Options,
     ffmpeg_path: &Path,
     probe: &Path,
+    cached: &HashMap<PathBuf, MediaInfo>,
     fixed_out: Option<&Path>,
     encoder_name: Option<&str>,
     libx265_dolby: bool,
@@ -1762,7 +1802,11 @@ fn process_one(
             0,
         );
     }
-    let info = probe_media(probe, &source);
+    // 列表页已经读过参数就直接复用；没读过（或缓存被清）才现场跑一次 ffprobe。
+    let info = cached
+        .get(&source)
+        .cloned()
+        .unwrap_or_else(|| probe_media(probe, &source));
     if options.mode != Mode::Remux && (info.width == 0 || info.height == 0) {
         log(format!("✘ 读不出视频尺寸，跳过　{label}"), 2);
         return (JobOutcome::Failed, "无法读取视频信息".to_string());
@@ -2032,6 +2076,141 @@ mod tests {
         assert_eq!(rotation_filter(180), Some("hflip,vflip"));
         assert_eq!(rotation_filter(270), Some("transpose=cclock"));
         assert_eq!(rotation_filter(0), None);
+    }
+
+    /// ⑧ 列表与压制共用同一次 ffprobe JSON，用一段完整样本锁住字段映射。
+    fn sample_probe_json() -> serde_json::Value {
+        serde_json::json!({
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 3840,
+                    "height": 2160,
+                    "pix_fmt": "yuv420p10le",
+                    "avg_frame_rate": "30000/1001",
+                    "r_frame_rate": "30000/1001",
+                    "color_primaries": "bt2020",
+                    "color_transfer": "smpte2084",
+                    "color_space": "bt2020nc",
+                    "side_data_list": [
+                        {"side_data_type": "DOVI configuration record"},
+                        {"side_data_type": "Display Matrix", "rotation": -90.0}
+                    ]
+                },
+                {"index": 1, "codec_type": "audio", "codec_name": "eac3", "channels": 6},
+                {
+                    "index": 2,
+                    "codec_type": "subtitle",
+                    "codec_name": "subrip",
+                    "tags": {"language": "chi"},
+                    "disposition": {"default": 1, "forced": 0}
+                }
+            ],
+            "format": {"duration": "120.500000"}
+        })
+    }
+
+    #[test]
+    fn parses_media_info_from_probe_json() {
+        let info = parse_media_info(&sample_probe_json());
+        assert_eq!(info.width, 3840);
+        assert_eq!(info.height, 2160);
+        assert_eq!(info.duration, 120.5);
+        assert_eq!(info.rotation, -90);
+        assert!(info.dovi);
+        assert_eq!(info.bit_depth, 10);
+        assert_eq!(info.chroma, 420);
+        assert!(info.hdr);
+        assert_eq!(info.color_primaries, "bt2020");
+        assert_eq!(info.color_trc, "smpte2084");
+        assert_eq!(info.audio_codecs, vec!["eac3".to_string()]);
+        assert_eq!(info.subs.len(), 1);
+        assert_eq!(info.subs[0].codec, "subrip");
+        assert_eq!(info.subs[0].lang, "chi");
+        assert!(info.subs[0].default);
+        assert!(!info.subs[0].forced);
+    }
+
+    #[test]
+    fn parses_video_meta_from_probe_json() {
+        let meta =
+            parse_video_meta(&sample_probe_json(), Path::new("no_such_file.mp4")).unwrap();
+        assert_eq!(meta.resolution, "3840x2160");
+        assert_eq!(meta.fps_text, "30");
+        assert_eq!(meta.codec_text, "hevc 10bit 420");
+        assert_eq!(meta.duration_text, "2:01");
+        assert_eq!(meta.subtitle_text, "1条 chi");
+    }
+
+    #[test]
+    fn normalizes_rotation_angles() {
+        let stream = |value: f64| serde_json::json!({"side_data_list": [{"rotation": value}]});
+        assert_eq!(ffmpeg::stream_rotation(&stream(270.0)), -90);
+        assert_eq!(ffmpeg::stream_rotation(&stream(-270.0)), 90);
+        assert_eq!(ffmpeg::stream_rotation(&stream(90.0)), 90);
+        assert_eq!(ffmpeg::stream_rotation(&stream(180.0)), 180);
+        assert_eq!(ffmpeg::stream_rotation(&stream(0.0)), 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_probe_speed() {
+        use std::time::Instant;
+        let list = std::env::var("FT_PROBE_BENCH").unwrap_or_default();
+        let paths: Vec<PathBuf> = list
+            .split(';')
+            .filter(|item| !item.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if paths.is_empty() {
+            println!("FT_PROBE_BENCH 为空，跳过基准");
+            return;
+        }
+        let Some((_, Some(probe))) = ffmpeg::locate() else {
+            println!("未找到 ffprobe，跳过基准");
+            return;
+        };
+        let start = Instant::now();
+        for path in &paths {
+            let result = probe_video_full(&probe, path);
+            let name = path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_default();
+            match result {
+                Some(probed) => println!(
+                    "{name}: {} | {} | {} | {}fps | dur={:.2} | dovi={} | audio={:?} | subs={}",
+                    probed.meta.resolution,
+                    probed.meta.codec_text,
+                    probed.meta.subtitle_text,
+                    probed.meta.fps_text,
+                    probed.info.duration,
+                    probed.info.dovi,
+                    probed.info.audio_codecs,
+                    probed.info.subs.len()
+                ),
+                None => println!("{name}: 读取失败"),
+            }
+        }
+        let serial = start.elapsed();
+        let start = Instant::now();
+        probe_videos_parallel(&probe, &paths, 4, |_, _, _| {});
+        let parallel = start.elapsed();
+        let count = paths.len() as f64;
+        println!(
+            "串行 {:.0} 个：{:.0}ms（{:.1}ms/个）",
+            count,
+            serial.as_secs_f64() * 1000.0,
+            serial.as_secs_f64() * 1000.0 / count
+        );
+        println!(
+            "4 线程 {:.0} 个：{:.0}ms（{:.1}ms/个）",
+            count,
+            parallel.as_secs_f64() * 1000.0,
+            parallel.as_secs_f64() * 1000.0 / count
+        );
     }
 
     #[test]

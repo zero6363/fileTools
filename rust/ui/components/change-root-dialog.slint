@@ -1,0 +1,231 @@
+import { Theme } from "../theme.slint";
+import { AppButton, ButtonKind } from "./app-button.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// ㉒ 硬盘分析：管理搜索范围（搜索过的路径自动加入，下拉框直接复用）。
+export component ChangeRootDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <[string]> roots: [];
+
+    callback add-current();
+    callback browse-add();
+    callback remove(int);
+    callback set-current(int);
+    callback clear();
+    callback close();
+
+    visible: root.open;
+    background: #00000066;
+    z: 120;
+
+    property <int> selected-index: -1;
+
+    changed roots => {
+        root.selected-index = -1;
+    }
+
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => {}
+    }
+
+    card := Rectangle {
+        width: min(760px, parent.width - 48px);
+        height: min(540px, parent.height - 40px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-modal + 4px;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.white;
+        clip: true;
+        drop-shadow-blur: 32px;
+        drop-shadow-color: #00000044;
+        drop-shadow-offset-y: 10px;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                height: 36px;
+                spacing: 12px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "管理搜索范围";
+                    font-size: 22px;
+                    font-weight: 600;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                }
+
+                TouchArea {
+                    width: 30px;
+                    height: 30px;
+                    clicked => { root.close(); }
+                    Text {
+                        text: "✕";
+                        font-size: 16px;
+                        color: Theme.faint;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Text {
+                height: 38px;
+                text: "这里保存搜索过的范围（路径或 Everything 语法），主界面的「搜索范围」下拉直接取用。双击一行可设为当前范围；支持本机路径和 \\\\服务器\\共享 的 UNC 路径。";
+                font-size: 13px;
+                color: Theme.muted;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+
+            Rectangle { height: 1px; background: Theme.line-soft; }
+
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 240px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.line-soft;
+                background: Theme.white;
+                clip: true;
+
+                VerticalLayout {
+                    spacing: 0;
+
+                    Rectangle {
+                        height: 30px;
+                        background: Theme.surface-subtle;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 8px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "搜索范围";
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                width: 80px;
+                                text: "操作";
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.line-soft; }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: max(list-body.preferred-height, self.height);
+                        vertical-scrollbar-policy: as-needed;
+                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                        list-body := VerticalLayout {
+                            width: parent.width;
+                            spacing: 0;
+
+                            for path[index] in root.roots : Rectangle {
+                                height: 38px;
+                                background: root.selected-index == index
+                                    ? Theme.accent-soft
+                                    : (row-touch.has-hover ? Theme.hover
+                                    : (Math.mod(index, 2) == 0 ? Theme.white : Theme.surface-subtle));
+
+                                row-touch := TouchArea {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    clicked => { root.selected-index = index; }
+                                    double-clicked => {
+                                        root.selected-index = index;
+                                        root.set-current(index);
+                                        root.close();
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: path;
+                                        font-size: 13.5px;
+                                        color: Theme.text-2;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Rectangle {
+                                        width: 80px;
+                                        height: parent.height;
+                                        background: transparent;
+
+                                        AppButton {
+                                            width: parent.width;
+                                            label: "移除";
+                                            compact: true;
+                                            font-size: 12.5px;
+                                            kind: ButtonKind.ghost;
+                                            clicked => { root.remove(index); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.roots.length == 0 : Text {
+                                height: 90px;
+                                text: "还没有保存搜索范围。完成一次分析，或点击下方「添加当前」/「浏览添加」。";
+                                font-size: 13.5px;
+                                color: Theme.faint;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 6px;
+                AppButton { label: "添加当前"; compact: true; kind: ButtonKind.secondary; clicked => { root.add-current(); } }
+                AppButton { label: "浏览添加"; compact: true; kind: ButtonKind.secondary; clicked => { root.browse-add(); } }
+                AppButton {
+                    label: "移除选中";
+                    compact: true;
+                    kind: ButtonKind.ghost;
+                    enabled: root.selected-index >= 0;
+                    clicked => { root.remove(root.selected-index); }
+                }
+                AppButton {
+                    label: "设为当前";
+                    compact: true;
+                    kind: ButtonKind.secondary;
+                    enabled: root.selected-index >= 0;
+                    clicked => {
+                        root.set-current(root.selected-index);
+                        root.close();
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                AppButton { label: "清空"; compact: true; kind: ButtonKind.ghost; clicked => { root.clear(); } }
+                AppButton { label: "关闭"; kind: ButtonKind.primary; clicked => { root.close(); } }
+            }
+        }
+    }
+}

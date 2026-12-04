@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1220, initial-scale=1">
+<style>
+  :root{
+    --text:#182230; --text2:#475467; --muted:#8b95a5; --faint:#b6bec9;
+    --line:#edf0f4; --line2:#e3e7ed; --soft:#f7f8fa;
+    --blue:#2f6df6; --red:#d64545; --amber:#c47b16;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;width:1220px;height:800px;overflow:hidden;background:#e9edf2;
+    font-family:"Microsoft YaHei UI","Microsoft YaHei",Arial,sans-serif;color:var(--text)}
+  .stage{width:1220px;height:800px;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(circle at 50% 35%, #f4f6f9 0%, #e8ecf1 70%, #e3e7ed 100%)}
+  .modal{width:1080px;height:760px;background:#fff;border:1px solid #e3e7ed;border-radius:14px;
+    box-shadow:0 24px 70px rgba(24,34,48,.16),0 3px 10px rgba(24,34,48,.05);
+    display:flex;flex-direction:column;overflow:hidden}
+  .body{padding:18px 22px 14px;display:flex;flex-direction:column;gap:10px;min-height:0;flex:1}
+  .titlebar{display:flex;align-items:center;height:30px}
+  .title{font-size:20px;font-weight:700;letter-spacing:.2px}
+  .titlebar .x{margin-left:auto;color:#aab2bd;font-size:17px;width:26px;text-align:center}
+  .roots{display:grid;grid-template-columns:1fr 54px;gap:2px 8px;font-size:12px;color:var(--text2);padding:1px 0 2px}
+  .rootline{display:flex;align-items:baseline;gap:8px;min-width:0}
+  .rootline b{font-weight:600;color:var(--muted);font-size:11.5px;flex:none}
+  .rootline span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rootcount{text-align:right;color:var(--muted);font-size:11.5px;padding-top:1px}
+  .modes{display:flex;align-items:center;gap:18px;height:24px;font-size:12.5px;color:var(--text2)}
+  .mode{display:flex;align-items:center;gap:6px}
+  .dot{width:13px;height:13px;border-radius:50%;border:1.5px solid #c9d0da;background:#fff;position:relative}
+  .mode.active{color:var(--text)}
+  .mode.active .dot{border-color:var(--blue)}
+  .mode.active .dot:after{content:"";position:absolute;left:3px;top:3px;width:5px;height:5px;border-radius:50%;background:var(--blue)}
+  .modenote{margin-left:auto;font-size:11.5px;color:var(--faint)}
+  .tablehead{display:grid;grid-template-columns:minmax(0,1fr) 36px minmax(0,1fr);
+    background:var(--soft);border-top:1px solid var(--line);border-bottom:1px solid var(--line);
+    height:31px;align-items:center;font-size:11.5px;color:#7c8797;padding:0 10px;gap:6px}
+  .tablehead .status{text-align:center;font-size:11.5px}
+  .tree{border-bottom:1px solid var(--line);min-height:0;flex:1;overflow:hidden;background:#fff}
+  .row{display:grid;grid-template-columns:minmax(0,1fr) 36px minmax(0,1fr);
+    gap:6px;align-items:stretch;border-bottom:1px solid #f3f5f8;padding:0 10px;background:#fff}
+  .row:last-child{border-bottom:0}
+  .row.dir{background:var(--soft);height:27px}
+  .row.file{height:31px}
+  .cell{min-width:0;display:flex;align-items:center;gap:6px;padding-left:0}
+  .cell .chev{width:12px;flex:none;color:#9aa4b2;font-size:11px;text-align:center}
+  .cell .name{font-size:12.5px;line-height:1.1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text2)}
+  .row.dir .name{font-weight:600;color:#3f4a5a;font-size:12.5px}
+  .cell .meta{font-size:10.5px;color:var(--muted);line-height:1.1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+  .filestack{min-width:0;display:flex;flex-direction:column;justify-content:center}
+  .status{display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:600;color:#9aa3af}
+  .status.same{color:#a3abb6;font-weight:500}
+  .status.diff{color:var(--red)}
+  .status.only{color:var(--amber)}
+  .dirch{color:#9aa4b2;font-size:11px;width:12px;text-align:center;flex:none}
+  .indent0{padding-left:0}
+  .indent1{padding-left:14px}
+  .indent2{padding-left:28px}
+  .empty{color:#c3cad3;font-size:12px;padding-left:2px}
+  .filterbar{display:flex;align-items:center;gap:3px;height:38px;border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin-top:1px;padding:0 2px;overflow:hidden}
+  .pill{display:flex;align-items:center;gap:5px;height:25px;border-radius:13px;padding:0 9px;font-size:11.5px;color:var(--text2);background:transparent;white-space:nowrap}
+  .pill .n{color:#9aa3af;font-size:11px}
+  .pill.active{background:var(--blue);color:#fff}
+  .pill.active .n{color:rgba(255,255,255,.78)}
+  .actions{display:flex;align-items:center;gap:8px;height:40px;padding-top:2px}
+  .ghost{border:0;background:transparent;color:#667085;font-size:12px;padding:0 7px;height:28px;border-radius:6px}
+  .ghost:hover{background:#f5f7fa}
+  .secondary{border:1px solid #dfe4ea;background:#fff;color:#475467;font-size:12px;padding:0 10px;height:28px;border-radius:6px}
+  .primary{border:0;background:var(--blue);color:#fff;font-size:12px;padding:0 14px;height:28px;border-radius:6px;margin-left:2px}
+  .spacer{flex:1}
+  .softnote{font-size:10.5px;color:#a4adba}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="modal">
+    <div class="body">
+      <div class="titlebar">
+        <div class="title">检查不重复（镜像比对）</div>
+        <div class="x">✕</div>
+      </div>
+
+      <div class="roots">
+        <div class="rootline"><b>左</b><span>C:\Users\Admin\AppData\Local\Temp\ft-mirror-sample\left</span></div>
+        <div class="rootcount">6 条</div>
+        <div class="rootline"><b>右</b><span>C:\Users\Admin\AppData\Local\Temp\ft-mirror-sample\right</span></div>
+        <div class="rootcount">6 条</div>
+      </div>
+
+      <div class="modes">
+        <div class="mode active"><i class="dot"></i>按路径比对（镜像）</div>
+        <div class="mode"><i class="dot"></i>按哈希比对（找改名 / 移动）</div>
+        <div class="modenote">路径 + 哈希 / 大小 + 时间</div>
+      </div>
+
+      <div class="tablehead">
+        <div>文件树 / 大小 / 修改时间</div>
+        <div class="status">状态</div>
+        <div>文件树 / 大小 / 修改时间</div>
+      </div>
+
+      <div class="tree">
+        <div class="row dir">
+          <div class="cell indent0"><span class="chev">▾</span><span class="name">deep</span></div>
+          <div class="status"></div>
+          <div class="cell indent0"><span class="chev">▾</span><span class="name">deep</span></div>
+        </div>
+        <div class="row dir">
+          <div class="cell indent1"><span class="chev">▾</span><span class="name">nested</span></div>
+          <div class="status"></div>
+          <div class="cell indent1"><span class="chev">▾</span><span class="name">nested</span></div>
+        </div>
+        <div class="row file">
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">file.bin</div><div class="meta">700 B · 1970-01-01 08:26:40</div></div></div>
+          <div class="status same">＝</div>
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">file.bin</div><div class="meta">700 B · 1970-01-01 08:26:40</div></div></div>
+        </div>
+        <div class="row dir">
+          <div class="cell indent0"><span class="chev">▾</span><span class="name">docs</span></div>
+          <div class="status"></div>
+          <div class="cell indent0"><span class="chev">▾</span><span class="name">docs</span></div>
+        </div>
+        <div class="row file">
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">guide.txt</div><div class="meta">100 B · 1970-01-01 08:16:40</div></div></div>
+          <div class="status same">＝</div>
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">guide.txt</div><div class="meta">200 B · 1970-01-01 08:33:20</div></div></div>
+        </div>
+        <div class="row file">
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">old.txt</div><div class="meta">50 B · 1970-01-01 08:15:00</div></div></div>
+          <div class="status only">→</div>
+          <div class="cell indent0"><span class="empty">—</span></div>
+        </div>
+        <div class="row file">
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">readme.txt</div><div class="meta">10 B · 1970-01-01 08:16:40</div></div></div>
+          <div class="status same">＝</div>
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">readme.txt</div><div class="meta">10 B · 1970-01-01 08:16:40</div></div></div>
+        </div>
+        <div class="row dir">
+          <div class="cell indent0"><span class="chev">▾</span><span class="name">extra</span></div>
+          <div class="status"></div>
+          <div class="cell indent0"><span class="chev">▾</span><span class="name">extra</span></div>
+        </div>
+        <div class="row file">
+          <div class="cell indent0"><span class="empty">—</span></div>
+          <div class="status only">←</div>
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">new.txt</div><div class="meta">20 B · 1970-01-01 08:28:20</div></div></div>
+        </div>
+        <div class="row dir">
+          <div class="cell indent0"><span class="chev">▾</span><span class="name">img</span></div>
+          <div class="status"></div>
+          <div class="cell indent0"><span class="chev">▾</span><span class="name">img</span></div>
+        </div>
+        <div class="row file">
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">a.jpg</div><div class="meta">4.9 KB · 1970-01-01 08:20:00</div></div></div>
+          <div class="status only">→</div>
+          <div class="cell indent0"><span class="empty">—</span></div>
+        </div>
+        <div class="row file">
+          <div class="cell indent0"><span class="empty">—</span></div>
+          <div class="status only">←</div>
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">b.jpg</div><div class="meta">5.9 KB · 1970-01-01 08:21:40</div></div></div>
+        </div>
+        <div class="row dir">
+          <div class="cell indent0"><span class="chev">▾</span><span class="name">src</span></div>
+          <div class="status"></div>
+          <div class="cell indent0"><span class="chev">▾</span><span class="name">src</span></div>
+        </div>
+        <div class="row file">
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">main.rs</div><div class="meta">300 B · 1970-01-01 08:25:00</div></div></div>
+          <div class="status diff">≠</div>
+          <div class="cell indent0"><span class="chev"></span><div class="filestack"><div class="name">main.rs</div><div class="meta">301 B · 1970-01-01 08:25:00</div></div></div>
+        </div>
+      </div>
+
+      <div class="filterbar">
+        <div class="pill active">全部 <span class="n">8</span></div>
+        <div class="pill">左侧有更新 <span class="n">0</span></div>
+        <div class="pill">右侧有更新 <span class="n">1</span></div>
+        <div class="pill">内容不同 <span class="n">1</span></div>
+        <div class="pill">只在左边 <span class="n">2</span></div>
+        <div class="pill">只在右边 <span class="n">2</span></div>
+        <div class="pill">内容一致 <span class="n">3</span></div>
+      </div>
+
+      <div class="actions">
+        <button class="ghost">全部展开</button>
+        <button class="ghost">全部收起</button>
+        <div class="spacer"></div>
+        <button class="secondary">交换左右</button>
+        <button class="secondary">导出 CSV</button>
+        <button class="primary">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>
+
+
