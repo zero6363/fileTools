@@ -63,7 +63,7 @@ Windows 上的本地批量文件处理合集：把 **22 个常用工具**放进�
 ## 下载与运行
 
 - **系统**：Windows 10 / 11（64 位）。
-- **单文件 exe**：从 [Releases](https://github.com/zero6363/fileTools/releases/latest) 下载 `文件工具箱.exe`，放到任意文件夹双击运行，无需安装。
+- **单文件 exe**：从 [Releases](https://github.com/zero6363/fileTools/releases/latest) 下载 `FileToolbox-Rust.exe`（本地构建输出为 `output\文件工具箱.exe`），放到任意文件夹双击运行，无需安装。
 - **图片压缩**：把 `bin/mozjpeg/` 放在 exe 同目录；缺失时会回退到内置编码器。
 - **FFmpeg**：不内置。视频压制 / 合并 / 音轨提取需要系统 PATH 或程序目录旁的 `bin/ffmpeg/ffmpeg.exe`；没有 FFmpeg 不影响其它工具。
 - **配置与日志**：统一写入 `%APPDATA%\FileToolbox-Rust\`，不写系统目录；删除该目录即可恢复默认。
