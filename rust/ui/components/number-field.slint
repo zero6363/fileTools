@@ -6,7 +6,17 @@ export component NumberField inherits Rectangle {
     in property <int> maximum: 999;
     in property <int> step: 1;
     in property <bool> enabled: true;
+    /// 时间字段等场景使用两位显示（如 09）；默认保持原样。
+    in property <bool> pad: false;
     callback changed(int);
+
+    pure function display(value: int) -> string {
+        if root.pad && value < 10 {
+            "0\{value}"
+        } else {
+            "\{value}"
+        }
+    }
 
     height: Theme.control-height;
     border-radius: Theme.radius-control;
@@ -54,7 +64,7 @@ export component NumberField inherits Rectangle {
         y: 0px;
         width: parent.width - 56px;
         height: parent.height;
-        text: "\{root.value}";
+        text: root.display(root.value);
         input-type: number;
         enabled: root.enabled;
         read-only: !root.enabled;
@@ -74,7 +84,7 @@ export component NumberField inherits Rectangle {
     }
 
     changed value => {
-        value-input.text = "\{root.value}";
+        value-input.text = root.display(root.value);
     }
 
     Rectangle {

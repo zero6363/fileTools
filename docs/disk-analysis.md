@@ -202,7 +202,7 @@ dm:<2026-11-05T10:22 file:
 
 - 数据层与 SDK FFI：`rust/crates/ft-app/src/changes.rs`
 - 页面：`rust/ui/pages/change-page.slint`
-- 日期时间选择器：`rust/ui/components/date-time-picker.slint`
+- 日期时间选择器：`rust/ui/components/date-time-picker.slint`（项目内自定义中文弹窗，320×392px，周一开头，日期与时间一体化；不使用 `std-widgets` 的 `DatePickerPopup` / `TimePickerPopup`）
 - 范围管理弹窗：`rust/ui/components/change-root-dialog.slint`
 - 行模型：`rust/ui/models.slint`
 - 页面路由与属性：`rust/ui/app.slint`（page 22）
