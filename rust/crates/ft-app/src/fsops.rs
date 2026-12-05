@@ -407,6 +407,249 @@ pub fn exceeds_path_limit(path: &Path) -> bool {
     path.to_string_lossy().chars().count() > 255
 }
 
+pub fn is_network_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    text.starts_with("\\\\") || text.starts_with("//")
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetVolumeNameForVolumeMountPointW(
+        mount_point: *const u16,
+        volume_name: *mut u16,
+        buffer_length: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegGetValueW(
+        hkey: isize,
+        sub_key: *const u16,
+        value_name: *const u16,
+        flags: u32,
+        value_type: *mut u32,
+        data: *mut std::ffi::c_void,
+        data_size: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn wide_text(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn drive_root(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        Some(format!("{}:\\", &text[..1]))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn recycle_disabled_root(root: &str) -> bool {
+    let root_wide = wide_text(root);
+    let mut volume = [0u16; 64];
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(
+            root_wide.as_ptr(),
+            volume.as_mut_ptr(),
+            volume.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let end = volume.iter().position(|value| *value == 0).unwrap_or(volume.len());
+    let volume = String::from_utf16_lossy(&volume[..end]);
+    let guid = volume
+        .strip_prefix("\\\\?\\Volume")
+        .unwrap_or(&volume)
+        .trim_end_matches('\\');
+    if guid.is_empty() {
+        return false;
+    }
+    let sub_key = wide_text(&format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\{guid}"
+    ));
+    let value_name = wide_text("NukeOnDelete");
+    let mut data: u32 = 0;
+    let mut data_size = std::mem::size_of::<u32>() as u32;
+    let mut value_type: u32 = 0;
+    let code = unsafe {
+        RegGetValueW(
+            0x8000_0001isize,
+            sub_key.as_ptr(),
+            value_name.as_ptr(),
+            0x0000_0010,
+            &mut value_type,
+            &mut data as *mut u32 as *mut std::ffi::c_void,
+            &mut data_size,
+        )
+    };
+    code == 0 && data != 0
+}
+
+/// 返回已关闭回收站的磁盘根目录，供调用方在清理前阻止永久删除。
+#[cfg(windows)]
+pub fn recycle_disabled_roots(paths: &[PathBuf]) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    for path in paths {
+        let Some(root) = drive_root(path) else {
+            continue;
+        };
+        if roots
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case(&root))
+        {
+            continue;
+        }
+        if recycle_disabled_root(&root) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+#[cfg(not(windows))]
+pub fn recycle_disabled_roots(_paths: &[PathBuf]) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ShFileOpStructW {
+    hwnd: isize,
+    w_func: u32,
+    p_from: *const u16,
+    p_to: *const u16,
+    f_flags: u16,
+    f_any_operations_aborted: i32,
+    h_name_mappings: isize,
+    lpsz_progress_title: *const u16,
+}
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHFileOperationW(operation: *mut ShFileOpStructW) -> i32;
+}
+
+/// 批量移入回收站（不永久删除）。网络路径不允许回收站，直接返回错误。
+#[cfg(windows)]
+pub fn recycle_paths(paths: &[PathBuf]) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    if let Some(path) = paths.iter().find(|path| is_network_path(path)) {
+        return Err(format!("网络路径不支持移入回收站：{}", path.display()));
+    }
+    let mut from: Vec<u16> = Vec::new();
+    for path in paths {
+        from.extend(wide_path(path));
+    }
+    from.push(0); // 路径列表额外以 0 结尾，形成双 0 终止。
+    let mut operation = ShFileOpStructW {
+        hwnd: 0,
+        w_func: 3, // FO_DELETE
+        p_from: from.as_ptr(),
+        p_to: std::ptr::null(),
+        f_flags: 0x40 | 0x10 | 0x04 | 0x400, // ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
+        f_any_operations_aborted: 0,
+        h_name_mappings: 0,
+        lpsz_progress_title: std::ptr::null(),
+    };
+    let code = unsafe { SHFileOperationW(&mut operation) };
+    if code != 0 {
+        return Err(format!("移入回收站失败（代码 0x{code:X}）"));
+    }
+    if operation.f_any_operations_aborted != 0 {
+        return Err("移入回收站被取消".to_string());
+    }
+    Ok(paths.len())
+}
+
+#[cfg(not(windows))]
+pub fn recycle_paths(_paths: &[PathBuf]) -> Result<usize, String> {
+    Err("当前平台不支持回收站".to_string())
+}
+
+fn file_len(path: &Path) -> Result<u64, String> {
+    fs::metadata(path)
+        .map(|meta| meta.len())
+        .map_err(|error| format!("读取大小失败：{}：{error}", path.display()))
+}
+
+/// 把单个文件移动到目标路径，不覆盖同名文件。跨盘先复制到 `.part`，
+/// 校验字节数后再改名，最后移入回收站（网络源则直接删除）。
+pub fn move_duplicate_file(src: &Path, dst: &Path) -> Result<PathBuf, String> {
+    if !path_exists(src) {
+        return Err(format!("源文件不存在：{}", src.display()));
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("创建目标目录失败：{}：{error}", parent.display()))?;
+    }
+    let target = unique_path(dst);
+    let src_size = file_len(src)?;
+
+    let src_disk = src
+        .components()
+        .next()
+        .map(|part| part.as_os_str().to_string_lossy().to_uppercase())
+        .unwrap_or_default();
+    let dst_disk = target
+        .components()
+        .next()
+        .map(|part| part.as_os_str().to_string_lossy().to_uppercase())
+        .unwrap_or_default();
+    let same_volume = !src_disk.is_empty() && src_disk == dst_disk;
+
+    if same_volume {
+        if rename_light(src, &target).is_ok() {
+            return Ok(target);
+        }
+    }
+
+    let mut part_name = target.as_os_str().to_os_string();
+    part_name.push(".part");
+    let part = PathBuf::from(part_name);
+    let _ = fs::remove_file(&part);
+    let copied = fs::copy(src, &part)
+        .map_err(|error| format!("复制失败：{} -> {}：{error}", src.display(), part.display()))?;
+    if copied != src_size {
+        let _ = fs::remove_file(&part);
+        return Err(format!(
+            "复制后大小不一致：{}（源 {} 字节，目标 {} 字节）",
+            src.display(),
+            src_size,
+            copied
+        ));
+    }
+    if let Ok(handle) = fs::OpenOptions::new().write(true).open(&part) {
+        let _ = handle.sync_all();
+    }
+    if let Err(error) = rename_light(&part, &target) {
+        let _ = fs::remove_file(&part);
+        return Err(format!("复制完成但改名失败：{}：{error}", target.display()));
+    }
+
+    if is_network_path(src) {
+        fs::remove_file(src)
+            .map_err(|error| format!("目标已写入，但删除网络源文件失败：{}：{error}", src.display()))?;
+    } else {
+        recycle_paths(&[src.to_path_buf()])
+            .map_err(|error| format!("目标已写入，但回收源文件失败：{}：{error}", src.display()))?;
+    }
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

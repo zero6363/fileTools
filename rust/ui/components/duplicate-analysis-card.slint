@@ -1,0 +1,795 @@
+import { Theme } from "../theme.slint";
+import { DuplicateRow, DuplicateFolderRow } from "../models.slint";
+import { AppButton, ButtonKind } from "./app-button.slint";
+import { Checkbox } from "./checkbox.slint";
+import { TextField } from "./text-field.slint";
+import { Segmented } from "./segmented.slint";
+import { SelectField } from "./select-field.slint";
+import { ListView } from "std-widgets.slint";
+
+/// ㉒ 硬盘分析：重复文件分析卡片。只按文件元数据分组，不做内容哈希。
+export component DuplicateAnalysisCard inherits Rectangle {
+    in-out property <[string]> paths: [];
+    in-out property <bool> include-subdirs: true;
+    in-out property <bool> same-mtime: false;
+    in-out property <bool> running: false;
+    in-out property <string> status: "选择查重路径后开始扫描。";
+    in-out property <float> progress: 0;
+    in-out property <bool> has-result: false;
+    in-out property <[DuplicateRow]> rows: [];
+    in-out property <[DuplicateFolderRow]> folder-rows: [];
+    in-out property <int> view-mode: 0;
+    in-out property <int> sort-mode: 0;
+    in-out property <int> folder-sort: 0;
+    in-out property <int> keep-rule: 0;
+    in property <[string]> disk-order: [];
+    in-out property <string> target: "";
+    in property <int> selected-count: 0;
+    in property <int> group-count: 0;
+    in property <string> selected-size: "0 B";
+    in property <string> reclaimable: "0 B";
+    in-out property <bool> folder-merge: true;
+
+    callback manage-paths();
+    callback priority();
+    callback start();
+    callback stop();
+    callback smart-select();
+    callback clear-selection();
+    callback toggle-file(int, int, bool);
+    callback toggle-group(int, bool);
+    callback toggle-folder(int, bool);
+    callback request-recycle();
+    callback request-move();
+    callback browse-target();
+    callback open-folder(string);
+    callback reveal-file(string);
+    callback view-changed(int);
+    callback sort-changed(int);
+    callback folder-sort-changed(int);
+    callback keep-rule-changed(int);
+    callback folder-merge-changed(bool);
+    callback include-subdirs-changed(bool);
+    callback same-mtime-changed(bool);
+
+    height: 560px;
+    min-width: 0px;
+    preferred-width: 0px;
+    clip: true;
+    border-radius: Theme.radius-panel;
+    background: Theme.white;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    property <int> menu-kind: 0; // 0=无 1=文件 2=文件夹
+    property <bool> menu-open: false;
+    property <string> menu-path: "";
+    property <length> menu-x: 0px;
+    property <length> menu-y: 0px;
+
+    property <[string]> sort-options: root.view-mode == 2
+        ? ["重复文件数 ↓", "可释放空间 ↓", "重复组数 ↓", "最近修改 ↓"]
+        : ["单文件大小 ↓", "可释放空间 ↓", "重复份数 ↓", "修改时间差 ↓"];
+
+    VerticalLayout {
+        spacing: 0;
+
+        // 标题与视图
+        HorizontalLayout {
+            height: 44px;
+            padding-left: 14px;
+            padding-right: 12px;
+            spacing: 8px;
+
+            Text {
+                text: "重复文件分析";
+                font-size: Theme.font-section;
+                font-weight: 600;
+                color: Theme.ink;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                height: 22px;
+                width: meta-text.preferred-width + 16px;
+                border-radius: 11px;
+                background: Theme.warning-soft;
+                border-width: 1px;
+                border-color: #8A5A1233;
+
+                meta-text := Text {
+                    width: parent.width;
+                    text: "仅元数据";
+                    font-size: 12px;
+                    color: Theme.warning;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            Segmented {
+                width: 180px;
+                options: ["磁盘", "重复组", "文件夹"];
+                current-index <=> root.view-mode;
+                changed(index) => { root.view-changed(index); }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.line-soft; }
+
+        // 范围与规则
+        HorizontalLayout {
+            height: 38px;
+            padding-left: 14px;
+            padding-right: 12px;
+            spacing: 7px;
+
+            Text {
+                width: 120px;
+                text: root.paths.length == 0
+                    ? "查重范围：未选择"
+                    : "查重范围：\{root.paths.length} 个路径";
+                font-size: 13px;
+                color: root.paths.length == 0 ? Theme.faint : Theme.text-2;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            AppButton {
+                label: "管理路径";
+                compact: true;
+                kind: ButtonKind.secondary;
+                clicked => { root.manage-paths(); }
+            }
+            AppButton {
+                label: "磁盘优先级";
+                compact: true;
+                kind: ButtonKind.ghost;
+                clicked => { root.priority(); }
+            }
+            Checkbox {
+                width: 92px;
+                label: "包含子目录";
+                checked <=> root.include-subdirs;
+                toggled(checked) => { root.include-subdirs-changed(checked); }
+            }
+            Checkbox {
+                width: 112px;
+                label: "比较修改时间";
+                checked <=> root.same-mtime;
+                toggled(checked) => { root.same-mtime-changed(checked); }
+            }
+            SelectField {
+                width: 160px;
+                options: ["同盘：短路径", "同盘：长路径", "同盘：修改早", "同盘：修改新"];
+                current-index: root.keep-rule;
+                selection-changed(index) => { root.keep-rule-changed(index); }
+            }
+        }
+
+        // 扫描控制
+        HorizontalLayout {
+            height: 36px;
+            padding-left: 14px;
+            padding-right: 12px;
+            spacing: 8px;
+
+            AppButton {
+                label: root.running ? "扫描中…" : "开始查重";
+                kind: ButtonKind.primary;
+                compact: true;
+                enabled: !root.running && root.paths.length > 0;
+                clicked => { root.start(); }
+            }
+            AppButton {
+                label: "停止";
+                kind: ButtonKind.secondary;
+                compact: true;
+                enabled: root.running;
+                clicked => { root.stop(); }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.status;
+                font-size: Theme.font-aux;
+                color: root.running ? Theme.accent-ink : (root.has-result ? Theme.text-2 : Theme.faint);
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // 选择与清理
+        HorizontalLayout {
+            height: 42px;
+            padding-left: 14px;
+            padding-right: 12px;
+            spacing: 7px;
+
+            VerticalLayout {
+                width: 188px;
+                spacing: 1px;
+                alignment: center;
+
+                Text {
+                    text: "\{root.selected-count} / \{root.group-count} 组";
+                    font-size: 12px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "\{root.selected-size} · 可释放 \{root.reclaimable}";
+                    font-size: 10.5px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            AppButton {
+                label: "智能勾选";
+                compact: true;
+                kind: ButtonKind.soft;
+                enabled: root.has-result && !root.running;
+                clicked => { root.smart-select(); }
+            }
+            AppButton {
+                label: "清空勾选";
+                compact: true;
+                kind: ButtonKind.ghost;
+                enabled: root.selected-count > 0;
+                clicked => { root.clear-selection(); }
+            }
+            TextField {
+                horizontal-stretch: 1;
+                min-width: 120px;
+                text <=> root.target;
+                placeholder: "移动目标";
+            }
+            AppButton {
+                label: "浏览";
+                compact: true;
+                kind: ButtonKind.ghost;
+                clicked => { root.browse-target(); }
+            }
+            AppButton {
+                label: "移动";
+                compact: true;
+                kind: ButtonKind.secondary;
+                enabled: root.selected-count > 0 && root.target != "" && !root.running;
+                clicked => { root.request-move(); }
+            }
+            AppButton {
+                label: "移入回收站";
+                compact: true;
+                kind: ButtonKind.danger;
+                enabled: root.selected-count > 0 && !root.running;
+                clicked => { root.request-recycle(); }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.line-soft; }
+
+        // 排序 / 合并
+        HorizontalLayout {
+            height: 34px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+
+            Text {
+                text: "排序";
+                font-size: 13px;
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+            SelectField {
+                width: 168px;
+                options: root.sort-options;
+                current-index: root.view-mode == 2 ? root.folder-sort : root.sort-mode;
+                selection-changed(index) => {
+                    if (root.view-mode == 2) {
+                        root.folder-sort-changed(index);
+                    } else {
+                        root.sort-changed(index);
+                    }
+                }
+            }
+            Checkbox {
+                width: 150px;
+                visible: root.view-mode == 2;
+                label: "跨盘按目录合并";
+                checked <=> root.folder-merge;
+                toggled(checked) => { root.folder-merge-changed(checked); }
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            if root.view-mode == 2 : Text {
+                text: "同一相对目录在各磁盘的位置归为一行";
+                font-size: 12.5px;
+                color: Theme.faint;
+                vertical-alignment: center;
+            }
+            if root.view-mode != 2 : Text {
+                text: "组内默认保留一份，逐组取消勾选不会勾掉最后一份";
+                font-size: 12.5px;
+                color: Theme.faint;
+                vertical-alignment: center;
+            }
+        }
+
+        // 表头
+        if root.view-mode != 2 : Rectangle {
+            height: 30px;
+            background: Theme.surface-subtle;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+
+                Text { width: 26px; text: ""; }
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 170px;
+                    text: "文件 / 重复组";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                }
+                Text {
+                    width: 200px;
+                    text: "所在目录";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                }
+                Text { width: 86px; text: "大小"; font-size: 13px; font-weight: 600; color: Theme.text-3; horizontal-alignment: right; vertical-alignment: center; }
+                Text { width: 118px; text: "修改时间"; font-size: 13px; font-weight: 600; color: Theme.text-3; horizontal-alignment: right; vertical-alignment: center; }
+                Text { width: 78px; text: "已选/可清"; font-size: 13px; font-weight: 600; color: Theme.text-3; horizontal-alignment: right; vertical-alignment: center; }
+            }
+        }
+
+        if root.view-mode == 2 : Rectangle {
+            height: 30px;
+            background: Theme.surface-subtle;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+
+                Text { width: 26px; text: ""; }
+                Text { horizontal-stretch: 1; min-width: 190px; text: "文件夹"; font-size: 13px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
+                Text { width: 90px; text: "磁盘分布"; font-size: 13px; font-weight: 600; color: Theme.text-3; vertical-alignment: center; }
+                Text { width: 50px; text: "重复"; font-size: 13px; font-weight: 600; color: Theme.text-3; horizontal-alignment: right; vertical-alignment: center; }
+                Text { width: 50px; text: "组数"; font-size: 13px; font-weight: 600; color: Theme.text-3; horizontal-alignment: right; vertical-alignment: center; }
+                Text { width: 64px; text: "已选"; font-size: 13px; font-weight: 600; color: Theme.text-3; horizontal-alignment: right; vertical-alignment: center; }
+                Text { width: 78px; text: "可释放"; font-size: 13px; font-weight: 600; color: Theme.text-3; horizontal-alignment: right; vertical-alignment: center; }
+                Text { width: 108px; text: "最近修改"; font-size: 13px; font-weight: 600; color: Theme.text-3; horizontal-alignment: right; vertical-alignment: center; }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+
+        // 结果列表
+        if root.rows.length == 0 && root.view-mode != 2 : Rectangle {
+            vertical-stretch: 1;
+            min-height: 180px;
+            background: Theme.white;
+
+            Text {
+                text: root.running
+                    ? "正在扫描并分组，请稍候…"
+                    : (root.has-result
+                    ? "没有发现疑似重复文件。可以调整查重路径，或打开「同时比较修改时间」再试。"
+                    : "添加查重路径后点击「开始查重」。结果只按文件名与大小等元数据判定，不读取内容。");
+                font-size: 13.5px;
+                color: Theme.faint;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.rows.length > 0 && root.view-mode != 2 : ListView {
+            vertical-stretch: 1;
+            min-height: 180px;
+            content-height: Math.max(root.rows.length * 35px, self.height);
+            vertical-scrollbar-policy: as-needed;
+
+            for row[index] in root.rows : Rectangle {
+                height: 35px;
+                background: row.kind == 0
+                    ? Theme.surface-subtle
+                    : (row.kind == 1
+                    ? Theme.surface-wash
+                    : (row-touch.has-hover ? Theme.hover : Theme.white));
+
+                row-touch := TouchArea {
+                    height: parent.height;
+                    mouse-cursor: row.kind == 2 ? pointer : default;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.up
+                            && event.button == PointerEventButton.right
+                            && row.kind == 2) {
+                            root.menu-kind = 1;
+                            root.menu-path = row.path;
+                            root.menu-x = self.absolute-position.x + self.mouse-x - root.absolute-position.x;
+                            root.menu-y = self.absolute-position.y + self.mouse-y - root.absolute-position.y;
+                            root.menu-open = true;
+                        }
+                    }
+                    double-clicked => {
+                        if (row.kind == 2) {
+                            root.open-folder(row.folder);
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+
+                    if row.kind == 0 : Text {
+                        width: 26px;
+                        text: "";
+                    }
+                    if row.kind != 0 : Checkbox {
+                        width: 26px;
+                        center-box: true;
+                        label: "";
+                        checked: row.checked;
+                        partial: row.partial;
+                        toggled(checked) => {
+                            if (row.kind == 2) {
+                                root.toggle-file(row.group-index, row.file-index, checked);
+                            } else {
+                                root.toggle-group(row.group-index, checked);
+                            }
+                        }
+                    }
+
+                    if row.kind == 0 : Text {
+                        width: 54px;
+                        text: row.title;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                    }
+                    if row.kind == 0 : Text {
+                        horizontal-stretch: 1;
+                        text: row.folder;
+                        font-size: 12.5px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if row.kind == 0 : Text {
+                        text: row.badge;
+                        font-size: 12.5px;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                    }
+
+                    if row.kind == 1 : HorizontalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 378px;
+                        spacing: 8px;
+                        Text {
+                            text: row.title;
+                            font-size: 13.5px;
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: row.folder;
+                            font-size: 11.5px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    if row.kind == 1 : Text {
+                        width: 86px;
+                        text: row.size;
+                        font-size: 13px;
+                        color: Theme.text-2;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    if row.kind == 1 : Text {
+                        width: 118px;
+                        text: row.badge;
+                        font-size: 12.5px;
+                        color: row.badge == "" ? Theme.faint : Theme.warning;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if row.kind == 1 : Text {
+                        width: 78px;
+                        text: row.status;
+                        font-size: 12px;
+                        color: Theme.accent;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+
+                    if row.kind == 2 : Rectangle {
+                        width: 16px;
+                        background: transparent;
+                    }
+                    if row.kind == 2 : Text {
+                        horizontal-stretch: 1;
+                        min-width: 154px;
+                        text: row.title;
+                        font-size: 13.5px;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if row.kind == 2 : Text {
+                        width: 200px;
+                        text: row.folder;
+                        font-size: 12.5px;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if row.kind == 2 : Text {
+                        width: 86px;
+                        text: row.size;
+                        font-size: 13px;
+                        color: Theme.text-2;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    if row.kind == 2 : Text {
+                        width: 118px;
+                        text: row.mtime;
+                        font-size: 12.5px;
+                        color: Theme.faint;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    if row.kind == 2 : Text {
+                        width: 78px;
+                        text: row.status;
+                        font-size: 12.5px;
+                        font-weight: row.status == "保留" ? 600 : 400;
+                        color: row.status == "保留" ? Theme.success : Theme.accent;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.line-soft;
+                }
+            }
+        }
+
+        if root.folder-rows.length == 0 && root.view-mode == 2 : Rectangle {
+            vertical-stretch: 1;
+            min-height: 180px;
+            background: Theme.white;
+
+            Text {
+                text: root.running
+                    ? "正在扫描并聚合文件夹，请稍候…"
+                    : (root.has-result
+                    ? "没有发现集中出现的疑似重复文件。"
+                    : "先完成一次查重，再按文件夹比较各磁盘的重复分布。");
+                font-size: 13.5px;
+                color: Theme.faint;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.folder-rows.length > 0 && root.view-mode == 2 : ListView {
+            vertical-stretch: 1;
+            min-height: 180px;
+            content-height: Math.max(root.folder-rows.length * 35px, self.height);
+            vertical-scrollbar-policy: as-needed;
+
+            for row[index] in root.folder-rows : Rectangle {
+                height: 35px;
+                background: row.header
+                    ? Theme.surface-wash
+                    : (folder-touch.has-hover ? Theme.hover : Theme.white);
+
+                folder-touch := TouchArea {
+                    height: parent.height;
+                    mouse-cursor: pointer;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.up
+                            && event.button == PointerEventButton.right) {
+                            root.menu-kind = 2;
+                            root.menu-path = row.path;
+                            root.menu-x = self.absolute-position.x + self.mouse-x - root.absolute-position.x;
+                            root.menu-y = self.absolute-position.y + self.mouse-y - root.absolute-position.y;
+                            root.menu-open = true;
+                        }
+                    }
+                    double-clicked => { root.open-folder(row.path); }
+                }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+
+                    Checkbox {
+                        width: 26px;
+                        center-box: true;
+                        label: "";
+                        checked: row.checked;
+                        partial: row.partial;
+                        toggled(checked) => { root.toggle-folder(index, checked); }
+                    }
+                    if !row.header : Rectangle {
+                        width: 16px;
+                        background: transparent;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 180px;
+                        text: row.title;
+                        font-size: row.header ? 13.5px : 13px;
+                        font-weight: row.header ? 600 : 400;
+                        color: row.header ? Theme.text : Theme.text-2;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        width: 90px;
+                        text: row.disk-summary;
+                        font-size: 12.5px;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        width: 50px;
+                        text: row.count;
+                        font-size: 13px;
+                        color: Theme.text-2;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        width: 50px;
+                        text: row.groups;
+                        font-size: 13px;
+                        color: Theme.text-2;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        width: 64px;
+                        text: row.selected;
+                        font-size: 12.5px;
+                        color: Theme.accent;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        width: 78px;
+                        text: row.reclaim;
+                        font-size: 13px;
+                        color: Theme.text-2;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        width: 108px;
+                        spacing: 0px;
+
+                        Text {
+                            text: row.latest;
+                            font-size: 11.5px;
+                            color: Theme.faint;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if row.badge != "" : Text {
+                            text: row.badge;
+                            font-size: 10.5px;
+                            color: Theme.warning;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.line-soft;
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.line-soft; }
+        Text {
+            height: 24px;
+            x: 14px;
+            width: parent.width - 28px;
+            text: "疑似重复 · 仅元数据：未校验文件内容；清理前会再次确认，每组至少保留一份。";
+            font-size: 12px;
+            color: Theme.faint;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // 右键菜单
+    if root.menu-open : TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.menu-open = false; }
+    }
+
+    if root.menu-open : Rectangle {
+        x: Math.max(4px, Math.min(root.menu-x, root.width - 214px));
+        y: Math.max(4px, Math.min(root.menu-y, root.height - 78px));
+        width: 210px;
+        height: root.menu-kind == 1 ? 72px : 38px;
+        border-radius: Theme.radius-control;
+        border-width: 1px;
+        border-color: Theme.line-soft;
+        background: Theme.white;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: Theme.shadow-menu;
+        drop-shadow-offset-y: 3px;
+
+        VerticalLayout {
+            Text {
+                height: 36px;
+                x: 12px;
+                width: parent.width - 24px;
+                text: "打开所在文件夹";
+                font-size: 14px;
+                color: Theme.text-2;
+                vertical-alignment: center;
+            }
+            if root.menu-kind == 1 : Text {
+                height: 36px;
+                x: 12px;
+                width: parent.width - 24px;
+                text: "在资源管理器中定位";
+                font-size: 14px;
+                color: Theme.text-2;
+                vertical-alignment: center;
+            }
+        }
+
+        TouchArea {
+            height: 36px;
+            width: 100%;
+            mouse-cursor: pointer;
+            clicked => {
+                root.menu-open = false;
+                root.open-folder(root.menu-path);
+            }
+        }
+        if root.menu-kind == 1 : TouchArea {
+            y: 36px;
+            height: 36px;
+            width: 100%;
+            mouse-cursor: pointer;
+            clicked => {
+                root.menu-open = false;
+                root.reveal-file(root.menu-path);
+            }
+        }
+    }
+}

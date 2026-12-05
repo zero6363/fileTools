@@ -1,6 +1,8 @@
 import { Theme } from "../theme.slint";
 import {
     ChangeFolderRow,
+    DuplicateRow,
+    DuplicateFolderRow,
     DateTimeValue,
 } from "../models.slint";
 import { PageHeader } from "../components/page-header.slint";
@@ -10,6 +12,9 @@ import { Segmented } from "../components/segmented.slint";
 import { EditableCombo } from "../components/editable-combo.slint";
 import { Checkbox } from "../components/checkbox.slint";
 import { ChangeRootDialog } from "../components/change-root-dialog.slint";
+import { DuplicatePathDialog } from "../components/duplicate-path-dialog.slint";
+import { DuplicatePriorityDialog } from "../components/duplicate-priority-dialog.slint";
+import { DuplicateAnalysisCard } from "../components/duplicate-analysis-card.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 
@@ -58,6 +63,61 @@ export component ChangePage inherits Rectangle {
     in property <string> expand-label: "";
 
     in property <[ChangeFolderRow]> folder-rows: [];
+
+    // 重复文件分析
+    in-out property <[string]> dup-paths: [];
+    in-out property <bool> dup-include-subdirs: true;
+    in-out property <bool> dup-same-mtime: false;
+    in-out property <bool> dup-running: false;
+    in-out property <string> dup-status: "选择查重路径后开始扫描。";
+    in-out property <float> dup-progress: 0;
+    in-out property <bool> dup-has-result: false;
+    in property <[DuplicateRow]> dup-rows: [];
+    in property <[DuplicateFolderRow]> dup-folder-rows: [];
+    in-out property <int> dup-view-mode: 0;
+    in-out property <int> dup-sort-mode: 0;
+    in-out property <int> dup-folder-sort: 0;
+    in-out property <int> dup-keep-rule: 0;
+    in property <[string]> dup-disk-order: [];
+    in-out property <string> dup-target: "";
+    in property <int> dup-selected-count: 0;
+    in property <int> dup-group-count: 0;
+    in property <string> dup-selected-size: "0 B";
+    in property <string> dup-reclaimable: "0 B";
+    in-out property <bool> dup-folder-merge: true;
+    in-out property <bool> dup-path-dialog-open: false;
+    in-out property <bool> dup-priority-dialog-open: false;
+
+    callback dup-manage-paths();
+    callback dup-add-path(string);
+    callback dup-browse-add-path();
+    callback dup-remove-path(int);
+    callback dup-clear-paths();
+    callback dup-close-path-dialog();
+    callback dup-open-priority();
+    callback dup-close-priority();
+    callback dup-priority-up(int);
+    callback dup-priority-down(int);
+    callback dup-priority-reset();
+    callback dup-start();
+    callback dup-stop();
+    callback dup-smart-select();
+    callback dup-clear-selection();
+    callback dup-toggle-file(int, int, bool);
+    callback dup-toggle-group(int, bool);
+    callback dup-toggle-folder(int, bool);
+    callback dup-request-recycle();
+    callback dup-request-move();
+    callback dup-browse-target();
+    callback dup-open-folder(string);
+    callback dup-reveal-file(string);
+    callback dup-view-changed(int);
+    callback dup-sort-changed(int);
+    callback dup-folder-sort-changed(int);
+    callback dup-keep-rule-changed(int);
+    callback dup-folder-merge-changed(bool);
+    callback dup-include-subdirs-changed(bool);
+    callback dup-same-mtime-changed(bool);
 
     // 表格列宽：数字列固定，文件夹列吸收剩余宽度；长名称单行省略，不参与行高计算。
     property <length> col-rank: 38px;
@@ -415,8 +475,7 @@ export component ChangePage inherits Rectangle {
 
             // 文件夹增长排行
             Rectangle {
-                vertical-stretch: 1;
-                min-height: 220px;
+                height: 280px;
                 border-radius: Theme.radius-panel;
                 background: Theme.white;
                 border-width: 1px;
@@ -627,6 +686,54 @@ export component ChangePage inherits Rectangle {
                 }
             }
 
+            Rectangle { height: 12px; background: transparent; }
+
+            // 重复文件分析（独立查重范围，不沿用顶部搜索范围）
+            DuplicateAnalysisCard {
+                paths: root.dup-paths;
+                include-subdirs <=> root.dup-include-subdirs;
+                same-mtime <=> root.dup-same-mtime;
+                running: root.dup-running;
+                status <=> root.dup-status;
+                progress: root.dup-progress;
+                has-result: root.dup-has-result;
+                rows: root.dup-rows;
+                folder-rows: root.dup-folder-rows;
+                view-mode <=> root.dup-view-mode;
+                sort-mode <=> root.dup-sort-mode;
+                folder-sort <=> root.dup-folder-sort;
+                keep-rule <=> root.dup-keep-rule;
+                disk-order: root.dup-disk-order;
+                target <=> root.dup-target;
+                selected-count: root.dup-selected-count;
+                group-count: root.dup-group-count;
+                selected-size: root.dup-selected-size;
+                reclaimable: root.dup-reclaimable;
+                folder-merge <=> root.dup-folder-merge;
+
+                manage-paths => { root.dup-manage-paths(); }
+                priority => { root.dup-open-priority(); }
+                start => { root.dup-start(); }
+                stop => { root.dup-stop(); }
+                smart-select => { root.dup-smart-select(); }
+                clear-selection => { root.dup-clear-selection(); }
+                toggle-file(group, file, checked) => { root.dup-toggle-file(group, file, checked); }
+                toggle-group(group, checked) => { root.dup-toggle-group(group, checked); }
+                toggle-folder(index, checked) => { root.dup-toggle-folder(index, checked); }
+                request-recycle => { root.dup-request-recycle(); }
+                request-move => { root.dup-request-move(); }
+                browse-target => { root.dup-browse-target(); }
+                open-folder(path) => { root.dup-open-folder(path); }
+                reveal-file(path) => { root.dup-reveal-file(path); }
+                view-changed(index) => { root.dup-view-changed(index); }
+                sort-changed(index) => { root.dup-sort-changed(index); }
+                folder-sort-changed(index) => { root.dup-folder-sort-changed(index); }
+                keep-rule-changed(index) => { root.dup-keep-rule-changed(index); }
+                folder-merge-changed(checked) => { root.dup-folder-merge-changed(checked); }
+                include-subdirs-changed(checked) => { root.dup-include-subdirs-changed(checked); }
+                same-mtime-changed(checked) => { root.dup-same-mtime-changed(checked); }
+            }
+
         }
     }
 
@@ -680,5 +787,24 @@ export component ChangePage inherits Rectangle {
         set-current(index) => { root.set-root-current(index); }
         clear => { root.clear-roots(); }
         close => { root.close-root-dialog(); }
+    }
+
+    if root.dup-path-dialog-open : DuplicatePathDialog {
+        open: true;
+        paths: root.dup-paths;
+        add(value) => { root.dup-add-path(value); }
+        browse => { root.dup-browse-add-path(); }
+        remove(index) => { root.dup-remove-path(index); }
+        clear => { root.dup-clear-paths(); }
+        close => { root.dup-close-path-dialog(); }
+    }
+
+    if root.dup-priority-dialog-open : DuplicatePriorityDialog {
+        open: true;
+        disks: root.dup-disk-order;
+        move-up(index) => { root.dup-priority-up(index); }
+        move-down(index) => { root.dup-priority-down(index); }
+        reset => { root.dup-priority-reset(); }
+        close => { root.dup-close-priority(); }
     }
 }

@@ -312,94 +312,157 @@ pub fn run_console_with_progress(
     duration: f64,
     on_progress: &mut dyn FnMut(Option<u8>, String),
 ) -> Result<(i32, String), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|value| value.as_nanos() as u64)
-            .unwrap_or(0);
-        // 和 Python 版一致：FFREPORT 只写相对文件名，并把它落在本次任务的工作目录里。
-        // 绝对路径里的 `C:` 会被 FFmpeg 的 FFREPORT 选项解析成 `file=C`，在应用目录
-        // 留下一个名为 `C` 的报告文件；相对文件名从根上避开盘符冒号。
-        let working_dir = cwd
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir);
-        let report_name = console_report_name(stamp);
-        let report = working_dir.join(&report_name);
-        let progress = std::env::temp_dir().join(format!(
-            "ftfp_{}_{}.txt",
-            std::process::id(),
-            stamp
-        ));
-        let _ = std::fs::remove_file(&report);
-        let _ = std::fs::remove_file(&progress);
-        let mut full_args: Vec<String> = vec![
-            "-progress".into(),
-            progress.to_string_lossy().to_string(),
-        ];
-        full_args.extend(args.iter().cloned());
-        let mut line = quote_arg(&exe.to_string_lossy());
-        for arg in &full_args {
-            line.push(' ');
-            line.push_str(&quote_arg(arg));
-        }
-        // 失败时 pause 让用户看清报错，并把失败码传回。
-        let command_line = format!("{line} || (pause & exit /b 1)");
-        let mut command = Command::new("cmd.exe");
-        command
-            .arg("/C")
-            .arg(command_line)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .env("FFREPORT", format!("file={report_name}:level=32"))
-            .creation_flags(CREATE_NEW_CONSOLE);
-        // 即使调用方没指定工作目录，也要让相对报告名落在临时目录，不能落在应用目录。
-        command.current_dir(&working_dir);
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("无法启动 ffmpeg 窗口：{error}"))?;
-        let mut last_percent: Option<u8> = None;
-        let mut last_speed = String::new();
-        loop {
-            if let Ok(text) = std::fs::read_to_string(&progress) {
-                let percent = progress_percent(&text, duration);
-                let speed = progress_speed(&text);
-                if percent != last_percent || speed != last_speed {
-                    last_percent = percent;
-                    last_speed = speed.clone();
-                    on_progress(percent, speed);
-                }
-            }
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
-                Err(_) => break,
-            }
-        }
-        let status = child
-            .wait()
-            .map_err(|error| format!("等待 ffmpeg 窗口退出失败：{error}"))?;
-        if status.success() {
-            on_progress(Some(100), last_speed);
-        }
-        let text = std::fs::read(&report)
-            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
-            .unwrap_or_default();
-        let _ = std::fs::remove_file(&report);
-        let _ = std::fs::remove_file(&progress);
-        let text = if text.is_empty() {
-            "ffmpeg 窗口已结束，未留下错误文本".to_string()
-        } else {
-            text
-        };
-        Ok((status.code().unwrap_or(-1), text))
+    run_console_with_progress_impl(exe, args, cwd, duration, None, on_progress)
+}
+
+/// 同 `run_console_with_progress`，并支持停止信号：停止时连同控制台子进程树一起结束。
+pub fn run_console_with_progress_stop(
+    exe: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    duration: f64,
+    stop: &std::sync::atomic::AtomicBool,
+    on_progress: &mut dyn FnMut(Option<u8>, String),
+) -> Result<(i32, String), String> {
+    run_console_with_progress_impl(exe, args, cwd, duration, Some(stop), on_progress)
+}
+
+#[cfg(windows)]
+fn run_console_with_progress_impl(
+    exe: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    duration: f64,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: &mut dyn FnMut(Option<u8>, String),
+) -> Result<(i32, String), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos() as u64)
+        .unwrap_or(0);
+    // 和 Python 版一致：FFREPORT 只写相对文件名，并把它落在本次任务的工作目录里。
+    // 绝对路径里的 `C:` 会被 FFmpeg 的 FFREPORT 选项解析成 `file=C`，在应用目录
+    // 留下一个名为 `C` 的报告文件；相对文件名从根上避开盘符冒号。
+    let working_dir = cwd
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let report_name = console_report_name(stamp);
+    let report = working_dir.join(&report_name);
+    let progress = std::env::temp_dir().join(format!(
+        "ftfp_{}_{}.txt",
+        std::process::id(),
+        stamp
+    ));
+    let _ = std::fs::remove_file(&report);
+    let _ = std::fs::remove_file(&progress);
+    let mut full_args: Vec<String> = vec![
+        "-progress".into(),
+        progress.to_string_lossy().to_string(),
+    ];
+    full_args.extend(args.iter().cloned());
+    let mut line = quote_arg(&exe.to_string_lossy());
+    for arg in &full_args {
+        line.push(' ');
+        line.push_str(&quote_arg(arg));
     }
-    #[cfg(not(windows))]
-    {
-        run_with_progress(exe, args, cwd, duration, on_progress)
+    // 失败时 pause 让用户看清报错，并把失败码传回。
+    let command_line = format!("{line} || (pause & exit /b 1)");
+    let mut command = Command::new("cmd.exe");
+    command
+        .arg("/C")
+        .arg(command_line)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("FFREPORT", format!("file={report_name}:level=32"))
+        .creation_flags(CREATE_NEW_CONSOLE);
+    // 即使调用方没指定工作目录，也要让相对报告名落在临时目录，不能落在应用目录。
+    command.current_dir(&working_dir);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("无法启动 ffmpeg 窗口：{error}"))?;
+    let mut last_percent: Option<u8> = None;
+    let mut last_speed = String::new();
+    let mut killed = false;
+    loop {
+        if stop
+            .map(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            kill_tree(&mut child);
+            killed = true;
+            break;
+        }
+        if let Ok(text) = std::fs::read_to_string(&progress) {
+            let percent = progress_percent(&text, duration);
+            let speed = progress_speed(&text);
+            if percent != last_percent || speed != last_speed {
+                last_percent = percent;
+                last_speed = speed.clone();
+                on_progress(percent, speed);
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Err(_) => break,
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|error| format!("等待 ffmpeg 窗口退出失败：{error}"))?;
+    if killed {
+        let _ = std::fs::remove_file(&report);
+        let _ = std::fs::remove_file(&progress);
+        return Ok((-2, "已停止".into()));
+    }
+    if status.success() {
+        on_progress(Some(100), last_speed);
+    }
+    let text = std::fs::read(&report)
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(&report);
+    let _ = std::fs::remove_file(&progress);
+    let text = if text.is_empty() {
+        "ffmpeg 窗口已结束，未留下错误文本".to_string()
+    } else {
+        text
+    };
+    Ok((status.code().unwrap_or(-1), text))
+}
+
+#[cfg(not(windows))]
+fn run_console_with_progress_impl(
+    exe: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    duration: f64,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: &mut dyn FnMut(Option<u8>, String),
+) -> Result<(i32, String), String> {
+    run_with_progress_impl(exe, args, cwd, duration, stop, on_progress)
+}
+
+/// 结束 cmd.exe 及其拉起的 ffmpeg。直接 kill cmd 会把 ffmpeg 留在后台继续写文件，
+/// 所以 Windows 上用 taskkill /T 连子进程一起结束。
+#[cfg(windows)]
+fn kill_tree(child: &mut std::process::Child) {
+    use std::os::windows::process::CommandExt;
+    let pid = child.id().to_string();
+    let killed = Command::new("taskkill")
+        .args(["/PID", pid.as_str(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !killed {
+        let _ = child.kill();
     }
 }
 
@@ -582,5 +645,41 @@ mod tests {
         assert!(!name.contains(':'));
         assert!(!name.contains('\\'));
         assert!(!name.contains('/'));
+    }
+
+    #[test]
+    fn stop_signal_kills_running_ffmpeg() {
+        let Some((ffmpeg, _)) = locate() else { return; };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let flag = &stop;
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let args: Vec<String> = [
+                "-hide_banner",
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=30:duration=30",
+                "-c:v",
+                "libx265",
+                "-preset",
+                "medium",
+                "-f",
+                "null",
+                "-",
+            ]
+            .iter()
+            .map(|item| item.to_string())
+            .collect();
+            let (code, text) =
+                run_with_progress_stop(&ffmpeg, &args, None, 30.0, &stop, &mut |_, _| {}).unwrap();
+            assert_eq!(code, -2, "ffmpeg should be stopped, got {code}: {text}");
+        });
     }
 }

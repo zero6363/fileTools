@@ -52,6 +52,12 @@ export struct VideoItem {
     codec: string,
     subtitle: string,
     status: string,
+    /// 状态样式：0 普通，1 完成（绿），2 失败（红），3 压制中（蓝），4 变大（橙）
+    status-kind: int,
+    /// 正在压制：不允许从列表移除，避免进度行消失
+    busy: bool,
+    /// 排队中：压制开始后从列表移除仍会继续压制
+    queued: bool,
     speed: string,
     progress: int,
     selected: bool,
@@ -178,6 +184,42 @@ export struct ChangeFolderRow {
     share: float,
     /// 体积占比文本，例如 5%
     percent: string,
+}
+
+// ㉒ 硬盘分析 · 重复文件：按磁盘 / 按重复组混排的行
+export struct DuplicateRow {
+    /// 0=磁盘标题 1=重复组标题 2=文件
+    kind: int,
+    checked: bool,
+    partial: bool,
+    title: string,
+    /// 文件行的所在目录；标题行用作补充说明
+    folder: string,
+    path: string,
+    size: string,
+    mtime: string,
+    /// 文件行：保留 / 已选 / 空
+    status: string,
+    /// 组头：时间差徽标；磁盘头：可释放摘要
+    badge: string,
+    group-index: int,
+    file-index: int,
+}
+
+// ㉒ 硬盘分析 · 重复文件：按文件夹视图（可跨盘合并）
+export struct DuplicateFolderRow {
+    header: bool,
+    checked: bool,
+    partial: bool,
+    title: string,
+    path: string,
+    disk-summary: string,
+    count: string,
+    groups: string,
+    selected: string,
+    reclaim: string,
+    latest: string,
+    badge: string,
 }
 
 // ㉒ 硬盘分析：归档文件

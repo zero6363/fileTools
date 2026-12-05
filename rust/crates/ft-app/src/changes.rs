@@ -248,6 +248,14 @@ pub struct ChangeFile {
     pub extension: String,
 }
 
+/// 无上限枚举一个搜索范围的汇总；查重页用它流式读取文件，避免一次性建大 Vec。
+#[derive(Clone, Debug, Default)]
+pub struct FileEnumSummary {
+    pub total: u64,
+    pub emitted: u64,
+    pub cancelled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct FolderGrowth {
     pub folder: String,
@@ -1203,6 +1211,131 @@ mod win {
         }
         result
     }
+
+    pub fn enumerate_scope_files<F, P>(
+        scope: &str,
+        include_subdirs: bool,
+        limit: usize,
+        on_file: &mut F,
+        on_progress: &mut P,
+    ) -> Result<FileEnumSummary, String>
+    where
+        F: FnMut(ChangeFile) -> bool,
+        P: FnMut(u64, u64),
+    {
+        let search_text = scope_search_text(scope, include_subdirs)
+            .ok_or_else(|| "查重路径为空".to_string())?;
+        let sdk = Sdk::connect()?;
+        let state = unsafe { (sdk.funcs.create_state)() };
+        if state.is_null() {
+            return Err("Everything SDK 创建搜索状态失败".to_string());
+        }
+
+        let result = (|| -> Result<FileEnumSummary, String> {
+            let search = wide(&search_text);
+            if unsafe { (sdk.funcs.set_search_text_w)(state, search.as_ptr()) } == 0 {
+                return Err("Everything 拒绝查重搜索表达式".to_string());
+            }
+            for property in [0u32, 1, 2, 5, 6] {
+                if unsafe { (sdk.funcs.add_property)(state, property) } == 0 {
+                    return Err(format!(
+                        "Everything SDK 无法请求属性 {property}，请确认 Everything 版本支持 SDK v3"
+                    ));
+                }
+            }
+
+            let page_limit = if limit > 0 {
+                PAGE_SIZE.min(limit)
+            } else {
+                PAGE_SIZE
+            };
+            let _ = unsafe { (sdk.funcs.set_viewport_count)(state, page_limit) };
+
+            let mut summary = FileEnumSummary::default();
+            let mut offset = 0usize;
+            let mut first_page = true;
+
+            loop {
+                if !first_page {
+                    let _ = unsafe { (sdk.funcs.set_viewport_offset)(state, offset) };
+                }
+
+                let list = unsafe { (sdk.funcs.search)(sdk.client, state) };
+                if list.is_null() {
+                    let error = unsafe { (sdk.funcs.get_last_error)() };
+                    return Err(format!("Everything 查重搜索失败（0x{error:08X}）"));
+                }
+
+                let page_result = (|| -> Result<(usize, u64), String> {
+                    let count = unsafe { (sdk.funcs.get_count)(list) } as u64;
+                    if first_page {
+                        summary.total = count;
+                    }
+                    let shown = unsafe { (sdk.funcs.get_viewport_count)(list) };
+                    for index in 0..shown {
+                        if limit > 0 && summary.emitted >= limit as u64 {
+                            break;
+                        }
+                        let path = unsafe { read_text(&sdk.funcs, list, index, 1) };
+                        let name = unsafe { read_text(&sdk.funcs, list, index, 0) };
+                        if path.is_empty() && name.is_empty() {
+                            continue;
+                        }
+                        let full_path = join_path(&path, &name);
+                        let size = unsafe { (sdk.funcs.get_u64)(list, index, 2) };
+                        let size = if size == u64::MAX { 0 } else { size };
+                        let created = filetime_to_unix(unsafe {
+                            (sdk.funcs.get_u64)(list, index, 6)
+                        });
+                        let modified = filetime_to_unix(unsafe {
+                            (sdk.funcs.get_u64)(list, index, 5)
+                        });
+                        let file = ChangeFile {
+                            path: full_path.clone(),
+                            name,
+                            size,
+                            created,
+                            modified,
+                            folder: group_folder(&full_path, scope),
+                            extension: extension_of(&full_path),
+                        };
+                        summary.emitted = summary.emitted.saturating_add(1);
+                        if !on_file(file) {
+                            summary.cancelled = true;
+                            break;
+                        }
+                    }
+                    Ok((shown, count))
+                })();
+
+                unsafe {
+                    (sdk.funcs.destroy_list)(list);
+                }
+                let (shown, count) = page_result?;
+                on_progress(summary.emitted, summary.total);
+
+                let previous = offset;
+                offset = offset.saturating_add(shown);
+                first_page = false;
+
+                if summary.cancelled
+                    || shown == 0
+                    || offset <= previous
+                    || offset as u64 >= count
+                    || (limit > 0 && summary.emitted >= limit as u64)
+                {
+                    break;
+                }
+            }
+
+            Ok(summary)
+        })();
+
+        unsafe {
+            (sdk.funcs.destroy_state)(state);
+        }
+        result
+    }
 }
 
 #[cfg(not(windows))]
@@ -1210,8 +1343,23 @@ pub fn run_query(_query: &ChangeQuery) -> Result<ChangeReport, String> {
     Err("文件变化分析仅支持 Windows".to_string())
 }
 
+#[cfg(not(windows))]
+pub fn enumerate_scope_files<F, P>(
+    _scope: &str,
+    _include_subdirs: bool,
+    _limit: usize,
+    _on_file: &mut F,
+    _on_progress: &mut P,
+) -> Result<FileEnumSummary, String>
+where
+    F: FnMut(ChangeFile) -> bool,
+    P: FnMut(u64, u64),
+{
+    Err("重复项分析仅支持 Windows".to_string())
+}
+
 #[cfg(windows)]
-pub use win::run_query;
+pub use win::{enumerate_scope_files, run_query};
 
 /// CLI 时间参数：优先接受分钟级写法；为兼容旧命令，也接受纯日期。
 fn parse_cli_datetime(value: &str, label: &str, end_of_day: bool) -> Result<NaiveDateTime, String> {

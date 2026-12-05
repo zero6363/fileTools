@@ -19,15 +19,17 @@ export component VideoCompressPage inherits Rectangle {
     in-out property <string> loading-text: "正在读取…";
 
     // 模式顺序与 Python 版一致：640p / 高清 / 自定义 / 极速转封装。
-    in-out property <int> mode-index: 0;
-    in-out property <int> codec-index: 1;
+    in-out property <int> mode-index: 1;
+    in-out property <int> codec-index: 0;
     in-out property <[string]> codec-options: ["H.265（HEVC）", "AV1"];
-    in-out property <int> quality: 36;
+    in-out property <int> quality: 18;
     in-out property <string> preset: "检测中";
     in-out property <[string]> preset-options: ["检测中"];
     in-out property <string> preset-hint: "正在检测编码器…";
+    in-out property <string> passthrough-hint: "正在检测编码器…";
+    in-out property <bool> passthrough-ready: false;
     in-out property <int> preset-index: 0;
-    in-out property <int> concurrency: 4;
+    in-out property <int> concurrency: 1;
     in-out property <bool> encoder-ready: false;
 
     in-out property <string> output-text: "";
@@ -48,6 +50,7 @@ export component VideoCompressPage inherits Rectangle {
     in-out property <bool> log-expanded: false;
     in-out property <bool> all-selected: false;
     in-out property <int> selected-count: 0;
+    in-out property <bool> busy-selected: false;
     in-out property <int> overall-progress: 0;
     in-out property <string> overall-text: "0%（0/0）";
 
@@ -58,8 +61,10 @@ export component VideoCompressPage inherits Rectangle {
     callback browse-output();
     callback paste-output();
     callback start();
+    callback stop();
     callback mode-changed(int);
     callback codec-changed(int);
+    callback concurrency-changed(int);
     callback files-dropped([string]);
     pure callback dropped-files(data-transfer) -> [string];
     callback toggle-select(int, bool);
@@ -224,6 +229,9 @@ export component VideoCompressPage inherits Rectangle {
                     minimum: 1;
                     maximum: 16;
                     step: 1;
+                    changed(value) => {
+                        root.concurrency-changed(value);
+                    }
                 }
 
                 Rectangle {
@@ -238,6 +246,15 @@ export component VideoCompressPage inherits Rectangle {
                 font-size: 12.5px;
                 color: Theme.faint;
                 vertical-alignment: center;
+            }
+
+            Text {
+                height: 16px;
+                text: root.passthrough-hint;
+                font-size: 12.5px;
+                color: root.passthrough-ready ? Theme.success : Theme.faint;
+                vertical-alignment: center;
+                overflow: elide;
             }
 
             // 输出目录（唯一路径项）
@@ -354,6 +371,15 @@ export component VideoCompressPage inherits Rectangle {
                     }
                 }
 
+                AppButton {
+                    label: "停止";
+                    kind: ButtonKind.danger;
+                    enabled: root.running;
+                    clicked => {
+                        root.stop();
+                    }
+                }
+
                 Text {
                     horizontal-stretch: 1;
                     text: root.status-note;
@@ -455,7 +481,9 @@ export component VideoCompressPage inherits Rectangle {
                 label: "移除选中";
                 kind: ButtonKind.secondary;
                 compact: true;
-                enabled: !root.running && !root.loading && root.selected-count > 0;
+                enabled: !root.loading
+                    && root.selected-count > 0
+                    && (!root.running || !root.busy-selected);
                 clicked => { root.remove-selected(); }
             }
 
@@ -479,6 +507,7 @@ export component VideoCompressPage inherits Rectangle {
                 loading: root.loading;
                 loading-text: root.loading-text;
                 all-selected: root.all-selected;
+                running: root.running;
                 toggle(index, selected) => {
                     root.toggle-select(index, selected);
                 }

@@ -234,7 +234,12 @@ component HashSearchBox inherits Rectangle {
     search-timer := Timer {
         interval: 220ms;
         running: false;
-        triggered => { root.search(); }
+        triggered => {
+            // Timer 是重复触发的：这里必须自己停掉，否则每 220ms 都会重新搜一次，
+            // 百万条库会持续刷日志、抢 UI 线程。
+            search-timer.running = false;
+            root.search();
+        }
     }
 
     // 重置：清空搜索词、搜索方式和筛选，回到当前目录的完整列表。

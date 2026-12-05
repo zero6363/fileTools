@@ -1336,11 +1336,26 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 /// 计算 SHA-256；低速模式下每读完 1 MB 短暂让出磁盘，
 /// 给正在使用该盘的程序留出读写窗口。代价是峰值吞吐下降。
 fn sha256_file_paced(path: &Path, slow: bool) -> Result<String, String> {
+    sha256_file_paced_inner(path, slow, false)?
+        .ok_or_else(|| "读取已取消".to_string())
+}
+
+/// `check_cancel` 只给库内抽查用：一个几 GB 的单文件可能要读几十秒，
+/// 外部点「停止」后至少要能在下一个 1 MB 块返回，而不是等整个文件读完。
+/// 返回 `Ok(None)` 表示已取消，调用方不要把它记成读取失败。
+fn sha256_file_paced_inner(
+    path: &Path,
+    slow: bool,
+    check_cancel: bool,
+) -> Result<Option<String>, String> {
     let file = File::open(path).map_err(|error| format!("{error}"))?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
+        if check_cancel && cancelled() {
+            return Ok(None);
+        }
         let read = reader.read(&mut buffer).map_err(|error| format!("{error}"))?;
         if read == 0 {
             break;
@@ -1354,7 +1369,7 @@ fn sha256_file_paced(path: &Path, slow: bool) -> Result<String, String> {
             }
         }
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(Some(format!("{:x}", hasher.finalize())))
 }
 
 /// 与 Python 版保持一致：库里的 rel_path 统一用 `/` 分隔（见 tab_hashscan.py 文档）。
@@ -2850,6 +2865,10 @@ fn sample(
     log: &mut impl FnMut(String, u8),
     progress: &mut impl FnMut(usize, usize),
 ) -> Result<Summary, String> {
+    log(
+        format!("正在读取库内已哈希记录并抽取 {percent}%…"),
+        0,
+    );
     let mut statement = connection
         .prepare(
             "SELECT rel_path, sha256, file_size FROM file_records
@@ -2905,6 +2924,12 @@ fn sample(
     }
 
     let mut summary = Summary::default();
+    // 抽查结果只保留差异。一致文件本来就不在结果表显示；大库抽查时若把
+    // 几十万条 Same 也塞进 rows，会白占大量内存，收尾还要再遍历丢弃。
+    // 逐条日志同样限流：坏库/断开的盘可能整批读取失败，避免把 UI 日志刷爆。
+    const SAMPLE_DETAIL_LOGS: usize = 100;
+    let mut changed_logs = 0usize;
+    let mut missing_logs = 0usize;
     log(
         format!(
             "从 {} 条已哈希记录中抽取 {} 条（按体积 {}%，约 {} / {}）…",
@@ -2927,20 +2952,12 @@ fn sample(
         let (rel, expected, size) = &rows[position];
         let absolute = root.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
         summary.files += 1;
-        match sha256_file_paced(&absolute, slow) {
-            Ok(digest) => {
+        match sha256_file_paced_inner(&absolute, slow, true) {
+            Ok(Some(digest)) => {
                 summary.hashed += 1;
                 if &digest == expected {
                     summary.same += 1;
-                    summary.rows.push(DiffRow {
-                        root: String::new(), kind: DiffKind::Same,
-                        rel_path: rel.clone(),
-                        size: Some(*size as u64),
-                        mtime: None,
-                        last_hash_time: Some(now_secs()),
-                        sha256: Some(digest),
-                        note: "抽查一致".into(),
-                    });
+                    // 一致项不进入结果表：这里不创建 DiffRow，库越大收益越明显。
                 } else {
                     summary.changed += 1;
                     summary.rows.push(DiffRow {
@@ -2952,16 +2969,34 @@ fn sample(
                         sha256: Some(digest.clone()),
                         note: "抽查内容变化".into(),
                     });
-                    log(
-                        format!(
-                            "内容变化　{rel}（{} 字节，{} → {}）",
-                            size,
-                            short_sha(expected),
-                            short_sha(&digest)
-                        ),
-                        2,
-                    );
+                    if changed_logs < SAMPLE_DETAIL_LOGS {
+                        log(
+                            format!(
+                                "内容变化　{rel}（{} 字节，{} → {}）",
+                                size,
+                                short_sha(expected),
+                                short_sha(&digest)
+                            ),
+                            2,
+                        );
+                        changed_logs += 1;
+                        if changed_logs == SAMPLE_DETAIL_LOGS {
+                            log(
+                                format!(
+                                    "…内容变化较多，后续只计数；全部 {} 条差异仍会保留在结果表。",
+                                    summary.changed
+                                ),
+                                0,
+                            );
+                        }
+                    }
                 }
+            }
+            // 点「停止」时当前文件还没读完：不算差异、不算读取失败，
+            // 保留已经跑完的统计，按已停止收尾。
+            Ok(None) => {
+                summary.cancelled = true;
+                break;
             }
             Err(error) => {
                 summary.errors += 1;
@@ -2975,7 +3010,19 @@ fn sample(
                     sha256: None,
                     note: format!("抽查读取失败：{error}"),
                 });
-                log(format!("读取失败　{rel}：{error}"), 2);
+                if missing_logs < SAMPLE_DETAIL_LOGS {
+                    log(format!("读取失败　{rel}：{error}"), 2);
+                    missing_logs += 1;
+                    if missing_logs == SAMPLE_DETAIL_LOGS {
+                        log(
+                            format!(
+                                "…读取失败较多，后续只计数；全部 {} 条失败仍会保留在结果表。",
+                                summary.errors
+                            ),
+                            0,
+                        );
+                    }
+                }
             }
         }
     }
@@ -3360,6 +3407,52 @@ mod tests {
         )
         .unwrap();
         assert!(summary.changed >= 1);
+        assert!(summary
+            .rows
+            .iter()
+            .all(|row| row.kind != DiffKind::Same));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sample_all_same_does_not_build_result_rows() {
+        let dir = temp_dir("sample-same");
+        for index in 0..12 {
+            fs::write(dir.join(format!("f{index:02}.bin")), vec![b'x'; 80 + index]).unwrap();
+        }
+        let db = dir.join("filehash.db");
+        let log = &mut |_: String, _: u8| {};
+        run(
+            Options {
+                source: dir.clone(),
+                db: db.clone(),
+                mode: Mode::Full,
+                recursive: false,
+                sample_percent: 10,
+                slow: false,
+            },
+            log,
+        )
+        .unwrap();
+        let summary = run(
+            Options {
+                source: dir.clone(),
+                db,
+                mode: Mode::Sample,
+                recursive: false,
+                sample_percent: 100,
+                slow: false,
+            },
+            log,
+        )
+        .unwrap();
+        assert_eq!(summary.same, 12);
+        assert_eq!(summary.changed, 0);
+        assert_eq!(summary.errors, 0);
+        assert!(
+            summary.rows.is_empty(),
+            "一致文件不应生成 DiffRow，否则大库抽查会白占内存"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -3,6 +3,8 @@ import { Theme } from "../theme.slint";
 export component Checkbox inherits Rectangle {
     in property <string> label: "";
     in-out property <bool> checked: false;
+    /// 部分勾选：方框仍为白底，内部显示一条短横线（表格组头 / 文件夹头用）。
+    in property <bool> partial: false;
     in property <bool> enabled: true;
     /// 无文字复选框在固定宽度单元格里水平居中（表格首列用）。
     in property <bool> center-box: false;
@@ -37,6 +39,16 @@ export component Checkbox inherits Rectangle {
             stroke: Theme.white;
             stroke-width: 1.5px;
             fill: transparent;
+        }
+
+        Rectangle {
+            visible: root.partial && !root.checked;
+            x: 3px;
+            y: 6px;
+            width: 8px;
+            height: 2px;
+            border-radius: 1px;
+            background: Theme.accent;
         }
     }
 

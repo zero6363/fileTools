@@ -15,6 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 
@@ -94,6 +95,8 @@ pub struct Summary {
     pub failed: usize,
     pub skipped: usize,
     pub grown: usize,
+    /// 用户点「停止」时尚未开始或中途被杀掉的文件数
+    pub stopped: usize,
 }
 
 /// ⑧ 单个文件的进度事件（总进度由调用方按文件平均）。
@@ -117,6 +120,7 @@ enum WorkerEvent {
     Final {
         path: PathBuf,
         status: String,
+        percent: u8,
     },
 }
 
@@ -339,21 +343,6 @@ pub fn default_preset(encoder: Option<&str>, codec_index: i64) -> String {
         "8".to_string()
     } else {
         "medium".to_string()
-    }
-}
-
-pub fn best_preset(encoder: Option<&str>) -> String {
-    let Some(encoder) = encoder else {
-        return "无".to_string();
-    };
-    if encoder.ends_with("_nvenc") {
-        "p7".to_string()
-    } else if encoder.ends_with("_qsv") {
-        "veryslow".to_string()
-    } else if matches!(encoder, "libsvtav1" | "libaom-av1" | "librav1e") {
-        "0".to_string()
-    } else {
-        "veryslow".to_string()
     }
 }
 
@@ -1516,7 +1505,7 @@ pub fn collect_videos_with_progress(
 
 pub fn run(options: Options, log: &mut impl FnMut(String, u8)) -> Result<Summary, String> {
     let files = collect_videos(&options.source, options.recursive)?;
-    run_inner(options, files, false, &HashMap::new(), log, None)
+    run_inner(options, files, false, &HashMap::new(), log, None, None)
 }
 
 /// ⑧ 待处理列表：显式给出的视频文件；输出留空时成品写在各自源文件旁边。
@@ -1525,7 +1514,7 @@ pub fn run_explicit(
     files: &[PathBuf],
     log: &mut impl FnMut(String, u8),
 ) -> Result<Summary, String> {
-    run_inner(options, files.to_vec(), true, &HashMap::new(), log, None)
+    run_inner(options, files.to_vec(), true, &HashMap::new(), log, None, None)
 }
 
 /// 同 `run_explicit`，额外回调每个文件的 ffmpeg 进度。
@@ -1537,7 +1526,26 @@ pub fn run_explicit_with_progress(
     log: &mut impl FnMut(String, u8),
     progress: &mut impl FnMut(ProgressUpdate),
 ) -> Result<Summary, String> {
-    run_inner(options, files.to_vec(), true, cached, log, Some(progress))
+    run_inner(options, files.to_vec(), true, cached, log, Some(progress), None)
+}
+
+/// 同 `run_explicit_with_progress`，并支持用户中途停止：
+/// 已启动的 ffmpeg 会被杀掉，排队中的文件不再开始；返回的 `Summary.stopped`
+/// 记录未完成（含中途被杀）的文件数。
+pub fn run_explicit_with_progress_stop(
+    options: Options,
+    files: &[PathBuf],
+    cached: &HashMap<PathBuf, MediaInfo>,
+    log: &mut impl FnMut(String, u8),
+    progress: &mut impl FnMut(ProgressUpdate),
+    stop: &AtomicBool,
+) -> Result<Summary, String> {
+    run_inner(options, files.to_vec(), true, cached, log, Some(progress), Some(stop))
+}
+
+fn stop_requested(stop: Option<&AtomicBool>) -> bool {
+    stop.map(|flag| flag.load(Ordering::SeqCst))
+        .unwrap_or(false)
 }
 
 fn run_inner(
@@ -1547,10 +1555,18 @@ fn run_inner(
     cached: &HashMap<PathBuf, MediaInfo>,
     log: &mut impl FnMut(String, u8),
     mut progress: Option<&mut dyn FnMut(ProgressUpdate)>,
+    stop: Option<&AtomicBool>,
 ) -> Result<Summary, String> {
     if files.is_empty() {
         log("未找到可压制的视频文件。".into(), 0);
         return Ok(Summary::default());
+    }
+    if stop_requested(stop) {
+        log("已停止：尚未开始压制。".into(), 1);
+        return Ok(Summary {
+            stopped: files.len(),
+            ..Summary::default()
+        });
     }
     let (ffmpeg_path, probe) =
         ffmpeg::locate().ok_or("未找到 ffmpeg。把 ffmpeg.exe 和 ffprobe.exe 放进程序目录。")?;
@@ -1629,6 +1645,17 @@ fn run_inner(
             log("杜比视界：当前 ffmpeg 的 libx265 不支持 -dolbyvision，保持硬件/普通编码。".into(), 2);
         }
     }
+    if !matches!(options.mode, Mode::P640 | Mode::Remux)
+        && encoder_name
+            .as_deref()
+            .is_some_and(|name| name.ends_with("_nvenc"))
+    {
+        log(
+            "显存直通：NVENC 且无 CPU 滤镜（旋转 / 缩放 / 硬烧字幕）时启用，解码帧留在显存。"
+                .into(),
+            0,
+        );
+    }
     if options.move_success || options.move_error || options.move_grown {
         log(
             format!(
@@ -1656,10 +1683,17 @@ fn run_inner(
             let cached = cached;
             let fixed_out = fixed_out.as_deref();
             let encoder = encoder_name.as_deref();
+            let stop = stop;
             scope.spawn(move || {
                 loop {
+                    if stop_requested(stop) {
+                        break;
+                    }
                     let source = {
                         let mut pending = queue.lock().unwrap();
+                        if stop_requested(stop) {
+                            break;
+                        }
                         pending.pop_front()
                     };
                     let Some(source) = source else { break };
@@ -1674,18 +1708,25 @@ fn run_inner(
                         libx265_dolby,
                         source,
                         &sender,
+                        stop,
                     );
+                    let final_percent = match outcome {
+                        JobOutcome::Stopped => 0,
+                        _ => 100,
+                    };
                     let mut totals = summary.lock().unwrap();
                     match outcome {
                         JobOutcome::Success => totals.ok += 1,
                         JobOutcome::Skipped => totals.skipped += 1,
                         JobOutcome::Failed => totals.failed += 1,
                         JobOutcome::Grown => totals.grown += 1,
+                        JobOutcome::Stopped => totals.stopped += 1,
                     }
                     drop(totals);
                     let _ = sender.send(WorkerEvent::Final {
                         path,
                         status: status_text,
+                        percent: final_percent,
                     });
                 }
             });
@@ -1725,9 +1766,13 @@ fn run_inner(
                         });
                     }
                 }
-                WorkerEvent::Final { path, status } => {
+                WorkerEvent::Final {
+                    path,
+                    status,
+                    percent,
+                } => {
                     completed += 1;
-                    percents.insert(path.clone(), 100);
+                    percents.insert(path.clone(), percent);
                     let overall = if total == 0 {
                         0
                     } else {
@@ -1737,7 +1782,7 @@ fn run_inner(
                     if let Some(callback) = progress.as_deref_mut() {
                         callback(ProgressUpdate {
                             path,
-                            percent: 100,
+                            percent,
                             status,
                             overall,
                             done: completed,
@@ -1748,7 +1793,20 @@ fn run_inner(
             }
         }
     });
-    Ok(summary.into_inner().unwrap())
+    let mut totals = summary.into_inner().unwrap();
+    // 停止时队列里没来得及开始的文件也算「未处理」，由调用方统一提示。
+    let processed = totals.ok + totals.failed + totals.skipped + totals.grown;
+    totals.stopped = total.saturating_sub(processed);
+    if totals.stopped > 0 {
+        log(
+            format!(
+                "已停止：完成 {} 个（失败 {}，跳过 {}，变大 {}），未处理 {} 个。",
+                totals.ok, totals.failed, totals.skipped, totals.grown, totals.stopped
+            ),
+            1,
+        );
+    }
+    Ok(totals)
 }
 
 enum JobOutcome {
@@ -1756,6 +1814,7 @@ enum JobOutcome {
     Skipped,
     Failed,
     Grown,
+    Stopped,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1769,10 +1828,14 @@ fn process_one(
     libx265_dolby: bool,
     source: PathBuf,
     sender: &mpsc::Sender<WorkerEvent>,
+    stop: Option<&AtomicBool>,
 ) -> (JobOutcome, String) {
     let log = |message: String, level: u8| {
         let _ = sender.send(WorkerEvent::Log(message, level));
     };
+    if stop_requested(stop) {
+        return (JobOutcome::Stopped, "已停止".to_string());
+    }
     let out_dir = match fixed_out {
         Some(dir) => dir.to_path_buf(),
         None => source.parent().unwrap_or(Path::new(".")).to_path_buf(),
@@ -1815,6 +1878,9 @@ fn process_one(
         log(format!("跳过·已 ≤640p　{label}"), 0);
         return (JobOutcome::Skipped, "跳过（已 ≤640p）".to_string());
     }
+    if stop_requested(stop) {
+        return (JobOutcome::Stopped, "已停止".to_string());
+    }
     // 杜比视界只能由 libx265 写回 RPU；其它编码器会丢元数据，此时退回普通编码。
     let use_dv = keep_dv && info.dovi;
     let encoder = if use_dv { Some("libx265") } else { encoder_name };
@@ -1848,6 +1914,10 @@ fn process_one(
     } else {
         None
     };
+    if stop_requested(stop) {
+        let _ = fs::remove_dir_all(&work);
+        return (JobOutcome::Stopped, "已停止".to_string());
+    }
     let _ = sender.send(WorkerEvent::Progress {
         path: source.clone(),
         percent: 0,
@@ -1882,9 +1952,29 @@ fn process_one(
     };
     let duration = info.duration.max(0.0);
     let run_result = if options.show_console {
-        ffmpeg::run_console_with_progress(ffmpeg_path, &args, cwd, duration, &mut report)
+        match stop {
+            Some(flag) => ffmpeg::run_console_with_progress_stop(
+                ffmpeg_path,
+                &args,
+                cwd,
+                duration,
+                flag,
+                &mut report,
+            ),
+            None => ffmpeg::run_console_with_progress(ffmpeg_path, &args, cwd, duration, &mut report),
+        }
     } else {
-        ffmpeg::run_with_progress(ffmpeg_path, &args, cwd, duration, &mut report)
+        match stop {
+            Some(flag) => ffmpeg::run_with_progress_stop(
+                ffmpeg_path,
+                &args,
+                cwd,
+                duration,
+                flag,
+                &mut report,
+            ),
+            None => ffmpeg::run_with_progress(ffmpeg_path, &args, cwd, duration, &mut report),
+        }
     };
     let (code, text) = match run_result {
         Ok(result) => result,
@@ -1897,6 +1987,7 @@ fn process_one(
     };
     // 与 Python 版一致：NVENC 显存直通协商失败时，退到纯 CPU 解码重试一次。
     let (code, text) = if code != 0
+        && code != -2
         && !options.show_console
         && encoder.is_some_and(|name| name.ends_with("_nvenc"))
     {
@@ -1922,7 +2013,18 @@ fn process_one(
             use_dv,
             true,
         );
-        match ffmpeg::run_with_progress(ffmpeg_path, &retry_args, cwd, duration, &mut report) {
+        let retry_result = match stop {
+            Some(flag) => ffmpeg::run_with_progress_stop(
+                ffmpeg_path,
+                &retry_args,
+                cwd,
+                duration,
+                flag,
+                &mut report,
+            ),
+            None => ffmpeg::run_with_progress(ffmpeg_path, &retry_args, cwd, duration, &mut report),
+        };
+        match retry_result {
             Ok(result) => result,
             Err(error) => {
                 let _ = fs::remove_dir_all(&work);
@@ -1935,6 +2037,12 @@ fn process_one(
         (code, text)
     };
     let _ = fs::remove_dir_all(&work);
+    if code == -2 {
+        // 用户停止：ffmpeg 已被杀，删掉写了一半的成品，不算失败也不归档源文件。
+        let _ = fs::remove_file(&dest);
+        log(format!("已停止：{label}"), 1);
+        return (JobOutcome::Stopped, "已停止".to_string());
+    }
     if code != 0 || !dest.is_file() {
         let _ = fs::remove_file(&dest);
         let detail = text.lines().last().unwrap_or("未知错误").to_string();
@@ -1979,6 +2087,7 @@ fn process_one(
     } else {
         0.0
     };
+    let saved = before.saturating_sub(after);
     log(
         format!(
             "✔ {label} → {}（{} → {}，省 {ratio:.1}%）",
@@ -1999,7 +2108,7 @@ fn process_one(
             );
         }
     }
-    (JobOutcome::Success, format!("完成 ✓ 省 {ratio:.0}%"))
+    (JobOutcome::Success, format!("完成 ✓ 省 {ratio:.0}% · -{}", human_size(saved)))
 }
 
 fn archive_error(
@@ -2253,6 +2362,150 @@ mod tests {
             preset_values(Some("av1_nvenc")).join(","),
             "p1,p2,p3,p4,p5,p6,p7"
         );
+    }
+
+    #[test]
+    fn high_quality_mode_defaults_to_hevc_p4_on_nvenc() {
+        // 高清模式走编码器默认 preset：NVENC HEVC 即 p4，其它编码器按各自体系映射。
+        assert_eq!(default_preset(Some("hevc_nvenc"), 0), "p4");
+        assert_eq!(default_preset(Some("hevc_qsv"), 0), "medium");
+        assert_eq!(default_preset(Some("libx265"), 0), "medium");
+        assert_eq!(default_preset(Some("av1_nvenc"), 1), "p1");
+    }
+
+    #[test]
+    fn stop_before_start_marks_every_file_unprocessed() {
+        let stop = AtomicBool::new(true);
+        let files = vec![
+            PathBuf::from("D:/x/a.mp4"),
+            PathBuf::from("D:/x/b.mp4"),
+        ];
+        let options = Options {
+            source: files[0].clone(),
+            output: PathBuf::new(),
+            mode: Mode::Hd,
+            codec_index: 0,
+            quality: 18,
+            preset: "p4".into(),
+            concurrency: 2,
+            keep_dv: false,
+            move_success: false,
+            move_error: false,
+            move_grown: false,
+            recursive: true,
+            burn_subtitles: false,
+            show_console: false,
+        };
+        let mut lines = Vec::new();
+        let mut updates = Vec::new();
+        let summary = run_explicit_with_progress_stop(
+            options,
+            &files,
+            &HashMap::new(),
+            &mut |message, _| lines.push(message),
+            &mut |update| updates.push(update),
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(summary.stopped, 2);
+        assert!(updates.is_empty());
+        assert!(lines.iter().any(|line| line.contains("尚未开始")));
+    }
+
+    #[test]
+    fn stopping_mid_encode_removes_partial_output() {
+        let Some((ffmpeg, _)) = ffmpeg::locate() else { return; };
+        let has_libx265 = ffmpeg::run(
+            &ffmpeg,
+            &["-hide_banner".into(), "-encoders".into()],
+        )
+        .map(|(_, text)| {
+            text.lines().any(|line| {
+                line.split_whitespace().nth(1) == Some("libx265")
+            })
+        })
+        .unwrap_or(false);
+        if !has_libx265 {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "ft-encode-stop-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&root);
+        let source = root.join("long.mp4");
+        let args: Vec<String> = [
+            "-hide_banner",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=30",
+            "-c:v",
+            "mpeg4",
+            "-q:v",
+            "5",
+        ]
+        .iter()
+        .map(|item| item.to_string())
+        .chain([source.to_string_lossy().to_string()])
+        .collect();
+        if !matches!(ffmpeg::run(&ffmpeg, &args), Ok((0, _))) {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let out = root.join("out");
+        let options = Options {
+            source: source.clone(),
+            output: out.clone(),
+            mode: Mode::Hd,
+            codec_index: 0,
+            quality: 18,
+            preset: "medium".into(),
+            concurrency: 1,
+            keep_dv: false,
+            move_success: false,
+            move_error: false,
+            move_grown: false,
+            recursive: true,
+            burn_subtitles: false,
+            show_console: false,
+        };
+        let mut info = MediaInfo::default();
+        info.width = 640;
+        info.height = 360;
+        info.duration = 30.0;
+        let cached = HashMap::from([(source.clone(), info)]);
+        let stop = AtomicBool::new(false);
+        let (sender, _receiver) = mpsc::channel::<WorkerEvent>();
+        let outcome = std::thread::scope(|scope| {
+            let flag = &stop;
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                flag.store(true, Ordering::SeqCst);
+            });
+            process_one(
+                &options,
+                &ffmpeg,
+                Path::new("ffprobe"),
+                &cached,
+                Some(out.as_path()),
+                Some("libx265"),
+                false,
+                source.clone(),
+                &sender,
+                Some(&stop),
+            )
+            .0
+        });
+        assert!(matches!(outcome, JobOutcome::Stopped));
+        assert!(!out.join("long.crf18.mp4").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -11,6 +11,8 @@ export component VideoPendingList inherits Rectangle {
     in property <bool> loading: false;
     in property <string> loading-text: "正在读取…";
     in property <bool> all-selected: false;
+    /// 压制进行中：逐行移除只对未在压制的行开放，清空列表禁用。
+    in property <bool> running: false;
 
     callback toggle(int, bool);
     callback select-all(bool);
@@ -92,7 +94,7 @@ export component VideoPendingList inherits Rectangle {
             Text { width: 46px; text: "帧率"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
             Text { width: 104px; text: "编码"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
             Text { width: 58px; text: "字幕"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
-            Text { width: 150px; text: "状态"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+            Text { width: 190px; text: "状态"; font-size: 14px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
         }
 
         Rectangle { height: 1px; background: Theme.line-soft; }
@@ -241,7 +243,7 @@ export component VideoPendingList inherits Rectangle {
                         Text { width: 58px; text: item.subtitle; font-size: 14px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
 
                         Rectangle {
-                            width: 150px;
+                            width: 190px;
                             height: parent.height;
 
                             VerticalLayout {
@@ -254,7 +256,11 @@ export component VideoPendingList inherits Rectangle {
                                     height: 18px;
                                     text: item.status;
                                     font-size: 14px;
-                                    color: Theme.text-2;
+                                    color: item.status-kind == 1 ? Theme.success
+                                        : item.status-kind == 2 ? Theme.danger
+                                        : item.status-kind == 3 ? Theme.accent-ink
+                                        : item.status-kind == 4 ? Theme.warning
+                                        : Theme.text-2;
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
@@ -336,20 +342,40 @@ export component VideoPendingList inherits Rectangle {
             TouchArea {
                 height: 32px;
                 mouse-cursor: pointer;
+                enabled: !root.running || !root.items[root.menu-index].busy;
                 clicked => {
                     root.menu-open = false;
                     root.remove(root.menu-index);
                 }
-                Text { x: 10px; text: "从列表移除"; font-size: 14.5px; color: Theme.text-2; vertical-alignment: center; }
+                Text {
+                    x: 10px;
+                    text: root.running && root.items[root.menu-index].busy
+                        ? "压制中，不可移除"
+                        : root.running && root.items[root.menu-index].queued
+                            ? "移除（仍会压制）"
+                            : "从列表移除";
+                    font-size: 14.5px;
+                    color: root.running && root.items[root.menu-index].busy
+                        ? Theme.faint
+                        : Theme.text-2;
+                    vertical-alignment: center;
+                }
             }
             TouchArea {
                 height: 32px;
                 mouse-cursor: pointer;
+                enabled: !root.running;
                 clicked => {
                     root.menu-open = false;
                     root.clear();
                 }
-                Text { x: 10px; text: "清空列表"; font-size: 14.5px; color: Theme.danger; vertical-alignment: center; }
+                Text {
+                    x: 10px;
+                    text: "清空列表";
+                    font-size: 14.5px;
+                    color: root.running ? Theme.faint : Theme.danger;
+                    vertical-alignment: center;
+                }
             }
         }
     }
