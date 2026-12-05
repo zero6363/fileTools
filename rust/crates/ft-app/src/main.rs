@@ -9385,47 +9385,62 @@ fn remember_change_root(ui: &AppWindow, value: &str) -> Result<(), String> {
     save_change_roots(ui, &roots)
 }
 
+fn datetime_value(value: chrono::NaiveDateTime) -> DateTimeValue {
+    use chrono::{Datelike, Timelike};
+    DateTimeValue {
+        year: value.year(),
+        month: value.month() as i32,
+        day: value.day() as i32,
+        hour: value.hour() as i32,
+        minute: value.minute() as i32,
+    }
+}
+
 fn init_change_page(ui: &AppWindow) {
     set_change_root_options(ui, &load_change_roots());
     if let Ok((start, end)) = changes::preset_range(0) {
-        let start = start.format("%Y-%m-%d").to_string();
-        let end = end.format("%Y-%m-%d").to_string();
-        ui.set_change_created_start(start.clone().into());
-        ui.set_change_created_end(end.clone().into());
-        ui.set_change_modified_start(start.into());
-        ui.set_change_modified_end(end.into());
+        ui.set_change_created_start(datetime_value(start));
+        ui.set_change_created_end(datetime_value(end));
+        ui.set_change_modified_start(datetime_value(start));
+        ui.set_change_modified_end(datetime_value(end));
     }
     ui.set_change_created_enabled(true);
     ui.set_change_modified_enabled(false);
     ui.set_change_modified_preset(0);
+    ui.set_change_stale_enabled(false);
+    ui.set_change_stale_days("30".into());
     ui.set_change_size_enabled(false);
     ui.set_change_include_subdirs(true);
     ui.set_change_group_mode(1);
     ui.set_change_status(
-        "默认递归子目录，查今天新建的文件；取消勾选可只查当前目录。".into(),
+        "默认递归子目录，查今天 00:00 至 23:59 新建的文件；取消勾选可只查当前目录。".into(),
     );
 }
 
 fn parse_date_range(
     enabled: bool,
-    start: &str,
-    end: &str,
+    start: DateTimeValue,
+    end: DateTimeValue,
     label: &str,
 ) -> Result<Option<changes::DateRange>, String> {
     if !enabled {
         return Ok(None);
     }
-    let start = start.trim();
-    let end = end.trim();
-    if start.is_empty() || end.is_empty() {
-        return Err(format!("启用{label}后请填写开始和结束日期"));
-    }
-    let start = chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d")
-        .map_err(|_| format!("{label}开始日期格式应为 YYYY-MM-DD"))?;
-    let end = chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d")
-        .map_err(|_| format!("{label}结束日期格式应为 YYYY-MM-DD"))?;
+    let to_naive = |value: DateTimeValue, which: &str| {
+        let date = chrono::NaiveDate::from_ymd_opt(value.year, value.month as u32, value.day as u32)
+            .ok_or_else(|| format!("{label}{which}日期无效"))?;
+        let time = chrono::NaiveTime::from_hms_opt(
+            value.hour as u32,
+            value.minute as u32,
+            0,
+        )
+        .ok_or_else(|| format!("{label}{which}时间无效"))?;
+        Ok::<chrono::NaiveDateTime, String>(date.and_time(time))
+    };
+    let start = to_naive(start, "开始")?;
+    let end = to_naive(end, "结束")?;
     if start > end {
-        return Err(format!("{label}开始日期不能晚于结束日期"));
+        return Err(format!("{label}开始时间不能晚于结束时间"));
     }
     Ok(Some(changes::DateRange { start, end }))
 }
@@ -9457,19 +9472,42 @@ fn parse_size_range(
     Ok(Some(changes::SizeRange { min_mb, max_mb }))
 }
 
+fn change_scan_limit(ui: &AppWindow) -> usize {
+    match ui.get_change_scan_limit() {
+        0 => usize::MAX,
+        value if value > 0 => value as usize,
+        _ => changes::DEFAULT_LIMIT,
+    }
+}
+
 fn change_query_from_ui(ui: &AppWindow) -> Result<changes::ChangeQuery, String> {
     let created = parse_date_range(
         ui.get_change_created_enabled(),
-        ui.get_change_created_start().as_str(),
-        ui.get_change_created_end().as_str(),
+        ui.get_change_created_start(),
+        ui.get_change_created_end(),
         "创建时间",
     )?;
     let modified = parse_date_range(
         ui.get_change_modified_enabled(),
-        ui.get_change_modified_start().as_str(),
-        ui.get_change_modified_end().as_str(),
+        ui.get_change_modified_start(),
+        ui.get_change_modified_end(),
         "修改时间",
     )?;
+    let stale_before = if ui.get_change_stale_enabled() {
+        let text = ui.get_change_stale_days();
+        let days = text
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("未修改天数必须是整数：{text}"))?;
+        if days <= 0 {
+            return Err("未修改天数必须大于 0".to_string());
+        }
+        Some(
+            chrono::Local::now().naive_local() - chrono::Duration::days(days),
+        )
+    } else {
+        None
+    };
     let size = parse_size_range(
         ui.get_change_size_enabled(),
         ui.get_change_size_min().as_str(),
@@ -9480,11 +9518,24 @@ fn change_query_from_ui(ui: &AppWindow) -> Result<changes::ChangeQuery, String> 
         scope: ui.get_change_root().to_string(),
         created,
         modified,
+        stale_before,
         size,
         include_subdirs: ui.get_change_include_subdirs(),
         group_mode: changes::GroupMode::from_index(ui.get_change_group_mode()),
-        limit: changes::DEFAULT_LIMIT,
+        limit: change_scan_limit(ui),
     })
+}
+
+fn format_thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 fn apply_change_report(ui: &AppWindow, report: changes::ChangeReport) {
@@ -9508,16 +9559,47 @@ fn apply_change_report(ui: &AppWindow, report: changes::ChangeReport) {
         .collect();
     ui.set_change_folder_rows(ModelRc::new(VecModel::from(folder_rows)));
 
-    ui.set_change_status(
+    let scan_limit = ui.get_change_scan_limit();
+    let next_limit = if report.truncated {
+        if scan_limit == 0 {
+            None
+        } else if scan_limit <= changes::DEFAULT_LIMIT as i32 {
+            Some((changes::EXPANDED_LIMIT as i32, "扩到 30 万"))
+        } else if scan_limit <= changes::EXPANDED_LIMIT as i32 {
+            Some((0, "扫描全部"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    ui.set_change_can_expand(next_limit.is_some());
+    ui.set_change_expand_label(next_limit.map(|(_, label)| label).unwrap_or("").into());
+
+    let status = if report.truncated {
         format!(
-            "完成：{} 个文件 · {} · {} ms{}",
-            report.scanned,
+            "按体积降序 · 已扫描 {} / 共 {} 个文件 · {} · {} ms（已截断）",
+            format_thousands(report.scanned),
+            format_thousands(report.total),
             changes::format_bytes(report.total_size),
-            report.elapsed_ms,
-            if report.truncated { "（已截断）" } else { "" }
+            report.elapsed_ms
         )
-        .into(),
-    );
+    } else if scan_limit == 0 {
+        format!(
+            "完成（全部）：{} 个文件 · {} · {} ms",
+            format_thousands(report.scanned),
+            changes::format_bytes(report.total_size),
+            report.elapsed_ms
+        )
+    } else {
+        format!(
+            "完成：{} 个文件 · {} · {} ms",
+            format_thousands(report.scanned),
+            changes::format_bytes(report.total_size),
+            report.elapsed_ms
+        )
+    };
+    ui.set_change_status(status.into());
 }
 
 fn open_change_folder(ui: &AppWindow, index: i32) {
@@ -9561,6 +9643,8 @@ fn start_change_query(ui: &AppWindow) {
 
     ui.set_change_running(true);
     ui.set_change_has_result(false);
+    ui.set_change_can_expand(false);
+    ui.set_change_expand_label("".into());
     *CHANGE_REPORT.lock().unwrap() = None;
     ui.set_change_status("正在查询 Everything 索引…".into());
     ui.set_change_query_text(query.search_text().into());
@@ -9724,8 +9808,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 };
                 if let Ok((start, end)) = changes::preset_range(index) {
-                    ui.set_change_created_start(start.format("%Y-%m-%d").to_string().into());
-                    ui.set_change_created_end(end.format("%Y-%m-%d").to_string().into());
+                    ui.set_change_created_start(datetime_value(start));
+                    ui.set_change_created_end(datetime_value(end));
                 }
             }
         });
@@ -9736,8 +9820,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 };
                 if let Ok((start, end)) = changes::preset_range(index) {
-                    ui.set_change_modified_start(start.format("%Y-%m-%d").to_string().into());
-                    ui.set_change_modified_end(end.format("%Y-%m-%d").to_string().into());
+                    ui.set_change_modified_start(datetime_value(start));
+                    ui.set_change_modified_end(datetime_value(end));
                 }
             }
         });
@@ -9860,6 +9944,26 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(ui) = weak.upgrade() {
                     start_change_query(&ui);
                 }
+            }
+        });
+        ui.on_change_expand_limit({
+            let weak = weak.clone();
+            move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let current = ui.get_change_scan_limit();
+                let next = if current == 0 {
+                    return;
+                } else if current <= changes::DEFAULT_LIMIT as i32 {
+                    changes::EXPANDED_LIMIT as i32
+                } else if current <= changes::EXPANDED_LIMIT as i32 {
+                    0
+                } else {
+                    return;
+                };
+                ui.set_change_scan_limit(next);
+                start_change_query(&ui);
             }
         });
         ui.on_change_export_csv({
@@ -12741,13 +12845,21 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_mirror_tree, filter_item_paths, flatten_mirror_tree, hash_mirror_file_row,
-        hash_plain_path, hash_relative_time_at, hash_repair_stored_path, hash_sort_optional,
-        wrap_dialog_message,
+        build_mirror_tree, filter_item_paths, flatten_mirror_tree, format_thousands,
+        hash_mirror_file_row, hash_plain_path, hash_relative_time_at, hash_repair_stored_path,
+        hash_sort_optional, wrap_dialog_message,
     };
     use crate::hashscan::{MirrorKind, MirrorRow};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn formats_counts_with_thousands_separators() {
+        assert_eq!(format_thousands(0), "0");
+        assert_eq!(format_thousands(999), "999");
+        assert_eq!(format_thousands(100_000), "100,000");
+        assert_eq!(format_thousands(1_234_567), "1,234,567");
+    }
 
     #[test]
     fn hash_sort_optional_keeps_none_last_in_both_directions() {

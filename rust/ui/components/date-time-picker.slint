@@ -1,0 +1,145 @@
+import { Theme } from "../theme.slint";
+import { DateTimeValue } from "../models.slint";
+import { DatePickerPopup, Date, TimePickerPopup } from "std-widgets.slint";
+
+/// 精确到分钟的日期时间选择器：日期用日历弹窗，时间用 Slint 内置时间弹窗。
+/// 时间弹窗默认 5 分钟一格，底部键盘图标可切换为输入模式，输入任意分钟。
+export component DateTimePicker inherits Rectangle {
+    in-out property <DateTimeValue> value: {
+        year: 2026,
+        month: 1,
+        day: 1,
+        hour: 0,
+        minute: 0,
+    };
+    in property <bool> enabled: true;
+    callback edited();
+
+    private property <Date> picker-date: { year: 2026, month: 1, day: 1 };
+
+    pure function two-digits(value: int) -> string {
+        if value < 10 {
+            "0\{value}"
+        } else {
+            "\{value}"
+        }
+    }
+
+    function open-picker() {
+        if !root.enabled {
+            return;
+        }
+        root.picker-date = {
+            year: root.value.year,
+            month: root.value.month,
+            day: root.value.day,
+        };
+        date-popup.show();
+    }
+
+    function open-time-picker() {
+        time-popup.show();
+    }
+
+    height: Theme.control-height;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: root.enabled
+        ? (touch.has-hover ? Theme.accent : Theme.field-border)
+        : Theme.line-soft;
+    background: Theme.white;
+    opacity: root.enabled ? 1.0 : 0.45;
+    clip: true;
+
+    Text {
+        x: 10px;
+        width: parent.width - 32px;
+        height: parent.height;
+        text: "\{root.value.year}-\{root.two-digits(root.value.month)}-\{root.two-digits(root.value.day)} \{root.two-digits(root.value.hour)}:\{root.two-digits(root.value.minute)}";
+        font-size: 13px;
+        color: root.enabled ? Theme.ink : Theme.faint;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // 14×14 的日历图标，避免依赖字体里的 emoji / 符号。
+    Rectangle {
+        x: parent.width - 25px;
+        y: (parent.height - 15px) / 2;
+        width: 15px;
+        height: 15px;
+        border-width: 1.2px;
+        border-radius: 2px;
+        border-color: root.enabled ? Theme.muted : Theme.faint;
+
+        Rectangle {
+            x: 2px;
+            y: 4px;
+            width: parent.width - 4px;
+            height: 1px;
+            background: root.enabled ? Theme.muted : Theme.faint;
+        }
+        Rectangle {
+            x: 3px;
+            y: 1px;
+            width: 2px;
+            height: 3px;
+            background: root.enabled ? Theme.muted : Theme.faint;
+        }
+        Rectangle {
+            x: parent.width - 5px;
+            y: 1px;
+            width: 2px;
+            height: 3px;
+            background: root.enabled ? Theme.muted : Theme.faint;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.open-picker();
+        }
+    }
+
+    date-popup := DatePickerPopup {
+        date: root.picker-date;
+        title: "选择日期";
+        accepted(date) => {
+            root.value = {
+                year: date.year,
+                month: date.month,
+                day: date.day,
+                hour: root.value.hour,
+                minute: root.value.minute,
+            };
+            root.edited();
+            // 日期确认后继续选时间，一次点击完成完整的日期时间选择。
+            root.open-time-picker();
+        }
+    }
+
+    time-popup := TimePickerPopup {
+        title: "选择时间";
+        use-24-hour-format: true;
+        time: {
+            hour: root.value.hour,
+            minute: root.value.minute,
+            second: 0,
+        };
+        accepted(picked) => {
+            root.value = {
+                year: root.value.year,
+                month: root.value.month,
+                day: root.value.day,
+                hour: picked.hour,
+                minute: picked.minute,
+            };
+            root.edited();
+            time-popup.close();
+        }
+        canceled => {
+            time-popup.close();
+        }
+    }
+}

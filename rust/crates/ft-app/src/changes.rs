@@ -7,11 +7,14 @@ use std::{
     time::Instant,
 };
 
-use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
 
 const SDK_DLL: &[u8] =
     include_bytes!("../../../../bin/Everything-SDK/dll/Everything3_x64.dll");
+/// 默认抓取体积最大的 10 万个文件；截断后可手动扩展。
 pub const DEFAULT_LIMIT: usize = 100_000;
+/// 截断后第一次手动扩展的上限；仍不够时可继续扩展为全部。
+pub const EXPANDED_LIMIT: usize = 300_000;
 /// 页面文件夹排行只展示前 50 条；数据层仍保留完整分组供 CLI / 导出使用。
 pub const FOLDER_ROW_LIMIT: usize = 50;
 /// 归档文件面板展示体积最大的前 20 个。
@@ -60,8 +63,9 @@ impl GroupMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DateRange {
-    pub start: NaiveDate,
-    pub end: NaiveDate,
+    /// 精确到分钟，Everything 使用 `dc:` / `dm:` 的 ISO 8601 写法。
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +82,8 @@ pub struct ChangeQuery {
     pub scope: String,
     pub created: Option<DateRange>,
     pub modified: Option<DateRange>,
+    /// 只保留最后修改时间早于该时刻的文件；用于“未修改超过 N 天”筛选。
+    pub stale_before: Option<NaiveDateTime>,
     pub size: Option<SizeRange>,
     /// 勾选后按路径前缀递归；不勾选用 `parent:` 只查当前目录。
     pub include_subdirs: bool,
@@ -152,7 +158,7 @@ pub fn scope_search_text(scope: &str, include_subdirs: bool) -> Option<String> {
 }
 
 impl ChangeQuery {
-    /// 生成 Everything 搜索表达式。日期范围用 `..`，`file:` 排除目录，
+    /// 生成 Everything 搜索表达式。日期范围用 `..`，支持精确到分钟；
     /// `size:` 在 Everything 内部过滤，避免先全量拉回本地再筛。
     pub fn search_text(&self) -> String {
         let mut parts = Vec::new();
@@ -164,15 +170,21 @@ impl ChangeQuery {
         if let Some(range) = self.created {
             parts.push(format!(
                 "dc:{}..{}",
-                range.start.format("%Y-%m-%d"),
-                range.end.format("%Y-%m-%d")
+                range.start.format("%Y-%m-%dT%H:%M"),
+                range.end.format("%Y-%m-%dT%H:%M")
             ));
         }
         if let Some(range) = self.modified {
             parts.push(format!(
                 "dm:{}..{}",
-                range.start.format("%Y-%m-%d"),
-                range.end.format("%Y-%m-%d")
+                range.start.format("%Y-%m-%dT%H:%M"),
+                range.end.format("%Y-%m-%dT%H:%M")
+            ));
+        }
+        if let Some(stale_before) = self.stale_before {
+            parts.push(format!(
+                "dm:<{}",
+                stale_before.format("%Y-%m-%dT%H:%M")
             ));
         }
         if let Some(size) = self.size {
@@ -200,10 +212,10 @@ impl ChangeQuery {
     /// 时间分布范围：优先用勾选的时间范围；都没勾时按结果里的实际日期跨度。
     pub fn chart_range(&self, files: &[ChangeFile]) -> Option<(NaiveDate, NaiveDate)> {
         if let Some(range) = self.modified {
-            return Some((range.start, range.end));
+            return Some((range.start.date(), range.end.date()));
         }
         if let Some(range) = self.created {
-            return Some((range.start, range.end));
+            return Some((range.start.date(), range.end.date()));
         }
 
         let field = self.chart_time_field();
@@ -323,13 +335,22 @@ impl ChangeReport {
     }
 }
 
-pub fn preset_range(index: i32) -> Result<(NaiveDate, NaiveDate), String> {
+/// 快捷预设：开始取当天 00:00，结束取当天 23:59，保证分钟级范围包含整天。
+pub fn preset_range(index: i32) -> Result<(NaiveDateTime, NaiveDateTime), String> {
     let today = Local::now().date_naive();
+    let start_of = |date: NaiveDate| {
+        date.and_hms_opt(0, 0, 0)
+            .expect("00:00:00 is always a valid time")
+    };
+    let end_of = |date: NaiveDate| {
+        date.and_hms_opt(23, 59, 0)
+            .expect("23:59:00 is always a valid time")
+    };
     match index {
-        0 => Ok((today, today)),
-        1 => Ok((today - Duration::days(6), today)),
-        2 => Ok((today - Duration::days(29), today)),
-        _ => Err("自定义范围请直接填写开始和结束日期".to_string()),
+        0 => Ok((start_of(today), end_of(today))),
+        1 => Ok((start_of(today - Duration::days(6)), end_of(today))),
+        2 => Ok((start_of(today - Duration::days(29)), end_of(today))),
+        _ => Err("自定义范围请直接选择开始和结束时间".to_string()),
     }
 }
 
@@ -747,6 +768,7 @@ fn build_report(
     query: &ChangeQuery,
     query_text: String,
     total: u64,
+    hit_limit: bool,
     files: Vec<ChangeFile>,
     elapsed_ms: u128,
 ) -> ChangeReport {
@@ -875,7 +897,7 @@ fn build_report(
         time_field: chart_field.label().to_string(),
         total,
         scanned,
-        truncated: total > scanned,
+        truncated: hit_limit,
         total_size,
         avg_size,
         folders,
@@ -913,6 +935,7 @@ mod win {
         destroy_state: unsafe extern "system" fn(SearchState) -> i32,
         set_search_text_w: unsafe extern "system" fn(SearchState, *const u16) -> i32,
         add_property: unsafe extern "system" fn(SearchState, u32) -> i32,
+        set_search_sort: unsafe extern "system" fn(SearchState, u32, i32) -> i32,
         set_viewport_offset: unsafe extern "system" fn(SearchState, usize) -> i32,
         set_viewport_count: unsafe extern "system" fn(SearchState, usize) -> i32,
         search: unsafe extern "system" fn(Client, SearchState) -> ResultList,
@@ -933,6 +956,7 @@ mod win {
                 destroy_state: unsafe { symbol(module, "Everything3_DestroySearchState")? },
                 set_search_text_w: unsafe { symbol(module, "Everything3_SetSearchTextW")? },
                 add_property: unsafe { symbol(module, "Everything3_AddSearchPropertyRequest")? },
+                set_search_sort: unsafe { symbol(module, "Everything3_SetSearchSort")? },
                 set_viewport_offset: unsafe {
                     symbol(module, "Everything3_SetSearchViewportOffset")?
                 },
@@ -1075,12 +1099,19 @@ mod win {
                 }
             }
 
+            // 先按体积降序，再按视口截断；这样默认前 10 万是最大的 10 万个文件，
+            // 而不是索引自然顺序下碰巧排在前面的文件。
+            if unsafe { (sdk.funcs.set_search_sort)(state, 2, 0) } == 0 {
+                return Err("Everything SDK 无法按体积排序，请确认 Everything 版本支持 SDK v3".to_string());
+            }
+
             let limit = query.limit.max(1);
             let _ = unsafe { (sdk.funcs.set_viewport_count)(state, PAGE_SIZE.min(limit)) };
 
             let mut files = Vec::new();
             let mut seen = HashSet::new();
             let mut total = 0u64;
+            let mut hit_limit = false;
             let mut offset = 0usize;
             let mut first_page = true;
 
@@ -1146,6 +1177,10 @@ mod win {
                 offset = offset.saturating_add(shown);
                 first_page = false;
 
+                if files.len() >= limit {
+                    hit_limit = true;
+                }
+
                 if shown == 0 || offset <= previous || offset as u64 >= count || files.len() >= limit
                 {
                     break;
@@ -1157,6 +1192,7 @@ mod win {
                 query,
                 query_text,
                 total,
+                hit_limit,
                 files,
                 elapsed_ms,
             ))
@@ -1177,12 +1213,33 @@ pub fn run_query(_query: &ChangeQuery) -> Result<ChangeReport, String> {
 #[cfg(windows)]
 pub use win::run_query;
 
+/// CLI 时间参数：优先接受分钟级写法；为兼容旧命令，也接受纯日期。
+fn parse_cli_datetime(value: &str, label: &str, end_of_day: bool) -> Result<NaiveDateTime, String> {
+    for format in ["%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
+        if let Ok(value) = NaiveDateTime::parse_from_str(value, format) {
+            return Ok(value);
+        }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
+        let time = if end_of_day {
+            date.and_hms_opt(23, 59, 0)
+        } else {
+            date.and_hms_opt(0, 0, 0)
+        };
+        if let Some(value) = time {
+            return Ok(value);
+        }
+    }
+    Err(format!("{label}时间格式错误：{value}（应为 YYYY-MM-DD HH:mm）"))
+}
+
 pub fn run_probe() -> Result<(), String> {
     let mut scope = String::new();
-    let mut created_start: Option<NaiveDate> = None;
-    let mut created_end: Option<NaiveDate> = None;
-    let mut modified_start: Option<NaiveDate> = None;
-    let mut modified_end: Option<NaiveDate> = None;
+    let mut created_start: Option<NaiveDateTime> = None;
+    let mut created_end: Option<NaiveDateTime> = None;
+    let mut modified_start: Option<NaiveDateTime> = None;
+    let mut modified_end: Option<NaiveDateTime> = None;
+    let mut stale_days: Option<u32> = None;
     let mut min_size_mb = 0u64;
     let mut max_size_mb = 0u64;
     let mut include_subdirs = false;
@@ -1197,39 +1254,38 @@ pub fn run_probe() -> Result<(), String> {
         match arg.as_str() {
             "--scope" | "--root" => scope = args.next().unwrap_or_default(),
             "--start" | "--created-start" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| format!("{arg} 后需要 YYYY-MM-DD"))?;
-                created_start = Some(
-                    NaiveDate::parse_from_str(&value, "%Y-%m-%d")
-                        .map_err(|_| format!("创建开始日期格式错误：{value}"))?,
-                );
+                let value = args.next().ok_or_else(|| {
+                    format!("{arg} 后需要 YYYY-MM-DD HH:mm")
+                })?;
+                created_start = Some(parse_cli_datetime(&value, "创建开始", false)?);
             }
             "--end" | "--created-end" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| format!("{arg} 后需要 YYYY-MM-DD"))?;
-                created_end = Some(
-                    NaiveDate::parse_from_str(&value, "%Y-%m-%d")
-                        .map_err(|_| format!("创建结束日期格式错误：{value}"))?,
-                );
+                let value = args.next().ok_or_else(|| {
+                    format!("{arg} 后需要 YYYY-MM-DD HH:mm")
+                })?;
+                created_end = Some(parse_cli_datetime(&value, "创建结束", true)?);
             }
             "--modified-start" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| "--modified-start 后需要 YYYY-MM-DD".to_string())?;
-                modified_start = Some(
-                    NaiveDate::parse_from_str(&value, "%Y-%m-%d")
-                        .map_err(|_| format!("修改开始日期格式错误：{value}"))?,
-                );
+                    .ok_or_else(|| "--modified-start 后需要 YYYY-MM-DD HH:mm".to_string())?;
+                modified_start = Some(parse_cli_datetime(&value, "修改开始", false)?);
             }
             "--modified-end" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| "--modified-end 后需要 YYYY-MM-DD".to_string())?;
-                modified_end = Some(
-                    NaiveDate::parse_from_str(&value, "%Y-%m-%d")
-                        .map_err(|_| format!("修改结束日期格式错误：{value}"))?,
+                    .ok_or_else(|| "--modified-end 后需要 YYYY-MM-DD HH:mm".to_string())?;
+                modified_end = Some(parse_cli_datetime(&value, "修改结束", true)?);
+            }
+            "--stale-days" | "--not-modified-days" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("{arg} 后需要天数"))?;
+                stale_days = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("未修改天数格式错误：{value}"))?
+                        .max(1),
                 );
             }
             "--min-mb" | "--size-min-mb" => {
@@ -1267,9 +1323,11 @@ pub fn run_probe() -> Result<(), String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "用法：ft-app --changes-probe [--scope 路径或Everything语法] [--start YYYY-MM-DD --end YYYY-MM-DD]\n\
-                     \t[--modified-start YYYY-MM-DD --modified-end YYYY-MM-DD]\n\
-                     \t[--min-mb N] [--max-mb N] [--subdirs] [--by-parent] [--limit N] [--csv 文件]"
+                    "用法：ft-app --changes-probe [--scope 路径或Everything语法] [--start 'YYYY-MM-DD HH:mm' --end 'YYYY-MM-DD HH:mm']\n\
+                     \t[--modified-start 'YYYY-MM-DD HH:mm' --modified-end 'YYYY-MM-DD HH:mm']\n\
+                     \t[--stale-days N]\n\
+                     \t[--min-mb N] [--max-mb N] [--subdirs] [--by-parent] [--limit N] [--csv 文件]\n\
+                     提示：时间也可写成 YYYY-MM-DDTHH:mm；只写日期时，开始按 00:00、结束按 23:59 处理。"
                 );
                 return Ok(());
             }
@@ -1280,15 +1338,18 @@ pub fn run_probe() -> Result<(), String> {
     let created = match (created_start, created_end) {
         (None, None) => None,
         (Some(start), Some(end)) if start <= end => Some(DateRange { start, end }),
-        (Some(_), Some(_)) => return Err("创建开始日期不能晚于结束日期".to_string()),
-        _ => return Err("创建时间范围需要同时填写开始和结束日期".to_string()),
+        (Some(_), Some(_)) => return Err("创建开始时间不能晚于结束时间".to_string()),
+        _ => return Err("创建时间范围需要同时填写开始和结束时间".to_string()),
     };
     let modified = match (modified_start, modified_end) {
         (None, None) => None,
         (Some(start), Some(end)) if start <= end => Some(DateRange { start, end }),
-        (Some(_), Some(_)) => return Err("修改开始日期不能晚于结束日期".to_string()),
-        _ => return Err("修改时间范围需要同时填写开始和结束日期".to_string()),
+        (Some(_), Some(_)) => return Err("修改开始时间不能晚于结束时间".to_string()),
+        _ => return Err("修改时间范围需要同时填写开始和结束时间".to_string()),
     };
+    let stale_before = stale_days.map(|days| {
+        Local::now().naive_local() - Duration::days(i64::from(days))
+    });
     if max_size_mb > 0 && min_size_mb > max_size_mb {
         return Err("最小大小不能大于最大大小".to_string());
     }
@@ -1305,6 +1366,7 @@ pub fn run_probe() -> Result<(), String> {
         scope,
         created,
         modified,
+        stale_before,
         size,
         include_subdirs,
         group_mode,
@@ -1368,14 +1430,22 @@ pub fn run_probe() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn dt(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(year, month, day)
+            .unwrap()
+            .and_hms_opt(hour, minute, 0)
+            .unwrap()
+    }
+
     fn query() -> ChangeQuery {
         ChangeQuery {
             scope: r"\\192.168.1.5\BaiduNetdiskDownload".to_string(),
             created: Some(DateRange {
-                start: NaiveDate::from_ymd_opt(2026, 10, 30).unwrap(),
-                end: NaiveDate::from_ymd_opt(2026, 11, 4).unwrap(),
+                start: dt(2026, 10, 30, 0, 0),
+                end: dt(2026, 11, 4, 23, 59),
             }),
             modified: None,
+            stale_before: None,
             size: Some(SizeRange {
                 min_mb: 10,
                 max_mb: 0,
@@ -1390,7 +1460,7 @@ mod tests {
     fn search_text_contains_scope_created_and_size() {
         let text = query().search_text();
         assert!(text.contains(r#""\\192.168.1.5\BaiduNetdiskDownload\""#));
-        assert!(text.contains("dc:2026-10-30..2026-11-04"));
+        assert!(text.contains("dc:2026-10-30T00:00..2026-11-04T23:59"));
         assert!(!text.contains("dm:"));
         assert!(text.contains("file:"));
         assert!(text.contains("size:>=10mb"));
@@ -1412,8 +1482,8 @@ mod tests {
         let mut query = query();
         query.created = None;
         query.modified = Some(DateRange {
-            start: NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
-            end: NaiveDate::from_ymd_opt(2026, 11, 2).unwrap(),
+            start: dt(2026, 11, 1, 8, 30),
+            end: dt(2026, 11, 2, 18, 5),
         });
         query.size = Some(SizeRange {
             min_mb: 2,
@@ -1421,8 +1491,18 @@ mod tests {
         });
         let text = query.search_text();
         assert!(!text.contains("dc:"));
-        assert!(text.contains("dm:2026-11-01..2026-11-02"));
+        assert!(text.contains("dm:2026-11-01T08:30..2026-11-02T18:05"));
         assert!(text.contains("size:2mb..8mb"));
+    }
+
+    #[test]
+    fn stale_filter_uses_open_ended_minute_timestamp() {
+        let mut query = query();
+        query.created = None;
+        query.stale_before = Some(dt(2026, 11, 1, 9, 15));
+        let text = query.search_text();
+        assert!(text.contains("dm:<2026-11-01T09:15"));
+        assert!(!text.contains("dc:"));
     }
 
     #[test]
@@ -1489,7 +1569,7 @@ mod tests {
             make_file(r"D:\Photos\A\3.jpg", 10, "A"),
             make_file(r"D:\Photos\B\large.jpg", 100, "B"),
         ];
-        let report = build_report(&query, String::new(), 4, files, 1);
+        let report = build_report(&query, String::new(), 4, false, files, 1);
         assert_eq!(report.folders[0].folder, "B");
         assert_eq!(report.folders[0].size, 100);
         assert_eq!(report.folders[0].path, r"D:\Photos\B");
@@ -1497,6 +1577,18 @@ mod tests {
         assert_eq!(report.folders[1].path, r"D:\Photos\A");
         assert_eq!(report.top_by_count.as_ref().unwrap().folder, "A");
         assert_eq!(report.top_by_size.as_ref().unwrap().folder, "B");
+    }
+
+    #[test]
+    fn truncated_is_set_only_when_the_limit_was_hit() {
+        let query = query();
+        let files = vec![make_file(r"D:\Photos\A\1.jpg", 10, "A")];
+
+        let complete = build_report(&query, String::new(), 2, false, files.clone(), 1);
+        assert!(!complete.truncated);
+
+        let truncated = build_report(&query, String::new(), 2, true, files, 1);
+        assert!(truncated.truncated);
     }
 
     #[test]
@@ -1540,7 +1632,7 @@ mod tests {
             make_file(r"D:\Photos\A\big.rar", 200, "A"),
             make_file(r"D:\Photos\A\photo.jpg", 10, "A"),
         ];
-        let report = build_report(&query, String::new(), 3, files, 1);
+        let report = build_report(&query, String::new(), 3, false, files, 1);
         assert_eq!(report.archives.count, 2);
         assert_eq!(report.archives.size, 250);
         assert_eq!(report.archives.files[0].name, "big.rar");

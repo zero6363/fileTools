@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { NavEntry, LogLine, RenameRow, MergeRow, VideoItem, ImageItem, HashRow, HashRoot, HashMirrorRow, HashDupRow, HashHistoryRow, ChangeFolderRow, PathDropBridge } from "models.slint";
+import { NavEntry, LogLine, RenameRow, MergeRow, VideoItem, ImageItem, HashRow, HashRoot, HashMirrorRow, HashDupRow, HashHistoryRow, ChangeFolderRow, DateTimeValue, PathDropBridge } from "models.slint";
 import { Favorites, Nav } from "favorites.slint";
 import { Sidebar } from "components/sidebar.slint";
 import { GroupingPage } from "pages/grouping.slint";
@@ -284,13 +284,15 @@ export component AppWindow inherits Window {
     in-out property <string> change-root: "";
     in-out property <[string]> change-root-options: [];
     in-out property <bool> change-created-enabled: true;
-    in-out property <string> change-created-start: "";
-    in-out property <string> change-created-end: "";
+    in-out property <DateTimeValue> change-created-start: { year: 2026, month: 1, day: 1, hour: 0, minute: 0 };
+    in-out property <DateTimeValue> change-created-end: { year: 2026, month: 1, day: 1, hour: 23, minute: 59 };
     in-out property <int> change-created-preset: 0;
     in-out property <bool> change-modified-enabled: false;
-    in-out property <string> change-modified-start: "";
-    in-out property <string> change-modified-end: "";
+    in-out property <DateTimeValue> change-modified-start: { year: 2026, month: 1, day: 1, hour: 0, minute: 0 };
+    in-out property <DateTimeValue> change-modified-end: { year: 2026, month: 1, day: 1, hour: 23, minute: 59 };
     in-out property <int> change-modified-preset: -1;
+    in-out property <bool> change-stale-enabled: false;
+    in-out property <string> change-stale-days: "30";
     in-out property <bool> change-size-enabled: false;
     in-out property <string> change-size-min: "";
     in-out property <string> change-size-max: "";
@@ -298,9 +300,12 @@ export component AppWindow inherits Window {
     in-out property <int> change-group-mode: 1;
     in-out property <bool> change-root-dialog-open: false;
     in-out property <bool> change-running: false;
-    in-out property <string> change-status: "选择范围后开始分析；默认只查当前目录今天新建的文件。";
+    in-out property <string> change-status: "选择范围后开始分析；默认递归子目录，查今天 00:00 至 23:59 新建的文件。";
     in-out property <string> change-query-text: "";
     in-out property <bool> change-has-result: false;
+    in-out property <int> change-scan-limit: 100000;
+    in-out property <bool> change-can-expand: false;
+    in-out property <string> change-expand-label: "";
     in-out property <[ChangeFolderRow]> change-folder-rows: [];
 
     // ⑧ 专用参数区（与 Python 版一致）
@@ -439,6 +444,7 @@ export component AppWindow inherits Window {
     callback change-group-mode-changed(int);
     callback change-analyze();
     callback change-export-csv();
+    callback change-expand-limit();
     callback change-open-folder(int);
     callback tool-files-dropped([string]);
     pure callback tool-dropped-files(data-transfer) -> [string];
@@ -1199,6 +1205,8 @@ export component AppWindow inherits Window {
                 modified-start <=> root.change-modified-start;
                 modified-end <=> root.change-modified-end;
                 modified-preset-index <=> root.change-modified-preset;
+                stale-enabled <=> root.change-stale-enabled;
+                stale-days <=> root.change-stale-days;
                 size-enabled <=> root.change-size-enabled;
                 size-min <=> root.change-size-min;
                 size-max <=> root.change-size-max;
@@ -1209,6 +1217,9 @@ export component AppWindow inherits Window {
                 status <=> root.change-status;
                 query-text: root.change-query-text;
                 has-result: root.change-has-result;
+                scan-limit <=> root.change-scan-limit;
+                can-expand <=> root.change-can-expand;
+                expand-label: root.change-expand-label;
                 folder-rows: root.change-folder-rows;
 
                 browse-root => { root.change-browse-root(); }
@@ -1225,6 +1236,7 @@ export component AppWindow inherits Window {
                 group-mode-changed(index) => { root.change-group-mode-changed(index); }
                 start => { root.change-analyze(); }
                 export-csv => { root.change-export-csv(); }
+                expand-limit => { root.change-expand-limit(); }
                 open-folder(index) => { root.change-open-folder(index); }
             }
 

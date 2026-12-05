@@ -5,9 +5,10 @@
 回答两个问题：
 
 - 指定时间 / 大小范围内新增或修改了哪些文件？
+- 哪些文件已经超过 N 天没有修改？
 - 哪个文件夹的文件数量增长最多，哪个文件夹的体积增长最多？
 
-搜索范围支持 Everything 高级语法；创建时间、修改时间、文件大小都是可独立勾选的范围条件。
+搜索范围支持 Everything 高级语法；创建时间、修改时间、文件大小是可独立勾选的范围条件，「未修改超过 N 天」是独立的时间下限条件。
 
 ## 数据通道
 
@@ -54,8 +55,8 @@ ETP（`127.0.0.1:2121`）和 HTTP（`127.0.0.1:801`）仍可作为独立数据�
 
 | 语法 | 含义 | 示例 |
 | --- | --- | --- |
-| `dc:` / `date-created:` | 创建时间 | `dc:2026-10-30..2026-11-04` |
-| `dm:` / `date-modified:` | 修改时间 | `dm:today` |
+| `dc:` / `date-created:` | 创建时间，支持分钟 | `dc:2026-12-05T09:37..2026-12-05T23:59` |
+| `dm:` / `date-modified:` | 修改时间，支持分钟与开区间 | `dm:<2026-11-05T10:22`、`dm:today` |
 | `da:` | 访问时间 | `da:7days` |
 | `rc:` | 最近变更时间 | 需要启用 `index_recent_changes`，当前未启用 |
 | `size:` | 文件大小 | `size:>=10mb`、`size:1mb..50mb`、`size:<1mb` |
@@ -100,32 +101,41 @@ ETP（`127.0.0.1:2121`）和 HTTP（`127.0.0.1:801`）仍可作为独立数据�
 页面条件：
 
 - 搜索范围：路径或 Everything 语法，可留空（全部索引）
-- 创建时间：勾选后填开始、结束日期，生成 `dc:start..end`
-- 修改时间：勾选后填开始、结束日期，生成 `dm:start..end`
+- 创建时间：勾选后填开始、结束日期时间，生成 `dc:YYYY-MM-DDThh:mm..YYYY-MM-DDThh:mm`
+- 修改时间：勾选后填开始、结束日期时间，生成 `dm:YYYY-MM-DDThh:mm..YYYY-MM-DDThh:mm`
+- 未修改超过：勾选后填天数 N，按点击「开始分析」时的本机时间计算 `stale_before`，生成 `dm:<YYYY-MM-DDThh:mm`
 - 文件大小：勾选后填最小 / 最大 MB；只填一边时生成 `size:>=Nmb` 或 `size:<=Nmb`
 - 包含子目录：默认勾选，纯路径生成 `"路径\"`；取消勾选后生成 `parent:"路径"`
+- 结果排序：查询前设置 `SetSearchSort(size, descending)`，先按体积从大到小排，再按上限截取
+
+页面上「未修改超过」与创建/修改时间范围互斥：勾选未修改筛选会关闭另外两类时间条件，重新勾选任一日期范围会关闭未修改筛选，避免默认的“今天创建”条件与“30 天未修改”叠加成不可能满足的查询。
 - `file:` 固定加上，目录不计入文件数和体积
 
 示例：
 
 ```text
-// 只查当前目录，创建时间 2026-10-30 ~ 11-04
-parent:"\\192.168.1.5\BaiduNetdiskDownload" dc:2026-10-30..2026-11-04 file:
+// 只查当前目录，创建时间 2026-12-05 09:37 ~ 23:59
+parent:"\\192.168.1.5\BaiduNetdiskDownload" dc:2026-12-05T09:37..2026-12-05T23:59 file:
 
 // 递归查询，创建时间 + 大小 50~100 MB
-"\\192.168.1.5\BaiduNetdiskDownload\" dc:2026-10-30..2026-11-04 size:50mb..100mb file:
+"\\192.168.1.5\BaiduNetdiskDownload\" dc:2026-12-05T09:37..2026-12-05T23:59 size:50mb..100mb file:
 
 // 搜索范围直接写高级语法
-"\\192.168.1.5\BaiduNetdiskDownload\" ext:arw dc:2026-10-30..2026-11-04 file:
+"\\192.168.1.5\BaiduNetdiskDownload\" ext:arw dc:2026-12-05T09:37..2026-12-05T23:59 file:
+
+// 递归查询，超过 30 天未修改
+"\\192.168.1.5\BaiduNetdiskDownload\" dm:<2026-11-05T10:22 file:
 ```
 
 关键点：
 
 1. 纯路径先去掉末尾 `\`，再按子目录开关补 `\` 或套 `parent:`。
 2. 高级语法不自动改写，直接作为查询前缀；页面仍会追加勾选的时间 / 大小条件和 `file:`。
-3. `size:`、`dc:`、`dm:` 都在 Everything 进程内过滤，不走本地二次筛选。
-4. 分页用 `SetSearchViewportOffset` + `COUNT`，每页 5,000 条；第一页不设置 offset。
-5. 结果按完整路径去重。分页期间索引可能继续变化，报告总数取 `max(首屏总数, 实际唯一文件数)`。
+3. 日期时间按本机时区格式化为 `YYYY-MM-DDThh:mm`，分钟直接进入 Everything 查询，不做本地二次筛选。
+4. 「未修改超过」的截止时间以点击「开始分析」时的本机时钟为准；查询文本一旦生成，不随窗口停留时间自动变化。
+5. `size:`、`dc:`、`dm:` 都在 Everything 进程内过滤，不走本地二次筛选。
+6. 分页用 `SetSearchViewportOffset` + `COUNT`，每页 5,000 条；第一页不设置 offset。
+7. 结果按完整路径去重。分页期间索引可能继续变化，报告总数取 `max(首屏总数, 实际唯一文件数)`。
 
 ## 统计口径
 
@@ -136,7 +146,7 @@ parent:"\\192.168.1.5\BaiduNetdiskDownload" dc:2026-10-30..2026-11-04 file:
 - **数量最多 / 体积最多**：分别按文件数、字节数排序，两者可能不是同一个文件夹。
 - **文件夹增长排行**：默认按所在文件夹汇总，按体积降序；体积占比使用横向进度条展示，并标注百分比。页面只展示前 50 个文件夹，完整分组仍保留在报告与 CSV 中。
 - **页面不再显示归档文件、时间分布、文件明细和类型构成**；需要逐文件数据时使用「导出 CSV」。
-- **默认状态**：创建时间勾选为今天，包含子目录默认勾选，文件夹排行默认按所在文件夹；取消勾选时纯路径生成 `parent:`。
+- **默认状态**：创建时间勾选为今天 00:00–23:59，包含子目录默认勾选，未修改筛选关闭，文件夹排行默认按所在文件夹；取消勾选时纯路径生成 `parent:`。
 
 ## 验证样例
 
@@ -163,6 +173,20 @@ parent:"\\192.168.1.5\BaiduNetdiskDownload" dc:2026-10-30..2026-11-04 file:
 
 大小范围 `size:50mb..100mb` 得到 38 个 ARW / 2.42 GiB，说明范围过滤在 Everything 查询阶段生效。
 
+页面选择 `2026-12-05 09:37` 至 `23:59` 时，UI 实际生成：
+
+```text
+dc:2026-12-05T09:37..2026-12-05T23:59 file:
+```
+
+启用「未修改超过 30 天」时会自动关闭创建/修改时间，实际生成：
+
+```text
+dm:<2026-11-05T10:22 file:
+```
+
+分钟级时间与未修改截止点都进入查询文本；截止点中的 `10:22` 是点击「开始分析」时的本机时间。
+
 本机 `D:\code\fileTools` 关闭创建时间条件后：33,844 个文件 / 42.04 GB；页面文件夹排行只展示前 50。
 
 ## 排序、删除与索引
@@ -178,6 +202,7 @@ parent:"\\192.168.1.5\BaiduNetdiskDownload" dc:2026-10-30..2026-11-04 file:
 
 - 数据层与 SDK FFI：`rust/crates/ft-app/src/changes.rs`
 - 页面：`rust/ui/pages/change-page.slint`
+- 日期时间选择器：`rust/ui/components/date-time-picker.slint`
 - 范围管理弹窗：`rust/ui/components/change-root-dialog.slint`
 - 行模型：`rust/ui/models.slint`
 - 页面路由与属性：`rust/ui/app.slint`（page 22）
@@ -195,7 +220,14 @@ cargo run -p ft-app -- --changes-probe `
   --csv .\changes.csv
 ```
 
-`--changes-probe` 还支持 `--modified-start` / `--modified-end`、`--max-mb`、`--limit`；不传 `--subdirs` 时纯路径使用 `parent:`。
+`--changes-probe` 还支持 `--modified-start` / `--modified-end`、`--stale-days`、`--max-mb`、`--limit`；不传 `--subdirs` 时纯路径使用 `parent:`。日期时间接受 `YYYY-MM-DD HH:mm`、`YYYY-MM-DDTHH:mm` 或纯日期：
+
+```powershell
+cargo run -p ft-app -- --changes-probe `
+  --scope 'D:\code\fileTools' `
+  --stale-days 30 `
+  --csv .\changes.csv
+```
 
 ## 限制
 
@@ -204,5 +236,6 @@ cargo run -p ft-app -- --changes-probe `
 - 需要勾选 `Index date created`，否则 `dc:` 查不到创建时间。
 - 网络索引离线时，SDK 只能看到合并索引，页面无法像 ETP 那样单独判断“NAS 离线”；查询结果为空时需检查 Everything 的网络索引状态。
 - `GetResultFullPathNameW` 在加了属性请求后返回空，路径要用 `GetResultPropertyTextW(..., property_id=1)` 读取。
-- 结果上限 100,000 条；超过后页面显示“已截断”，CSV 也只含已抓取部分。
+- 结果先按体积降序，再取前 100,000 条；只有真正达到上限时才标记截断，分页去重造成的少量数量差不算截断。超过后页面显示「已扫描 100,000 / 共 N」和「扩到 30 万」按钮，仍超限时按钮变为「扫描全部」，CSV 只含当前已扫描部分。
+- `SetSearchSort(size, descending)` 在 SDK 搜索阶段排序；不是只对当前 10 万条本地排序。
 - HTTP Server 1.0.5.6 不支持返回创建时间，不能替代 SDK 做 `dc` 分析。

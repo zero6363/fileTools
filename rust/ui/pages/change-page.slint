@@ -1,9 +1,11 @@
 import { Theme } from "../theme.slint";
 import {
     ChangeFolderRow,
+    DateTimeValue,
 } from "../models.slint";
 import { PageHeader } from "../components/page-header.slint";
 import { TextField } from "../components/text-field.slint";
+import { DateTimePicker } from "../components/date-time-picker.slint";
 import { Segmented } from "../components/segmented.slint";
 import { EditableCombo } from "../components/editable-combo.slint";
 import { Checkbox } from "../components/checkbox.slint";
@@ -21,7 +23,8 @@ component FieldLabel inherits Text {
 component TableHeadText inherits Text {
     font-size: 13.5px;
     font-weight: 600;
-    color: Theme.faint;
+    // 表头是列身份信息，不能用只适合弱提示的 faint。
+    color: Theme.text-3;
     vertical-alignment: center;
     overflow: elide;
 }
@@ -30,13 +33,15 @@ export component ChangePage inherits Rectangle {
     in-out property <string> root-text: "";
     in property <[string]> root-options: [];
     in-out property <bool> created-enabled: true;
-    in-out property <string> created-start: "";
-    in-out property <string> created-end: "";
+    in-out property <DateTimeValue> created-start: { year: 2026, month: 1, day: 1, hour: 0, minute: 0 };
+    in-out property <DateTimeValue> created-end: { year: 2026, month: 1, day: 1, hour: 23, minute: 59 };
     in-out property <int> created-preset-index: 0;
     in-out property <bool> modified-enabled: false;
-    in-out property <string> modified-start: "";
-    in-out property <string> modified-end: "";
+    in-out property <DateTimeValue> modified-start: { year: 2026, month: 1, day: 1, hour: 0, minute: 0 };
+    in-out property <DateTimeValue> modified-end: { year: 2026, month: 1, day: 1, hour: 23, minute: 59 };
     in-out property <int> modified-preset-index: -1;
+    in-out property <bool> stale-enabled: false;
+    in-out property <string> stale-days: "30";
     in-out property <bool> size-enabled: false;
     in-out property <string> size-min: "";
     in-out property <string> size-max: "";
@@ -44,10 +49,13 @@ export component ChangePage inherits Rectangle {
     in-out property <int> group-mode: 1;
     in-out property <bool> root-dialog-open: false;
     in-out property <bool> running: false;
-    in-out property <string> status: "选择范围后开始分析；默认递归子目录，查今天新建的文件。";
+    in-out property <string> status: "选择范围后开始分析；默认递归子目录，查今天 00:00 至 23:59 新建的文件。";
 
     in property <string> query-text: "";
     in property <bool> has-result: false;
+    in-out property <int> scan-limit: 100000;
+    in-out property <bool> can-expand: false;
+    in property <string> expand-label: "";
 
     in property <[ChangeFolderRow]> folder-rows: [];
 
@@ -74,12 +82,21 @@ export component ChangePage inherits Rectangle {
     callback close-root-dialog();
     callback add-root-current();
     callback browse-add-root();
+
+    function mark-dirty() {
+        if !root.running {
+            root.scan-limit = 100000;
+            root.can-expand = false;
+            root.status = "时间条件已更改，点击「开始分析」更新结果。";
+        }
+    }
     callback remove-root(int);
     callback set-root-current(int);
     callback clear-roots();
     callback group-mode-changed(int);
     callback start();
     callback export-csv();
+    callback expand-limit();
 
     background: Theme.white;
 
@@ -87,7 +104,7 @@ export component ChangePage inherits Rectangle {
         width: parent.width;
         height: parent.height;
         content-width: self.width;
-        content-height: max(page-body.preferred-height, max(self.height, 860px));
+        content-height: max(page-body.preferred-height, self.height);
         vertical-scrollbar-policy: as-needed;
         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
@@ -101,7 +118,7 @@ export component ChangePage inherits Rectangle {
 
             PageHeader {
                 title: "22 硬盘分析";
-                description: "按时间与大小范围筛选，统计文件夹增长排行；搜索范围支持 Everything 高级语法。";
+                description: "按时间、未修改天数与大小筛选，统计文件夹增长排行；支持 Everything 高级语法。";
             }
 
             Rectangle { height: 10px; background: transparent; }
@@ -110,7 +127,7 @@ export component ChangePage inherits Rectangle {
             Rectangle {
                 height: self.preferred-height;
                 border-radius: Theme.radius-panel;
-                background: #fbfcff;
+                background: Theme.surface-wash;
                 border-width: 1px;
                 border-color: Theme.line-soft;
 
@@ -127,7 +144,9 @@ export component ChangePage inherits Rectangle {
 
                         FieldLabel { text: "搜索范围："; }
                         EditableCombo {
-                            width: 370px;
+                            min-width: 330px;
+                            max-width: 438px;
+                            horizontal-stretch: 1;
                             text <=> root.root-text;
                             options: root.root-options;
                             placeholder: "路径或 Everything 语法";
@@ -147,14 +166,6 @@ export component ChangePage inherits Rectangle {
                             kind: ButtonKind.link;
                             clicked => { root.paste-root(); }
                         }
-                        Text {
-                            horizontal-stretch: 1;
-                            text: "自动加入";
-                            font-size: 13.5px;
-                            color: Theme.faint;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
                     }
 
                     HorizontalLayout {
@@ -166,13 +177,21 @@ export component ChangePage inherits Rectangle {
                             width: 100px;
                             label: "创建时间";
                             checked <=> root.created-enabled;
+                            toggled(checked) => {
+                                if (checked) {
+                                    root.stale-enabled = false;
+                                }
+                                root.mark-dirty();
+                            }
                         }
-                        TextField {
-                            width: 118px;
-                            text <=> root.created-start;
+                        DateTimePicker {
+                            width: 150px;
+                            value <=> root.created-start;
                             enabled: root.created-enabled;
-                            placeholder: "YYYY-MM-DD";
-                            edited(value) => { root.created-preset-index = -1; }
+                            edited => {
+                                root.created-preset-index = -1;
+                                root.mark-dirty();
+                            }
                         }
                         Text {
                             width: 18px;
@@ -182,19 +201,24 @@ export component ChangePage inherits Rectangle {
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
-                        TextField {
-                            width: 118px;
-                            text <=> root.created-end;
+                        DateTimePicker {
+                            width: 150px;
+                            value <=> root.created-end;
                             enabled: root.created-enabled;
-                            placeholder: "YYYY-MM-DD";
-                            edited(value) => { root.created-preset-index = -1; }
+                            edited => {
+                                root.created-preset-index = -1;
+                                root.mark-dirty();
+                            }
                         }
                         Segmented {
-                            width: 230px;
+                            width: 160px;
                             options: ["今天", "近 7 天", "近 30 天"];
                             current-index <=> root.created-preset-index;
                             enabled: root.created-enabled;
-                            changed(index) => { root.created-preset-changed(index); }
+                            changed(index) => {
+                                root.mark-dirty();
+                                root.created-preset-changed(index);
+                            }
                         }
                     }
 
@@ -207,13 +231,21 @@ export component ChangePage inherits Rectangle {
                             width: 100px;
                             label: "修改时间";
                             checked <=> root.modified-enabled;
+                            toggled(checked) => {
+                                if (checked) {
+                                    root.stale-enabled = false;
+                                }
+                                root.mark-dirty();
+                            }
                         }
-                        TextField {
-                            width: 118px;
-                            text <=> root.modified-start;
+                        DateTimePicker {
+                            width: 150px;
+                            value <=> root.modified-start;
                             enabled: root.modified-enabled;
-                            placeholder: "YYYY-MM-DD";
-                            edited(value) => { root.modified-preset-index = -1; }
+                            edited => {
+                                root.modified-preset-index = -1;
+                                root.mark-dirty();
+                            }
                         }
                         Text {
                             width: 18px;
@@ -223,19 +255,24 @@ export component ChangePage inherits Rectangle {
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
-                        TextField {
-                            width: 118px;
-                            text <=> root.modified-end;
+                        DateTimePicker {
+                            width: 150px;
+                            value <=> root.modified-end;
                             enabled: root.modified-enabled;
-                            placeholder: "YYYY-MM-DD";
-                            edited(value) => { root.modified-preset-index = -1; }
+                            edited => {
+                                root.modified-preset-index = -1;
+                                root.mark-dirty();
+                            }
                         }
                         Segmented {
-                            width: 230px;
+                            width: 160px;
                             options: ["今天", "近 7 天", "近 30 天"];
                             current-index <=> root.modified-preset-index;
                             enabled: root.modified-enabled;
-                            changed(index) => { root.modified-preset-changed(index); }
+                            changed(index) => {
+                                root.mark-dirty();
+                                root.modified-preset-changed(index);
+                            }
                         }
                     }
 
@@ -258,7 +295,7 @@ export component ChangePage inherits Rectangle {
                         Text {
                             width: 26px;
                             text: "MB";
-                            font-size: 14px;
+                            font-size: Theme.font-micro;
                             color: Theme.faint;
                             vertical-alignment: center;
                         }
@@ -279,7 +316,7 @@ export component ChangePage inherits Rectangle {
                         Text {
                             width: 26px;
                             text: "MB";
-                            font-size: 14px;
+                            font-size: Theme.font-micro;
                             color: Theme.faint;
                             vertical-alignment: center;
                         }
@@ -288,26 +325,22 @@ export component ChangePage inherits Rectangle {
                             label: "包含子目录";
                             checked <=> root.include-subdirs;
                         }
-                        Text {
-                            horizontal-stretch: 1;
-                            text: "不勾选 = parent:";
-                            font-size: 13px;
-                            color: Theme.faint;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
                     }
 
                     HorizontalLayout {
                         height: 34px;
-                        spacing: 10px;
+                        spacing: 8px;
 
                         Rectangle { width: 92px; background: transparent; }
                         AppButton {
                             label: root.running ? "分析中…" : "开始分析";
                             kind: ButtonKind.primary;
                             enabled: !root.running;
-                            clicked => { root.start(); }
+                            clicked => {
+                                root.scan-limit = 100000;
+                                root.can-expand = false;
+                                root.start();
+                            }
                         }
                         AppButton {
                             label: "导出 CSV";
@@ -315,17 +348,56 @@ export component ChangePage inherits Rectangle {
                             enabled: root.has-result && !root.running;
                             clicked => { root.export-csv(); }
                         }
+                        Rectangle { width: 18px; background: transparent; }
+                        Checkbox {
+                            width: 100px;
+                            label: "未修改超过";
+                            checked <=> root.stale-enabled;
+                            toggled(checked) => {
+                                if (checked) {
+                                    root.created-enabled = false;
+                                    root.modified-enabled = false;
+                                    root.created-preset-index = -1;
+                                    root.modified-preset-index = -1;
+                                }
+                                root.mark-dirty();
+                            }
+                        }
+                        TextField {
+                            width: 58px;
+                            text <=> root.stale-days;
+                            enabled: root.stale-enabled;
+                            placeholder: "30";
+                        }
+                        Text {
+                            width: 24px;
+                            text: "天";
+                            font-size: Theme.font-micro;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                        }
                     }
 
-                    Text {
-                        height: 22px;
-                        text: root.status;
-                        font-size: 14.5px;
-                        color: root.running
-                            ? Theme.accent-ink
-                            : (root.has-result ? Theme.text-2 : Theme.faint);
-                        vertical-alignment: center;
-                        overflow: elide;
+                    HorizontalLayout {
+                        height: 28px;
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.status;
+                            font-size: Theme.font-aux;
+                            color: root.running
+                                ? Theme.accent-ink
+                                : (root.has-result ? Theme.text-2 : Theme.faint);
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if root.can-expand : AppButton {
+                            label: root.expand-label;
+                            kind: ButtonKind.soft;
+                            compact: true;
+                            enabled: !root.running;
+                            clicked => { root.expand-limit(); }
+                        }
                     }
 
                     if root.query-text != "" : Text {
@@ -343,9 +415,8 @@ export component ChangePage inherits Rectangle {
 
             // 文件夹增长排行
             Rectangle {
-                height: root.folder-rows.length == 0
-                    ? 220px
-                    : 42px + 32px + 2px + Math.min(6, root.folder-rows.length) * 36px + 10px;
+                vertical-stretch: 1;
+                min-height: 220px;
                 border-radius: Theme.radius-panel;
                 background: Theme.white;
                 border-width: 1px;
@@ -363,18 +434,16 @@ export component ChangePage inherits Rectangle {
                         Text {
                             horizontal-stretch: 1;
                             text: "文件夹增长排行";
-                            font-size: 16px;
+                            font-size: Theme.font-section;
                             font-weight: 600;
                             color: Theme.ink;
                             vertical-alignment: center;
                         }
                         Text {
-                            width: 74px;
-                            text: "按体积占比";
+                            text: "按体积降序";
                             font-size: 13px;
-                            color: Theme.faint;
+                            color: Theme.muted;
                             vertical-alignment: center;
-                            horizontal-alignment: right;
                         }
                         Segmented {
                             width: 178px;
@@ -395,21 +464,27 @@ export component ChangePage inherits Rectangle {
                             spacing: 10px;
 
                             TableHeadText { width: root.col-rank; text: "#"; }
-                            TableHeadText { horizontal-stretch: 1; text: "文件夹"; }
+                            TableHeadText {
+                                horizontal-stretch: 1;
+                                min-width: root.col-folder-min;
+                                text: "文件夹";
+                            }
+                            // 数字列右对齐：本页是大数比较表，按 ui-spec §6 的页面例外处理。
                             TableHeadText { width: root.col-count; text: "文件数"; horizontal-alignment: right; }
                             TableHeadText { width: root.col-size; text: "体积"; horizontal-alignment: right; }
                             TableHeadText { width: root.col-share; text: "占比"; }
                         }
                     }
-                    Rectangle { height: 1px; background: Theme.line-soft; }
+                    // 表头底边用 line，和数据行的 line-soft 拉开层级。
+                    Rectangle { height: 1px; background: Theme.line; }
 
                     if root.folder-rows.length == 0 : Text {
                         vertical-stretch: 1;
                         text: root.has-result
                             ? "该范围内没有匹配文件。试试关闭时间或大小条件，或检查搜索范围。"
                             : "还没有分析结果。选择范围后点击“开始分析”。";
-                        font-size: 14.5px;
-                        color: Theme.faint;
+                        font-size: Theme.font-micro;
+                        color: Theme.muted;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                         wrap: word-wrap;
@@ -457,21 +532,46 @@ export component ChangePage inherits Rectangle {
                                     color: Theme.faint;
                                     vertical-alignment: center;
                                 }
-                                Text {
+                                folder-text := Text {
                                     horizontal-stretch: 1;
                                     min-width: root.col-folder-min;
                                     height: parent.height;
                                     text: row.folder;
-                                    font-size: 14px;
+                                    font-size: Theme.font-micro;
                                     color: Theme.text;
                                     vertical-alignment: center;
                                     wrap: no-wrap;
                                     overflow: elide;
+                                    // 只有省略时才悬停显示完整路径，短路径不打扰。
+                                    if folder-text.preferred-width > folder-text.width : Tooltip {
+                                        Rectangle {
+                                            width: Math.min(folder-text.preferred-width + 20px, 520px);
+                                            height: tooltip-body.preferred-height + 12px;
+                                            background: Theme.white;
+                                            border-radius: Theme.radius-control;
+                                            border-width: 1px;
+                                            border-color: Theme.line;
+                                            drop-shadow-blur: 10px;
+                                            drop-shadow-color: Theme.shadow-menu;
+                                            drop-shadow-offset-y: 2px;
+
+                                            tooltip-body := Text {
+                                                x: 10px;
+                                                y: 6px;
+                                                width: parent.width - 20px;
+                                                height: self.preferred-height;
+                                                text: row.folder;
+                                                font-size: 13px;
+                                                color: Theme.text;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
                                 }
                                 Text {
                                     width: root.col-count;
                                     text: row.count;
-                                    font-size: 14px;
+                                    font-size: Theme.font-micro;
                                     color: Theme.text-2;
                                     horizontal-alignment: right;
                                     vertical-alignment: center;
@@ -480,7 +580,7 @@ export component ChangePage inherits Rectangle {
                                 Text {
                                     width: root.col-size;
                                     text: row.size;
-                                    font-size: 14px;
+                                    font-size: Theme.font-micro;
                                     color: Theme.text-2;
                                     horizontal-alignment: right;
                                     vertical-alignment: center;
