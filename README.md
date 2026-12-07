@@ -4,7 +4,7 @@ Windows 上的本地批量文件处理合集：把 **22 个常用工具**放进�
 
 > **设计原则：只做整理，不做破坏。** 移动、重命名、覆盖类操作都带防覆盖策略：同名跳过或自动改名、两阶段重命名、先预览后执行；宁可跳过，也不误删、误覆盖。
 
-当前版本：**r3.3.12** · [下载最新 Release](https://github.com/zero6363/fileTools/releases/latest)
+当前版本：**r3.3.13** · [下载最新 Release](https://github.com/zero6363/fileTools/releases/latest)
 
 ## 功能一览
 
@@ -16,7 +16,7 @@ Windows 上的本地批量文件处理合集：把 **22 个常用工具**放进�
 | 04 | 删除空文件夹 | 循环清理嵌套的空目录，保留所选根目录 |
 | 05 | 实况图分组 | 识别安卓实况图（JPEG 内嵌视频），分出实况图 / 静态图，可提取 mp4 |
 | 06 | 文件名处理 | 序号重命名、添加、替换、删除四种模式，批量预览后执行 |
-| 07 | 视频常用压制 | FFmpeg 批量压制：AV1 / H.265，硬件编码器自动选择，NVENC 显存直通，支持硬烧字幕、源文件归档、中途停止 |
+| 07 | 视频常用压制 | FFmpeg 批量压制：AV1 / H.265，硬件编码器自动选择，NVENC 显存直通，支持硬烧字幕、自定义参数预设、源文件归档、中途停止 |
 | 08 | 视频合并 | 参考 LosslessCut「连接文件」：自然排序、`-c copy` 不转码，按编码参数自动拆组，逐组选择合并 |
 | 09 | 视频横竖屏识别 | 读视频头判断横屏 / 竖屏并分文件夹，不读完整文件，速度快 |
 | 10 | 音轨提取 | 从视频里原样抽出音轨（`-c:a copy`），按编码自动选 m4a / mp3 / flac / mka |
@@ -66,7 +66,7 @@ Windows 上的本地批量文件处理合集：把 **22 个常用工具**放进�
 - **单文件 exe**：从 [Releases](https://github.com/zero6363/fileTools/releases/latest) 下载 `FileToolbox-Rust.exe`（本地构建输出为 `output\文件工具箱.exe`），放到任意文件夹双击运行，无需安装。
 - **图片压缩**：把 `bin/mozjpeg/` 放在 exe 同目录；缺失时会回退到内置编码器。
 - **FFmpeg**：不内置。视频压制 / 合并 / 音轨提取需要系统 PATH 或程序目录旁的 `bin/ffmpeg/ffmpeg.exe`；没有 FFmpeg 不影响其它工具。
-- **配置与日志**：统一写入 `%APPDATA%\FileToolbox-Rust\`，不写系统目录；删除该目录即可恢复默认。
+- **配置与日志**：统一写入 `%APPDATA%\FileToolbox-Rust\`，不写系统目录；图片压缩设置保存在 `toolbox_config.json` 的 `compress` 分区，旧的 exe 同级 `image-options.json` 会自动并入后删除。删除该目录即可恢复默认。
 - **便携性**：程序本身不联网；扫描库 `filehash.db` 建在扫描根目录，可随硬盘一起搬走。
 
 ## 从源码构建
@@ -89,7 +89,7 @@ cargo build --release -p ft-app     # 构建 release
 - **UI**：Slint 1.19，单窗口 + 左侧导航，页面按需构建。
 - **业务**：Rust；SQLite（`rusqlite` bundled）保存哈希索引；FFmpeg 负责视频 / 音频处理。
 - **平台**：Windows 10 / 11 x64，静态 CRT；无 WebView2、无 Node/TS 构建步骤。
-- **测试**：`cargo test -p ft-app` 157 项通过；另有 Python ↔ Rust 差分脚本覆盖主要文件操作。
+- **测试**：`cargo test -p ft-app` 170 项通过；另有 Python ↔ Rust 差分脚本覆盖主要文件操作。
 
 ## 项目结构
 

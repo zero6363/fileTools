@@ -12,11 +12,13 @@ export component ImagePendingList inherits Rectangle {
 
     callback remove(int);
     callback clear();
+    callback reveal(string);
 
     property <bool> menu-open: false;
     property <length> menu-x: 0px;
     property <length> menu-y: 0px;
     property <int> menu-index: 0;
+    property <string> menu-path: "";
 
     min-height: 300px;
     border-radius: Theme.radius-panel;
@@ -68,7 +70,7 @@ export component ImagePendingList inherits Rectangle {
 
         if !root.loading && root.items.length == 0 : Text {
             horizontal-stretch: 1;
-            text: "把图片或文件夹拖到这里；支持 jpg / jpeg / png / webp / bmp / tif / tiff。右击列表可清空。";
+            text: "把图片或文件夹拖到这里；支持 jpg / jpeg / png / webp / bmp / tif / tiff。右击行可打开所在位置或移除。";
             font-size: 14px;
             color: Theme.faint;
             horizontal-alignment: center;
@@ -103,6 +105,7 @@ export component ImagePendingList inherits Rectangle {
                             pointer-event(event) => {
                                 if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
                                     root.menu-index = index;
+                                    root.menu-path = item.path;
                                     root.menu-x = row-touch.absolute-position.x + row-touch.mouse-x - root.absolute-position.x;
                                     root.menu-y = row-touch.absolute-position.y + row-touch.mouse-y - root.absolute-position.y;
                                     root.menu-open = true;
@@ -171,9 +174,9 @@ export component ImagePendingList inherits Rectangle {
     // 跟随鼠标位置显示的右键菜单；不占布局，浮在表格上方。
     if root.menu-open : Rectangle {
         x: Math.max(4px, Math.min(root.menu-x, root.width - 156px));
-        y: Math.max(4px, Math.min(root.menu-y, root.height - 72px));
+        y: Math.max(4px, Math.min(root.menu-y, root.height - 112px));
         width: 148px;
-        height: 72px;
+        height: 112px;
         border-radius: 6px;
         border-width: 1px;
         border-color: Theme.line-soft;
@@ -184,6 +187,23 @@ export component ImagePendingList inherits Rectangle {
 
         VerticalLayout {
             padding: 4px;
+
+            TouchArea {
+                height: 32px;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.menu-open = false;
+                    root.reveal(root.menu-path);
+                }
+
+                Text {
+                    x: 10px;
+                    text: "打开文件所在位置";
+                    font-size: 14.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+            }
 
             TouchArea {
                 height: 32px;

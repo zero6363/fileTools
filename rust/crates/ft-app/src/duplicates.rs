@@ -783,6 +783,42 @@ impl DupState {
         self.recompute_all_auto();
     }
 
+    /// 本次扫描的“保留盘”快捷勾选：包含该磁盘的重复组，保留该盘文件，
+    /// 勾选其他磁盘上的文件。返回 (涉及组数, 被勾选文件数)。
+    pub fn select_keep_disk(&mut self, disk: &str) -> Result<(usize, usize), String> {
+        if disk.trim().is_empty() {
+            return Err("请先选择要保留的磁盘".to_string());
+        }
+        let mut groups = 0usize;
+        let mut files = 0usize;
+        for group_index in 0..self.groups.len() {
+            let group = &self.groups[group_index];
+            if !group.files.iter().any(|file| file.disk.eq_ignore_ascii_case(disk)) {
+                continue;
+            }
+            if !group.files.iter().any(|file| !file.disk.eq_ignore_ascii_case(disk)) {
+                continue;
+            }
+            groups += 1;
+            for file_index in 0..group.files.len() {
+                let checked = !group.files[file_index].disk.eq_ignore_ascii_case(disk);
+                if checked {
+                    files += 1;
+                }
+                if self.selected[group_index][file_index] != checked {
+                    self.selected[group_index][file_index] = checked;
+                }
+            }
+            if let Some(manual) = self.manual.get_mut(group_index) {
+                *manual = true;
+            }
+        }
+        if groups == 0 {
+            return Err(format!("本次结果里没有包含 {disk} 且跨磁盘的重复组"));
+        }
+        Ok((groups, files))
+    }
+
     pub fn clear_all(&mut self) {
         for selected in &mut self.selected {
             selected.fill(false);

@@ -23,6 +23,8 @@ export component DuplicateAnalysisCard inherits Rectangle {
     in-out property <int> folder-sort: 0;
     in-out property <int> keep-rule: 0;
     in property <[string]> disk-order: [];
+    in-out property <int> keep-disk-index: 0;
+    in property <bool> can-start: false;
     in-out property <string> target: "";
     in property <int> selected-count: 0;
     in property <int> group-count: 0;
@@ -30,8 +32,11 @@ export component DuplicateAnalysisCard inherits Rectangle {
     in property <string> reclaimable: "0 B";
     in-out property <bool> folder-merge: true;
 
-    callback manage-paths();
-    callback priority();
+    callback path-changed(int, string);
+    callback add-path();
+    callback browse-path(int);
+    callback remove-path(int);
+    callback select-keep-disk();
     callback start();
     callback stop();
     callback smart-select();
@@ -52,7 +57,7 @@ export component DuplicateAnalysisCard inherits Rectangle {
     callback include-subdirs-changed(bool);
     callback same-mtime-changed(bool);
 
-    height: 560px;
+    height: 600px + Math.max(0, root.paths.length - 2) * 32px;
     min-width: 0px;
     preferred-width: 0px;
     clip: true;
@@ -115,52 +120,129 @@ export component DuplicateAnalysisCard inherits Rectangle {
         }
         Rectangle { height: 1px; background: Theme.line-soft; }
 
-        // 范围与规则
+        // 查重路径：直接编辑，可继续添加多行
+        VerticalLayout {
+            padding-left: 14px;
+            padding-right: 12px;
+            padding-top: 6px;
+            padding-bottom: 4px;
+            spacing: 3px;
+
+            HorizontalLayout {
+                height: 20px;
+                spacing: 8px;
+
+                Text {
+                    text: "查重路径";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "可添加多个磁盘或目录，空行会被忽略";
+                    font-size: 12px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+            }
+
+            for path[index] in root.paths : HorizontalLayout {
+                height: 32px;
+                spacing: 6px;
+
+                TextField {
+                    horizontal-stretch: 1;
+                    text: path;
+                    placeholder: "输入目录路径，例如 D:\\Photos";
+                    enabled: !root.running;
+                    edited(text) => { root.path-changed(index, text); }
+                }
+                AppButton {
+                    label: "浏览";
+                    compact: true;
+                    kind: ButtonKind.ghost;
+                    enabled: !root.running;
+                    clicked => { root.browse-path(index); }
+                }
+                AppButton {
+                    label: "移除";
+                    compact: true;
+                    kind: ButtonKind.ghost;
+                    enabled: !root.running;
+                    clicked => { root.remove-path(index); }
+                }
+            }
+
+            HorizontalLayout {
+                height: 28px;
+                spacing: 8px;
+
+                AppButton {
+                    label: "＋ 添加路径";
+                    compact: true;
+                    kind: ButtonKind.secondary;
+                    enabled: !root.running;
+                    clicked => { root.add-path(); }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: "每行一个目录；扫描时只使用非空路径";
+                    font-size: 12px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // 规则
         HorizontalLayout {
             height: 38px;
             padding-left: 14px;
             padding-right: 12px;
             spacing: 7px;
 
-            Text {
-                width: 120px;
-                text: root.paths.length == 0
-                    ? "查重范围：未选择"
-                    : "查重范围：\{root.paths.length} 个路径";
-                font-size: 13px;
-                color: root.paths.length == 0 ? Theme.faint : Theme.text-2;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            AppButton {
-                label: "管理路径";
-                compact: true;
-                kind: ButtonKind.secondary;
-                clicked => { root.manage-paths(); }
-            }
-            AppButton {
-                label: "磁盘优先级";
-                compact: true;
-                kind: ButtonKind.ghost;
-                clicked => { root.priority(); }
-            }
             Checkbox {
                 width: 92px;
                 label: "包含子目录";
                 checked <=> root.include-subdirs;
+                enabled: !root.running;
                 toggled(checked) => { root.include-subdirs-changed(checked); }
             }
             Checkbox {
                 width: 112px;
                 label: "比较修改时间";
                 checked <=> root.same-mtime;
+                enabled: !root.running;
                 toggled(checked) => { root.same-mtime-changed(checked); }
             }
             SelectField {
                 width: 160px;
                 options: ["同盘：短路径", "同盘：长路径", "同盘：修改早", "同盘：修改新"];
                 current-index: root.keep-rule;
+                enabled: !root.running;
                 selection-changed(index) => { root.keep-rule-changed(index); }
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            Text {
+                text: "本次保留";
+                font-size: 12.5px;
+                color: Theme.text-2;
+                vertical-alignment: center;
+            }
+            SelectField {
+                width: 96px;
+                options: root.disk-order.length == 0 ? ["暂无磁盘"] : root.disk-order;
+                current-index <=> root.keep-disk-index;
+                enabled: root.has-result && root.disk-order.length > 0 && !root.running;
+            }
+            AppButton {
+                label: "勾选其他盘";
+                compact: true;
+                kind: ButtonKind.soft;
+                enabled: root.has-result && root.disk-order.length > 0 && !root.running;
+                clicked => { root.select-keep-disk(); }
             }
         }
 
@@ -175,7 +257,7 @@ export component DuplicateAnalysisCard inherits Rectangle {
                 label: root.running ? "扫描中…" : "开始查重";
                 kind: ButtonKind.primary;
                 compact: true;
-                enabled: !root.running && root.paths.length > 0;
+                enabled: !root.running && root.can-start;
                 clicked => { root.start(); }
             }
             AppButton {

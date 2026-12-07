@@ -114,7 +114,7 @@ export component Sidebar inherits Rectangle {
     in property <[NavEntry]> image: [];
     in property <[NavEntry]> text: [];
     in property <[NavEntry]> backup: [];
-    // 常用：按加入顺序（新的在前），空时不显示整组。
+    // 常用：按工具固定序号排序，空时不显示整组。
     in property <[NavEntry]> favorites: [];
     in property <bool> uses-ffmpeg: false;
     in property <bool> ffmpeg-ready: false;
@@ -170,7 +170,7 @@ export component Sidebar inherits Rectangle {
                 y: 40px;
                 width: parent.width - 80px;
                 height: 16px;
-                text: "r3.3.12 · Rust";
+                text: "r3.3.13 · Rust";
                 font-size: 15px;
                 color: Theme.muted;
                 vertical-alignment: center;
@@ -187,7 +187,7 @@ export component Sidebar inherits Rectangle {
                 width: Theme.nav-width - 1px;
                 spacing: 0px;
 
-                // 常用组置顶：收藏过的工具按加入顺序排，新的在前。
+                // 常用组置顶：收藏过的工具按固定序号排。
                 if root.favorites.length > 0 : NavGroup {
                     title: "常用";
                     entries: root.favorites;

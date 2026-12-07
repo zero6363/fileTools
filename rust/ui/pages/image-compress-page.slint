@@ -52,6 +52,7 @@ export component ImageCompressPage inherits Rectangle {
     callback confirm-options();
     callback clear-list();
     callback remove(int);
+    callback reveal(string);
     callback start();
     callback browse-output();
     callback paste-output();
@@ -127,6 +128,7 @@ export component ImageCompressPage inherits Rectangle {
             filter-index: root.filter-index;
             remove(index) => { root.remove(index); }
             clear => { root.clear-list(); }
+            reveal(path) => { root.reveal(path); }
         }
 
         HorizontalLayout {

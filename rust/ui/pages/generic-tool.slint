@@ -94,6 +94,7 @@ export component GenericToolPage inherits Rectangle {
     callback image-add-files();
     callback image-add-folder();
     callback image-remove(int);
+    callback image-reveal(string);
     callback image-clear();
     callback files-dropped([string]);
     pure callback dropped-files(data-transfer) -> [string];
@@ -204,6 +205,7 @@ export component GenericToolPage inherits Rectangle {
                     loading-text: root.image-loading-text;
                     remove(index) => { root.image-remove(index); }
                     clear => { root.image-clear(); }
+                    reveal(path) => { root.image-reveal(path); }
                 }
             }
 

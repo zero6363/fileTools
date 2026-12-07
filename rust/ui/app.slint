@@ -36,7 +36,7 @@ export component AppWindow inherits Window {
     in-out property <int> current-page: 0;
     in-out property <bool> ffmpeg-ready: false;
 
-    // 常用工具：Rust 按加入顺序维护（新的在前），侧栏「常用」组直接用它。
+    // 常用工具：Rust 按工具固定序号维护，侧栏「常用」组直接用它。
     in-out property <[NavEntry]> favorites: [];
 
     in-out property <bool> dialog-open: false;
@@ -170,7 +170,7 @@ export component AppWindow inherits Window {
     in-out property <bool> image-multithread: true;
     in-out property <bool> image-remember: true;
     in-out property <bool> image-force: false;
-    in-out property <bool> image-enable-log: false;
+    in-out property <bool> image-enable-log: true;
     // ⑳ ReSoBackup：备份 / 恢复两组独立参数
     in-out property <int> rs-mode: 0;
     in-out property <string> rs-backup-source: "";
@@ -323,14 +323,14 @@ export component AppWindow inherits Window {
     in-out property <int> change-dup-folder-sort: 0;
     in-out property <int> change-dup-keep-rule: 0;
     in-out property <[string]> change-dup-disk-order: [];
+    in-out property <int> change-dup-keep-disk-index: 0;
+    in-out property <bool> change-dup-can-start: false;
     in-out property <string> change-dup-target: "";
     in-out property <int> change-dup-selected-count: 0;
     in-out property <int> change-dup-group-count: 0;
     in-out property <string> change-dup-selected-size: "0 B";
     in-out property <string> change-dup-reclaimable: "0 B";
     in-out property <bool> change-dup-folder-merge: true;
-    in-out property <bool> change-dup-path-dialog-open: false;
-    in-out property <bool> change-dup-priority-dialog-open: false;
 
     // ⑧ 专用参数区（与 Python 版一致）
     in-out property <int> vc-mode: 1;
@@ -344,6 +344,8 @@ export component AppWindow inherits Window {
     in-out property <bool> vc-passthrough-ready: false;
     in-out property <bool> vc-encoder-ready: false;
     in-out property <int> vc-concurrency: 1;
+    in-out property <[string]> vc-saved-preset-names: [];
+    in-out property <int> vc-saved-preset-index: 0;
     in-out property <bool> vc-burn: true;
     in-out property <bool> vc-keep-dv: false;
     in-out property <bool> vc-move-success: false;
@@ -369,6 +371,7 @@ export component AppWindow inherits Window {
     callback tool-image-add-folder();
     callback tool-image-remove(int);
     callback tool-image-clear();
+    callback tool-image-reveal(string);
     callback image-open-options();
     callback image-close-options();
     callback image-confirm-options();
@@ -473,17 +476,11 @@ export component AppWindow inherits Window {
     callback change-export-csv();
     callback change-expand-limit();
     callback change-open-folder(int);
-    callback change-dup-manage-paths();
-    callback change-dup-add-path(string);
-    callback change-dup-browse-add-path();
+    callback change-dup-path-changed(int, string);
+    callback change-dup-add-path();
+    callback change-dup-browse-path(int);
     callback change-dup-remove-path(int);
-    callback change-dup-clear-paths();
-    callback change-dup-close-path-dialog();
-    callback change-dup-open-priority();
-    callback change-dup-close-priority();
-    callback change-dup-priority-up(int);
-    callback change-dup-priority-down(int);
-    callback change-dup-priority-reset();
+    callback change-dup-select-keep-disk();
     callback change-dup-start();
     callback change-dup-stop();
     callback change-dup-smart-select();
@@ -512,6 +509,9 @@ export component AppWindow inherits Window {
     callback vc-start();
     callback vc-stop();
     callback vc-concurrency-changed(int);
+    callback vc-apply-preset(int);
+    callback vc-save-preset();
+    callback vc-delete-preset(int);
     callback vc-mode-changed(int);
     callback vc-codec-changed(int);
     callback vc-toggle-select(int, bool);
@@ -1074,6 +1074,7 @@ export component AppWindow inherits Window {
                 confirm-options => { root.image-confirm-options(); }
                 clear-list => { root.tool-image-clear(); }
                 remove(index) => { root.tool-image-remove(index); }
+                reveal(path) => { root.tool-image-reveal(path); }
                 start => { root.image-start(); }
                 browse-output => { root.image-browse-output(); }
                 paste-output => { root.image-paste-output(); }
@@ -1295,14 +1296,14 @@ export component AppWindow inherits Window {
                 dup-folder-sort <=> root.change-dup-folder-sort;
                 dup-keep-rule <=> root.change-dup-keep-rule;
                 dup-disk-order: root.change-dup-disk-order;
+                dup-keep-disk-index <=> root.change-dup-keep-disk-index;
+                dup-can-start: root.change-dup-can-start;
                 dup-target <=> root.change-dup-target;
                 dup-selected-count: root.change-dup-selected-count;
                 dup-group-count: root.change-dup-group-count;
                 dup-selected-size: root.change-dup-selected-size;
                 dup-reclaimable: root.change-dup-reclaimable;
                 dup-folder-merge <=> root.change-dup-folder-merge;
-                dup-path-dialog-open <=> root.change-dup-path-dialog-open;
-                dup-priority-dialog-open <=> root.change-dup-priority-dialog-open;
 
                 browse-root => { root.change-browse-root(); }
                 paste-root => { root.change-paste-root(); }
@@ -1321,17 +1322,11 @@ export component AppWindow inherits Window {
                 expand-limit => { root.change-expand-limit(); }
                 open-folder(index) => { root.change-open-folder(index); }
 
-                dup-manage-paths => { root.change-dup-manage-paths(); }
-                dup-add-path(value) => { root.change-dup-add-path(value); }
-                dup-browse-add-path => { root.change-dup-browse-add-path(); }
+                dup-path-changed(index, value) => { root.change-dup-path-changed(index, value); }
+                dup-add-path => { root.change-dup-add-path(); }
+                dup-browse-path(index) => { root.change-dup-browse-path(index); }
                 dup-remove-path(index) => { root.change-dup-remove-path(index); }
-                dup-clear-paths => { root.change-dup-clear-paths(); }
-                dup-close-path-dialog => { root.change-dup-close-path-dialog(); }
-                dup-open-priority => { root.change-dup-open-priority(); }
-                dup-close-priority => { root.change-dup-close-priority(); }
-                dup-priority-up(index) => { root.change-dup-priority-up(index); }
-                dup-priority-down(index) => { root.change-dup-priority-down(index); }
-                dup-priority-reset => { root.change-dup-priority-reset(); }
+                dup-select-keep-disk => { root.change-dup-select-keep-disk(); }
                 dup-start => { root.change-dup-start(); }
                 dup-stop => { root.change-dup-stop(); }
                 dup-smart-select => { root.change-dup-smart-select(); }
@@ -1480,6 +1475,9 @@ export component AppWindow inherits Window {
                 image-remove(index) => {
                     root.tool-image-remove(index);
                 }
+                image-reveal(path) => {
+                    root.tool-image-reveal(path);
+                }
                 image-clear => {
                     root.tool-image-clear();
                 }
@@ -1513,6 +1511,17 @@ export component AppWindow inherits Window {
                 concurrency <=> root.vc-concurrency;
                 concurrency-changed(value) => {
                     root.vc-concurrency-changed(value);
+                }
+                saved-preset-names <=> root.vc-saved-preset-names;
+                saved-preset-index <=> root.vc-saved-preset-index;
+                apply-preset(index) => {
+                    root.vc-apply-preset(index);
+                }
+                save-preset => {
+                    root.vc-save-preset();
+                }
+                delete-preset(index) => {
+                    root.vc-delete-preset(index);
                 }
                 burn-subtitles <=> root.vc-burn;
                 keep-dv <=> root.vc-keep-dv;

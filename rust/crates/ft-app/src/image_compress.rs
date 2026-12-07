@@ -8,8 +8,11 @@
 //! - 保存模式：0 覆盖 / 1 `_压缩` / 2 输出目录；同名目标自动加 `_2/_3`。
 
 use std::fs;
-use std::io::Write;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::ffmpeg;
 use crate::fsops;
@@ -130,26 +133,37 @@ fn jpeg_app1_segments(data: &[u8]) -> Vec<Vec<u8>> {
     segments
 }
 
-fn copy_jpeg_app1(source: &Path, target: &Path) -> Result<(), String> {
-    let source_data = fs::read(source).map_err(|error| format!("读取 Exif 失败：{error}"))?;
+fn read_prefix(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|error| format!("打开失败：{error}"))?;
+    let mut data = Vec::with_capacity(limit.min(1_048_576) as usize);
+    file.take(limit)
+        .read_to_end(&mut data)
+        .map_err(|error| format!("读取失败：{error}"))?;
+    Ok(data)
+}
+
+fn insert_jpeg_app1(source: &Path, data: &mut Vec<u8>) -> Result<(), String> {
+    // EXIF/XMP 都在 SOS 之前，通常只有几十 KB；SMB 上没必要把整张 17MB JPEG 再读一遍。
+    let source_data = read_prefix(source, 1_048_576)
+        .map_err(|error| format!("读取 Exif 失败：{error}"))?;
     let segments = jpeg_app1_segments(&source_data);
     if segments.is_empty() {
         return Ok(());
     }
-    let target_data = fs::read(target).map_err(|error| format!("读取目标图片失败：{error}"))?;
-    if target_data.len() < 2 || target_data[0] != 0xFF || target_data[1] != 0xD8 {
+    if data.len() < 2 || data[0] != 0xFF || data[1] != 0xD8 {
         return Ok(());
     }
-    if !jpeg_app1_segments(&target_data).is_empty() {
+    if !jpeg_app1_segments(data).is_empty() {
         return Ok(());
     }
-    let mut output = Vec::with_capacity(target_data.len() + segments.iter().map(Vec::len).sum::<usize>());
-    output.extend_from_slice(&target_data[..2]);
+    let mut output = Vec::with_capacity(data.len() + segments.iter().map(Vec::len).sum::<usize>());
+    output.extend_from_slice(&data[..2]);
     for segment in &segments {
         output.extend_from_slice(segment);
     }
-    output.extend_from_slice(&target_data[2..]);
-    fs::write(target, output).map_err(|error| format!("写回 Exif 失败：{error}"))
+    output.extend_from_slice(&data[2..]);
+    *data = output;
+    Ok(())
 }
 
 
@@ -167,9 +181,12 @@ fn ijg_table(quality: u32) -> [u32; 64] {
 }
 
 /// 解析 JPEG 的 DQT 亮度表并反推质量（1–100）；失败返回 None。
+/// 只读文件头 64 KiB：调色板 / DQT 段都在 SOF 之前，没必要把整张图读进内存。
 pub fn estimate_jpeg_quality(path: &Path) -> Option<u8> {
-    let data = fs::read(path).ok()?;
-    let head = &data[..data.len().min(65536)];
+    let file = fs::File::open(path).ok()?;
+    let mut head = Vec::with_capacity(65536);
+    file.take(65536).read_to_end(&mut head).ok()?;
+    let head = head.as_slice();
     if head.len() < 4 || head[0] != 0xFF || head[1] != 0xD8 {
         return None;
     }
@@ -249,18 +266,31 @@ pub fn estimate_jpeg_quality(path: &Path) -> Option<u8> {
     Some(best_quality)
 }
 
-fn is_readonly(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|meta| meta.permissions().readonly())
-        .unwrap_or(false)
-}
-
 /// 动图检测：GIF 多个图像描述符，或 WebP 含 ANIM 块。
 pub fn is_animated(path: &Path) -> bool {
-    let Ok(data) = fs::read(path) else {
+    let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    if data.len() > 3 && &data[0..3] == b"GIF" {
+    // PNG/JPEG 等常见格式只看文件头，不为了判断动图把整张 17MB 图片读一遍。
+    let mut header = [0u8; 16];
+    let Ok(read) = file.read(&mut header) else {
+        return false;
+    };
+    let header = &header[..read];
+    let is_gif = header.len() >= 3 && &header[0..3] == b"GIF";
+    let is_webp = header.len() >= 12
+        && &header[0..4] == b"RIFF"
+        && &header[8..12] == b"WEBP";
+    let is_tiff = header.len() >= 4
+        && ((&header[0..4] == b"II*\0") || (&header[0..4] == b"MM\0*"));
+    if !is_gif && !is_webp && !is_tiff {
+        return false;
+    }
+    let mut data = Vec::new();
+    if file.seek(SeekFrom::Start(0)).is_err() || file.read_to_end(&mut data).is_err() {
+        return false;
+    }
+    if is_gif {
         let mut count = 0;
         let mut index = 13usize;
         while index + 1 < data.len() {
@@ -276,15 +306,10 @@ pub fn is_animated(path: &Path) -> bool {
         }
         return false;
     }
-    if data.len() > 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+    if is_webp {
         return data.windows(4).any(|window| window == b"ANIM");
     }
-    if data.len() > 8
-        && ((&data[0..4] == b"II*\0") || (&data[0..4] == b"MM\0*"))
-    {
-        return tiff_page_count(&data) > 1;
-    }
-    false
+    tiff_page_count(&data) > 1
 }
 
 /// 粗略统计 TIFF 的 IFD 数量；多于 1 个就当作多页/动图。
@@ -354,7 +379,7 @@ fn avoid_collision(target: &Path, source: &Path) -> PathBuf {
     target.to_path_buf()
 }
 
-fn target_path(source: &Path, options: &Options) -> (PathBuf, String) {
+fn target_path_base(source: &Path, options: &Options) -> (PathBuf, String) {
     let src_ext = ext_lower(source);
     let mut ext = if options.to_jpeg && !is_jpeg_ext(&src_ext) {
         "jpg".to_string()
@@ -373,11 +398,97 @@ fn target_path(source: &Path, options: &Options) -> (PathBuf, String) {
         2 => options.outdir.join(format!("{stem}.{ext}")),
         _ => source.with_file_name(format!("{stem}.{ext}")),
     };
+    (candidate, ext)
+}
+
+fn target_path(source: &Path, options: &Options) -> (PathBuf, String) {
+    let (candidate, ext) = target_path_base(source, options);
     (avoid_collision(&candidate, source), ext)
 }
 
+/// 并发前先把目标路径分配好，避免不同目录的同名图片同时选中同一个输出文件。
+///
+/// 网络盘（SMB 映射盘 / UNC）上每次 `path_exists` 都是一次往返；旧实现每张图
+/// 至少查一次，上千张图会在真正开始压缩前卡很久。这里改为每个输出目录只
+/// `read_dir` 一次，后续同名判断全部在内存集合里完成。
+fn plan_targets(files: &[PathBuf], options: &Options) -> Vec<(PathBuf, String)> {
+    let mut reserved = std::collections::HashSet::<String>::new();
+    let mut dir_names = std::collections::HashMap::<PathBuf, std::collections::HashSet<String>>::new();
+    let mut plans = Vec::with_capacity(files.len());
+    for source in files {
+        let (candidate, out_ext) = target_path_base(source, options);
+        if candidate == *source {
+            reserved.insert(candidate.to_string_lossy().to_lowercase());
+            plans.push((candidate, out_ext));
+            continue;
+        }
+        let parent = candidate.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let names = dir_names.entry(parent.clone()).or_insert_with(|| {
+            let mut set = std::collections::HashSet::new();
+            if let Ok(entries) = fs::read_dir(&parent) {
+                for entry in entries.flatten() {
+                    set.insert(entry.file_name().to_string_lossy().to_lowercase());
+                }
+            }
+            set
+        });
+        let stem = candidate
+            .file_stem()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ext = candidate
+            .extension()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_else(|| out_ext.clone());
+        let mut picked = None;
+        for index in 0..10_000 {
+            let current = if index == 0 {
+                candidate.clone()
+            } else {
+                parent.join(format!("{stem}_{}.{ext}", index + 1))
+            };
+            let name = current
+                .file_name()
+                .map(|value| value.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let key = current.to_string_lossy().to_lowercase();
+            if names.contains(&name) || reserved.contains(&key) {
+                continue;
+            }
+            picked = Some((current, key, name));
+            break;
+        }
+        if let Some((target, key, name)) = picked {
+            names.insert(name);
+            reserved.insert(key);
+            plans.push((target, out_ext));
+        } else {
+            plans.push((candidate, out_ext));
+        }
+    }
+    plans
+}
+
+pub fn mozjpeg_available() -> bool {
+    mozjpeg_tools().is_some()
+}
+
 fn mozjpeg_tools() -> Option<(PathBuf, PathBuf)> {
+    // 除了 exe 同目录，也查它的上级目录：debug 版经常放在 output，
+    // 而开发机的 bin\mozjpeg 在项目根目录，避免因此退回极慢的内置编码器。
+    let mut roots: Vec<PathBuf> = Vec::new();
     for root in ffmpeg::app_roots() {
+        if !roots.contains(&root) {
+            roots.push(root.clone());
+        }
+        if let Some(parent) = root.parent() {
+            let parent = parent.to_path_buf();
+            if !roots.contains(&parent) {
+                roots.push(parent);
+            }
+        }
+    }
+    for root in roots {
         let dir = root.join("bin").join("mozjpeg");
         let cjpeg = dir.join("cjpeg.exe");
         let jpegtran = dir.join("jpegtran.exe");
@@ -388,8 +499,38 @@ fn mozjpeg_tools() -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-/// 把任意可解码图片写成 PPM(P6)，给 cjpeg 当输入。
-fn write_ppm(source: &Path, dest: &Path) -> Result<(), String> {
+static OUTPUT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 输出临时文件必须留在目标目录（同卷 rename 才能原子替换），但文件名带
+/// 进程号和序号，避免像固定 `xxx.tmp` 那样每次先 `remove_file` 探测一次——
+/// 在 SMB 上这次“删除不存在的旧临时文件”也是一次网络往返。
+struct OutputTemp(PathBuf);
+
+impl OutputTemp {
+    fn new(target: &Path) -> Self {
+        let ext = target
+            .extension()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let seq = OUTPUT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{ext}.{:08x}-{seq}.tmp", std::process::id());
+        Self(target.with_extension(name))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for OutputTemp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// 把任意可解码图片写成 PPM(P6) 内存块，直接通过 stdin 交给 cjpeg。
+/// 这样 PNG/WebP 转 JPG 不再需要在本机临时目录写 ~72MB/张的 PPM 文件。
+fn ppm_bytes(source: &Path) -> Result<Vec<u8>, String> {
     let image = image::ImageReader::open(source)
         .map_err(|error| format!("打开失败：{error}"))?
         .with_guessed_format()
@@ -397,44 +538,45 @@ fn write_ppm(source: &Path, dest: &Path) -> Result<(), String> {
         .decode()
         .map_err(|error| format!("解码失败：{error}"))?
         .to_rgb8();
-    let mut file = fs::File::create(dest).map_err(|error| format!("写入 PPM 失败：{error}"))?;
-    write!(file, "P6\n{} {}\n255\n", image.width(), image.height())
-        .map_err(|error| format!("写入 PPM 失败：{error}"))?;
-    file.write_all(image.as_raw())
-        .map_err(|error| format!("写入 PPM 失败：{error}"))
+    let header = format!("P6\n{} {}\n255\n", image.width(), image.height());
+    let mut data = Vec::with_capacity(header.len() + image.as_raw().len());
+    data.extend_from_slice(header.as_bytes());
+    data.extend_from_slice(image.as_raw());
+    Ok(data)
 }
 
-fn encode_with_image(source: &Path, dest: &Path, ext: &str, quality: u8) -> Result<(), String> {
+fn encode_with_image_bytes(source: &Path, ext: &str, quality: u8) -> Result<Vec<u8>, String> {
     let image = image::ImageReader::open(source)
         .map_err(|error| format!("打开失败：{error}"))?
         .with_guessed_format()
         .map_err(|error| format!("识别格式失败：{error}"))?
         .decode()
         .map_err(|error| format!("解码失败：{error}"))?;
+    let mut buffer = Vec::new();
     match ext {
         "jpg" | "jpeg" => {
-            let mut output =
-                fs::File::create(dest).map_err(|error| format!("创建文件失败：{error}"))?;
+            let mut output = Cursor::new(&mut buffer);
             let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, quality);
             image
                 .to_rgb8()
                 .write_with_encoder(encoder)
-                .map_err(|error| format!("JPEG 编码失败：{error}"))
+                .map_err(|error| format!("JPEG 编码失败：{error}"))?;
         }
         "png" => image
-            .save_with_format(dest, image::ImageFormat::Png)
-            .map_err(|error| format!("PNG 编码失败：{error}")),
+            .write_to(&mut Cursor::new(&mut buffer), image::ImageFormat::Png)
+            .map_err(|error| format!("PNG 编码失败：{error}"))?,
         "webp" => image
-            .save_with_format(dest, image::ImageFormat::WebP)
-            .map_err(|error| format!("WebP 编码失败：{error}")),
+            .write_to(&mut Cursor::new(&mut buffer), image::ImageFormat::WebP)
+            .map_err(|error| format!("WebP 编码失败：{error}"))?,
         "bmp" => image
-            .save_with_format(dest, image::ImageFormat::Bmp)
-            .map_err(|error| format!("BMP 编码失败：{error}")),
+            .write_to(&mut Cursor::new(&mut buffer), image::ImageFormat::Bmp)
+            .map_err(|error| format!("BMP 编码失败：{error}"))?,
         "tif" | "tiff" => image
-            .save_with_format(dest, image::ImageFormat::Tiff)
-            .map_err(|error| format!("TIFF 编码失败：{error}")),
-        other => Err(format!("不支持的输出格式：{other}")),
+            .write_to(&mut Cursor::new(&mut buffer), image::ImageFormat::Tiff)
+            .map_err(|error| format!("TIFF 编码失败：{error}"))?,
+        other => return Err(format!("不支持的输出格式：{other}")),
     }
+    Ok(buffer)
 }
 
 enum Outcome {
@@ -444,136 +586,358 @@ enum Outcome {
     Readonly,
 }
 
+/// SMB / 杀软可能短暂占用刚写完的临时文件，Windows 重命名会报共享冲突；
+/// 重试几次，避免单张图片因瞬时占用被判失败。
+fn rename_with_retry(from: &Path, to: &Path, options: &Options, seq: usize) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..6 {
+        match fs::rename(from, to) {
+            Ok(()) => {
+                if attempt > 0 {
+                    trace(
+                        options,
+                        format!("[file {seq}] stage=rename success after retry={attempt}"),
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                trace(
+                    options,
+                    format!(
+                        "[file {seq}] stage=rename attempt={} failed error={error}",
+                        attempt + 1
+                    ),
+                );
+                last = Some(error);
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+}
+
 fn compress_one(
+    seq: usize,
     source: &Path,
     options: &Options,
     tools: Option<&(PathBuf, PathBuf)>,
+    target: PathBuf,
+    out_ext: String,
+    before: u64,
+    readonly: bool,
 ) -> Result<Outcome, String> {
     let src_ext = ext_lower(source);
-    let (target, out_ext) = target_path(source, options);
     let target_quality = if options.enable_compress {
         options.quality
     } else {
         100
     };
-    if options.save_mode == 0 && target == source && is_readonly(source) {
+    trace(
+        options,
+        format!("[file {seq}] stage=check readonly/animated start"),
+    );
+    if options.save_mode == 0 && target == source && readonly {
+        trace(options, format!("[file {seq}] stage=check result=readonly"));
         return Ok(Outcome::Readonly);
     }
-    if is_animated(source) {
+    let animated_started = Instant::now();
+    let animated = is_animated(source);
+    trace(
+        options,
+        format!(
+            "[file {seq}] stage=animated result={animated} elapsed={:.1}ms",
+            animated_started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
+    if animated {
         return Ok(Outcome::Animated);
     }
-    let before = fs::metadata(source)
-        .map_err(|error| format!("读取文件大小失败：{error}"))?
-        .len();
     let source_is_jpeg = is_jpeg_ext(&src_ext);
+    trace(
+        options,
+        format!("[file {seq}] stage=quality start source_is_jpeg={source_is_jpeg}"),
+    );
     let existing_quality = if source_is_jpeg {
         estimate_jpeg_quality(source)
     } else {
         None
     };
+    trace(
+        options,
+        format!(
+            "[file {seq}] stage=quality source_is_jpeg={} existing_quality={existing_quality:?}",
+            source_is_jpeg
+        ),
+    );
     if out_ext == "jpg" || out_ext == "jpeg" {
         if !options.force {
             if let Some(quality) = existing_quality {
                 if quality <= target_quality {
+                    trace(
+                        options,
+                        format!(
+                            "[file {seq}] stage=quality skip reason=source_quality<=target quality={quality} target={target_quality}"
+                        ),
+                    );
                     return Ok(Outcome::Passed("源量化质量不高于目标质量"));
                 }
             }
         }
     }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("创建目录失败：{error}"))?;
-    }
-    let temp = target.with_extension(format!(
-        "{}.tmp",
-        target
-            .extension()
-            .map(|value| value.to_string_lossy().to_string())
-            .unwrap_or_default()
-    ));
-    let _ = fs::remove_file(&temp);
-
+    // 输出目录已在批次开始前统一创建；这里不再逐张对网络盘做 create_dir_all。
     let is_jpeg_target = out_ext == "jpg" || out_ext == "jpeg";
     let moz_tools = if options.encoder == 0 { tools } else { None };
     let keep_exif = options.keep_exif && source_is_jpeg && is_jpeg_target;
-    let result = if is_jpeg_target {
+
+    // 先编码到内存：这样 EXIF 注入不需要把已写好的临时文件整张读出来再写回去。
+    // 最终只有一种情况落盘两次：覆盖原图需要同卷临时文件 + rename 原子替换；
+    // 另存/加_压缩目标本来就是新文件，直接写目标一次，不再产生输出临时文件。
+    let mut encoded = if is_jpeg_target {
         if let Some((cjpeg, jpegtran)) = moz_tools {
+            trace(
+                options,
+                format!(
+                    "[file {seq}] stage=encode encoder=mozjpeg source_is_jpeg={source_is_jpeg} quality={target_quality}"
+                ),
+            );
             let ppm = if source_is_jpeg {
                 None
             } else {
-                let ppm = temp.with_extension("ppm");
-                write_ppm(source, &ppm)?;
+                let ppm_started = Instant::now();
+                trace(
+                    options,
+                    format!(
+                        "[file {seq}] stage=ppm start source={} dest=stdin",
+                        source.display()
+                    ),
+                );
+                let ppm = ppm_bytes(source)?;
+                trace(
+                    options,
+                    format!(
+                        "[file {seq}] stage=ppm done bytes={} elapsed={:.1}ms",
+                        ppm.len(),
+                        ppm_started.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
                 Some(ppm)
             };
-            let input = ppm.as_deref().unwrap_or(source);
-            let args: Vec<String> = vec![
+            let mut args: Vec<String> = vec![
                 "-quality".into(),
                 target_quality.to_string(),
                 "-optimize".into(),
                 "-progressive".into(),
-                "-outfile".into(),
-                temp.to_string_lossy().to_string(),
-                input.to_string_lossy().to_string(),
             ];
-            let first = ffmpeg::run(cjpeg, &args);
-            let ok = matches!(&first, Ok((0, _)));
-            if !ok && source_is_jpeg {
+            if ppm.is_none() {
+                args.push(source.to_string_lossy().to_string());
+            }
+            let cjpeg_started = Instant::now();
+            trace(
+                options,
+                format!(
+                    "[file {seq}] stage=cjpeg start input={} output=memory",
+                    if ppm.is_some() {
+                        "stdin(PPM)".to_string()
+                    } else {
+                        source.display().to_string()
+                    }
+                ),
+            );
+            let (code, bytes, text) = if let Some(ppm) = ppm {
+                ffmpeg::run_bytes_with_input(cjpeg, &args, ppm)?
+            } else {
+                ffmpeg::run_bytes(cjpeg, &args)?
+            };
+            trace(
+                options,
+                format!(
+                    "[file {seq}] stage=cjpeg done code={code} bytes={} elapsed={:.1}ms text={text}",
+                    bytes.len(),
+                    cjpeg_started.elapsed().as_secs_f64() * 1000.0
+                ),
+            );
+            if code == 0 && !bytes.is_empty() {
+                bytes
+            } else if source_is_jpeg {
                 let args: Vec<String> = vec![
                     "-optimize".into(),
                     "-copy".into(),
                     "all".into(),
-                    "-outfile".into(),
-                    temp.to_string_lossy().to_string(),
                     source.to_string_lossy().to_string(),
                 ];
-                let (code, text) = ffmpeg::run(jpegtran, &args)?;
-                if code != 0 {
-                    let _ = fs::remove_file(&temp);
+                let jpegtran_started = Instant::now();
+                trace(options, format!("[file {seq}] stage=jpegtran start"));
+                let (code, bytes, text) = ffmpeg::run_bytes(jpegtran, &args)?;
+                trace(
+                    options,
+                    format!(
+                        "[file {seq}] stage=jpegtran done code={code} bytes={} elapsed={:.1}ms text={text}",
+                        bytes.len(),
+                        jpegtran_started.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
+                if code != 0 || bytes.is_empty() {
                     return Err(format!("jpegtran 失败：{text}"));
                 }
-            } else if let Err(error) = first {
-                let _ = fs::remove_file(&temp);
-                return Err(error);
-            } else if !ok {
-                let (_, text) = first.unwrap();
-                let _ = fs::remove_file(&temp);
+                bytes
+            } else {
                 return Err(format!("cjpeg 失败：{text}"));
             }
-            if let Some(ppm) = ppm {
-                let _ = fs::remove_file(ppm);
-            }
         } else {
-            encode_with_image(source, &temp, "jpg", target_quality)?;
+            trace(
+                options,
+                format!("[file {seq}] stage=encode encoder=builtin ext=jpg quality={target_quality}"),
+            );
+            let encode_started = Instant::now();
+            let bytes = encode_with_image_bytes(source, "jpg", target_quality)?;
+            trace(
+                options,
+                format!(
+                    "[file {seq}] stage=encode done encoder=builtin bytes={} elapsed={:.1}ms",
+                    bytes.len(),
+                    encode_started.elapsed().as_secs_f64() * 1000.0
+                ),
+            );
+            bytes
         }
-        true
     } else {
-        encode_with_image(source, &temp, &out_ext, target_quality)?;
-        true
+        trace(
+            options,
+            format!(
+                "[file {seq}] stage=encode encoder=builtin ext={out_ext} quality={target_quality}"
+            ),
+        );
+        let encode_started = Instant::now();
+        let bytes = encode_with_image_bytes(source, &out_ext, target_quality)?;
+        trace(
+            options,
+            format!(
+                "[file {seq}] stage=encode done encoder=builtin bytes={} elapsed={:.1}ms",
+                bytes.len(),
+                encode_started.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
+        bytes
     };
+
     if keep_exif {
-        copy_jpeg_app1(source, &temp)?;
+        let exif_started = Instant::now();
+        trace(options, format!("[file {seq}] stage=exif start"));
+        insert_jpeg_app1(source, &mut encoded)?;
+        trace(
+            options,
+            format!(
+                "[file {seq}] stage=exif done bytes={} elapsed={:.1}ms",
+                encoded.len(),
+                exif_started.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
     }
 
-    let after = fs::metadata(&temp)
-        .map(|meta| meta.len())
-        .map_err(|error| format!("读取临时文件失败：{error}"))?;
-    if !result || after >= before {
-        let _ = fs::remove_file(&temp);
+    let after = encoded.len() as u64;
+    trace(
+        options,
+        format!("[file {seq}] stage=compare after={after} before={before}"),
+    );
+    if after >= before {
+        trace(
+            options,
+            format!(
+                "[file {seq}] stage=compare keep_source after={after} before={before}"
+            ),
+        );
         return Ok(Outcome::Passed(if after == before {
             "压缩后体积未变小"
         } else {
             "压缩后体积更大"
         }));
     }
-    if target != source && fsops::path_exists(&target) {
-        let _ = fs::remove_file(&target);
+
+    let write_started = Instant::now();
+    if target == source {
+        // 覆盖原图：必须同卷临时文件 + rename，保证失败时原图还在。
+        let temp = OutputTemp::new(&target);
+        trace(
+            options,
+            format!(
+                "[file {seq}] stage=write mode=atomic target={} temp={} bytes={after}",
+                target.display(),
+                temp.path().display()
+            ),
+        );
+        fs::write(temp.path(), &encoded)
+            .map_err(|error| format!("写入临时文件失败：{error}"))?;
+        trace(
+            options,
+            format!(
+                "[file {seq}] stage=write mode=atomic done elapsed={:.1}ms",
+                write_started.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
+        let rename_started = Instant::now();
+        trace(
+            options,
+            format!(
+                "[file {seq}] stage=rename start target={} temp={}",
+                target.display(),
+                temp.path().display()
+            ),
+        );
+        rename_with_retry(temp.path(), &target, options, seq)
+            .map_err(|error| format!("替换目标文件失败：{error}"))?;
+        trace(
+            options,
+            format!(
+                "[file {seq}] stage=rename done elapsed={:.1}ms",
+                rename_started.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
+    } else {
+        // 另存/加_压缩：目标是新文件，直接写目标一次；失败时删掉半成品，源文件不动。
+        trace(
+            options,
+            format!(
+                "[file {seq}] stage=write mode=direct target={} bytes={after}",
+                target.display()
+            ),
+        );
+        // create_new 避免和目标目录里刚出现的同名文件互相覆盖；
+        // 只有确认 create_new 成功后才允许在写失败时删除半成品。
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(file) => file,
+            Err(error) => return Err(format!("创建目标文件失败：{error}")),
+        };
+        if let Err(error) = file.write_all(&encoded).and_then(|_| file.flush()) {
+            drop(file);
+            let _ = fs::remove_file(&target);
+            return Err(format!("写入目标文件失败：{error}"));
+        }
+        trace(
+            options,
+            format!(
+                "[file {seq}] stage=write mode=direct done elapsed={:.1}ms",
+                write_started.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
     }
-    fs::rename(&temp, &target).map_err(|error| {
-        let _ = fs::remove_file(&temp);
-        format!("替换目标文件失败：{error}")
-    })?;
     // 统一 JPG 且覆盖原图：旧扩展名文件（如 .png）删除
-    if options.save_mode == 0 && target != source && fsops::path_exists(&source) {
-        let _ = fs::remove_file(source);
+    if options.save_mode == 0 && target != source {
+        let delete_started = Instant::now();
+        let deleted = fs::remove_file(&source);
+        trace(
+            options,
+            format!(
+                "[file {seq}] stage=delete_source result={deleted:?} elapsed={:.1}ms",
+                delete_started.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
     }
     Ok(Outcome::Ok {
         before,
@@ -602,13 +966,15 @@ fn collect(source: &Path, recursive: bool) -> Result<Vec<PathBuf>, String> {
         let mut subdirs = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
+            // Windows 的 DirEntry 已带 FindFirstFile 返回的文件属性；
+            // `symlink_metadata` 会为每个条目再打一次网络往返，SMB 上非常慢。
+            let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if metadata.file_type().is_symlink() {
+            if file_type.is_symlink() {
                 continue;
             }
-            if metadata.is_dir() {
+            if file_type.is_dir() {
                 if recursive {
                     subdirs.push(path);
                 }
@@ -664,19 +1030,135 @@ fn collect_failed_file(source: &Path, options: &Options, log: &mut impl FnMut(St
     }
 }
 
-fn append_compressor_log(message: &str) {
-    let path = std::env::current_exe()
+fn compressor_log_path() -> PathBuf {
+    std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("compressor.log")))
-        .unwrap_or_else(|| PathBuf::from("compressor.log"));
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        .unwrap_or_else(|| PathBuf::from("compressor.log"))
+}
+
+static COMPRESSOR_LOG: OnceLock<Mutex<Option<fs::File>>> = OnceLock::new();
+
+fn compressor_log_handle() -> &'static Mutex<Option<fs::File>> {
+    COMPRESSOR_LOG.get_or_init(|| {
+        let path = compressor_log_path();
+        // 详细日志会累积；单文件超过 8MB 时轮转为 compressor.log.1，
+        // 避免一次排查把用户的磁盘写满，也保留上一轮现场。
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() > 8 * 1024 * 1024 {
+                let rotated = path.with_extension("log.1");
+                let _ = fs::remove_file(&rotated);
+                let _ = fs::rename(&path, &rotated);
+            }
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok();
+        Mutex::new(file)
+    })
+}
+
+fn append_compressor_log(message: &str) {
+    let mut guard = compressor_log_handle()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(file) = guard.as_mut() {
+        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        // 每行立即 flush：排查卡死时，最后一行就是当前阶段，进程被杀也不丢。
         let _ = writeln!(file, "{timestamp} {message}");
+        let _ = file.flush();
     }
+}
+
+/// 供 main 的导入流程写同一条详细日志；调用方自行判断是否开启日志。
+pub fn diag_log(message: impl AsRef<str>) {
+    append_compressor_log(message.as_ref());
+}
+
+pub fn compressor_log_file() -> PathBuf {
+    compressor_log_path()
+}
+
+fn trace(options: &Options, message: impl AsRef<str>) {
+    if options.enable_log {
+        append_compressor_log(&format!(
+            "[T{:?}] {}",
+            std::thread::current().id(),
+            message.as_ref()
+        ));
+    }
+}
+
+fn save_mode_label(mode: i64) -> &'static str {
+    match mode {
+        0 => "覆盖原图",
+        1 => "原路径重命名（加_压缩）",
+        2 => "保存到指定目录",
+        _ => "未知",
+    }
+}
+
+fn path_kind(path: &Path) -> &'static str {
+    let text = path.to_string_lossy();
+    if text.starts_with(r"\\") {
+        "UNC/网络路径"
+    } else if text.as_bytes().get(1) == Some(&b':') {
+        "盘符路径"
+    } else {
+        "相对路径"
+    }
+}
+
+fn log_batch_header(options: &Options, total: usize, workers: usize, tools: Option<&(PathBuf, PathBuf)>, target_quality: u8) {
+    if !options.enable_log {
+        return;
+    }
+    let exe = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let cwd = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let encoder = if options.encoder == 0 {
+        if let Some((cjpeg, jpegtran)) = tools {
+            format!("mozjpeg cjpeg={} jpegtran={}", cjpeg.display(), jpegtran.display())
+        } else {
+            "内置编码器（未找到 bin/mozjpeg）".to_string()
+        }
+    } else {
+        "内置编码器".to_string()
+    };
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    append_compressor_log("================================================================================");
+    append_compressor_log(&format!(
+        "[batch] start {stamp} pid={} os={} arch={}",
+        std::process::id(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    append_compressor_log(&format!("[batch] exe={exe}"));
+    append_compressor_log(&format!("[batch] cwd={cwd}"));
+    append_compressor_log(&format!(
+        "[batch] files={total} workers={workers} save_mode={} outdir={} ({}) target_quality={target_quality}",
+        save_mode_label(options.save_mode),
+        options.outdir.display(),
+        path_kind(&options.outdir)
+    ));
+    append_compressor_log(&format!(
+        "[batch] encoder={encoder} to_jpeg={} keep_exif={} force={} enable_compress={}",
+        options.to_jpeg,
+        options.keep_exif,
+        options.force,
+        options.enable_compress
+    ));
+    append_compressor_log(&format!(
+        "[batch] ppm=stdin log={} fail_collect={} faildir={}",
+        compressor_log_path().display(),
+        options.collect_failed,
+        options.faildir.display()
+    ));
 }
 
 /// 直接处理一份明确文件列表（来自 ⑬ 拖入列表）；返回逐文件状态给界面。
@@ -685,6 +1167,223 @@ pub fn run_files_report(
     files: Vec<PathBuf>,
     log: &mut impl FnMut(String, u8),
     progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<BatchResult, String> {
+    run_files_report_observed(options, files, log, progress, &|_| {})
+}
+
+/// 与 `run_files_report` 相同，但每处理完一张图就回调一次，便于界面逐行更新状态。
+pub fn run_files_report_observed(
+    options: &Options,
+    files: Vec<PathBuf>,
+    log: &mut impl FnMut(String, u8),
+    progress: &(dyn Fn(usize, usize) + Sync),
+    file_done: &(dyn Fn(&FileResult) + Sync),
+) -> Result<BatchResult, String> {
+    run_files_report_inner(options, files, 1, log, progress, &|_| {}, file_done)
+}
+
+/// 多线程版本：`workers` 为实际并发数；日志、进度和逐文件回调仍由协调线程串行触发。
+pub fn run_files_report_concurrent(
+    options: &Options,
+    files: Vec<PathBuf>,
+    workers: usize,
+    log: &mut impl FnMut(String, u8),
+    progress: &(dyn Fn(usize, usize) + Sync),
+    file_started: &(dyn Fn(&Path) + Sync),
+    file_done: &(dyn Fn(&FileResult) + Sync),
+) -> Result<BatchResult, String> {
+    run_files_report_inner(
+        options,
+        files,
+        workers,
+        log,
+        progress,
+        file_started,
+        file_done,
+    )
+}
+
+fn process_one(
+    seq: usize,
+    path: PathBuf,
+    options: &Options,
+    tools: Option<&(PathBuf, PathBuf)>,
+    plan: (PathBuf, String),
+    target_quality: u8,
+) -> (FileResult, String, u8) {
+    let label = path.display().to_string();
+    let file_started = Instant::now();
+    trace(
+        options,
+        format!(
+            "[file {seq}] start source={} ({}) target={} ext={}",
+            path.display(),
+            path_kind(&path),
+            plan.0.display(),
+            plan.1
+        ),
+    );
+    let metadata_started = Instant::now();
+    let metadata = fs::metadata(&path);
+    let before = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+    let readonly = metadata
+        .as_ref()
+        .map(|meta| meta.permissions().readonly())
+        .unwrap_or(false);
+    trace(
+        options,
+        match &metadata {
+            Ok(meta) => format!(
+                "[file {seq}] metadata ok bytes={} readonly={} elapsed={:.1}ms",
+                meta.len(),
+                meta.permissions().readonly(),
+                metadata_started.elapsed().as_secs_f64() * 1000.0
+            ),
+            Err(error) => format!(
+                "[file {seq}] metadata FAILED error={error} elapsed={:.1}ms",
+                metadata_started.elapsed().as_secs_f64() * 1000.0
+            ),
+        },
+    );
+    let quality_started = Instant::now();
+    let source_quality = estimate_jpeg_quality(&path);
+    trace(
+        options,
+        format!(
+            "[file {seq}] source_quality={:?} elapsed={:.1}ms",
+            source_quality,
+            quality_started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
+    let mut target = None;
+    let (status, detail, category, after, quality, message, level) =
+        match compress_one(
+            seq,
+            &path,
+            options,
+            tools,
+            plan.0,
+            plan.1,
+            before,
+            readonly,
+        ) {
+            Ok(Outcome::Ok { after, target: output, .. }) => {
+                if options.save_mode == 0 && output != path {
+                    target = Some(output);
+                }
+                let ratio = if before > 0 {
+                    (1.0 - after as f64 / before as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let detail = format!(
+                    "{} → {}（省 {ratio:.1}%）",
+                    human_size(before),
+                    human_size(after)
+                );
+                (
+                    "完成",
+                    detail.clone(),
+                    1,
+                    Some(after),
+                    Some(target_quality),
+                    format!("✔ {label}　{detail}"),
+                    0,
+                )
+            }
+            Ok(Outcome::Passed(reason)) => {
+                let bigger = reason.contains("体积更大");
+                (
+                    "跳过",
+                    reason.to_string(),
+                    if bigger { 2 } else { 3 },
+                    Some(before),
+                    source_quality,
+                    format!("跳过·{reason}　{label}"),
+                    0,
+                )
+            }
+            Ok(Outcome::Animated) => (
+                "动图",
+                "动图，已跳过".into(),
+                4,
+                Some(before),
+                source_quality,
+                format!("跳过·动图　{label}"),
+                0,
+            ),
+            Ok(Outcome::Readonly) => (
+                "只读",
+                "文件只读，已跳过".into(),
+                5,
+                Some(before),
+                source_quality,
+                format!("跳过·只读　{label}"),
+                0,
+            ),
+            Err(error) => (
+                "失败",
+                error.clone(),
+                6,
+                None,
+                source_quality,
+                format!("✘ {label}：{error}"),
+                2,
+            ),
+        };
+    trace(
+        options,
+        format!(
+            "[file {seq}] done status={status} category={category} before={before} after={:?} elapsed={:.1}ms detail={detail}",
+            after,
+            file_started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
+    (
+        FileResult {
+            path,
+            status,
+            detail,
+            category,
+            before,
+            after,
+            quality,
+            target,
+        },
+        message,
+        level,
+    )
+}
+
+fn record_summary(summary: &mut Summary, item: &FileResult) {
+    match item.category {
+        1 => {
+            summary.ok += 1;
+            summary.saved_bytes +=
+                item.before as i64 - item.after.unwrap_or(item.before) as i64;
+        }
+        2 => summary.bigger += 1,
+        3 => summary.passed += 1,
+        4 => summary.animated += 1,
+        5 => summary.readonly += 1,
+        6 => summary.failed += 1,
+        _ => {}
+    }
+}
+
+enum WorkMessage {
+    Started(usize),
+    Finished(FileResult, String, u8),
+}
+
+fn run_files_report_inner(
+    options: &Options,
+    files: Vec<PathBuf>,
+    workers: usize,
+    log: &mut impl FnMut(String, u8),
+    progress: &(dyn Fn(usize, usize) + Sync),
+    file_started: &(dyn Fn(&Path) + Sync),
+    file_done: &(dyn Fn(&FileResult) + Sync),
 ) -> Result<BatchResult, String> {
     if files.is_empty() {
         log("未找到支持的图片。".into(), 0);
@@ -706,104 +1405,137 @@ pub fn run_files_report(
     };
     if tools.is_none() && options.encoder == 0 {
         log_line(
-            "提示：未找到 bin\\mozjpeg（cjpeg/jpegtran），本次使用内置 JPEG 编码回退。".into(),
+            "警告：未找到 bin\\mozjpeg（cjpeg/jpegtran；已查 exe 同级及上级目录），本次使用内置 JPEG 编码回退，24MP 图片会非常慢。请把 bin\\mozjpeg 放到 exe 同级。".into(),
             2,
         );
     }
-    log_line(
-        format!(
-            "共 {} 张图片，质量 {}，{}，开始处理…",
-            files.len(),
-            if options.enable_compress {
-                options.quality
-            } else {
-                100
-            },
-            if options.to_jpeg {
-                "统一转为 JPG"
-            } else {
-                "保持原格式"
-            }
-        ),
-        0,
-    );
     let total = files.len();
+    let workers = workers.max(1).min(total);
     let target_quality = if options.enable_compress {
         options.quality
     } else {
         100
     };
-    let mut result = BatchResult::default();
-    for (index, path) in files.into_iter().enumerate() {
-        let label = path.display().to_string();
-        let before = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-        let source_quality = estimate_jpeg_quality(&path);
-        let mut target = None;
-        let (status, detail, category, after, quality) = match compress_one(&path, options, tools.as_ref()) {
-            Ok(Outcome::Ok { before, after, target: output }) => {
-                if options.save_mode == 0 && output != path {
-                    target = Some(output);
-                }
-                result.summary.ok += 1;
-                result.summary.saved_bytes += before as i64 - after as i64;
-                let ratio = if before > 0 {
-                    (1.0 - after as f64 / before as f64) * 100.0
-                } else {
-                    0.0
-                };
-                let detail = format!(
-                    "{} → {}（省 {ratio:.1}%）",
-                    human_size(before),
-                    human_size(after)
-                );
-                log_line(format!("✔ {label}　{detail}"), 0);
-                ("完成", detail, 1, Some(after), Some(target_quality))
-            }
-            Ok(Outcome::Passed(reason)) => {
-                let bigger = reason.contains("体积更大");
-                if bigger {
-                    result.summary.bigger += 1;
-                } else {
-                    result.summary.passed += 1;
-                }
-                log_line(format!("跳过·{reason}　{label}"), 0);
-                (
-                    "跳过",
-                    reason.to_string(),
-                    if bigger { 2 } else { 3 },
-                    Some(before),
-                    source_quality,
-                )
-            }
-            Ok(Outcome::Animated) => {
-                result.summary.animated += 1;
-                log_line(format!("跳过·动图　{label}"), 0);
-                ("动图", "动图，已跳过".into(), 4, Some(before), source_quality)
-            }
-            Ok(Outcome::Readonly) => {
-                result.summary.readonly += 1;
-                log_line(format!("跳过·只读　{label}"), 0);
-                ("只读", "文件只读，已跳过".into(), 5, Some(before), source_quality)
-            }
-            Err(error) => {
-                result.summary.failed += 1;
-                log_line(format!("✘ {label}：{error}"), 2);
-                collect_failed_file(&path, options, &mut log_line);
-                ("失败", error, 6, None, source_quality)
-            }
-        };
-        result.files.push(FileResult {
-            path,
-            status,
-            detail,
-            category,
-            before,
-            after,
-            quality,
-            target,
-        });
-        progress(index + 1, total);
+    let batch_started = Instant::now();
+    log_batch_header(options, total, workers, tools.as_ref(), target_quality);
+    if options.enable_log {
+        log_line(
+            format!("详细日志：{}", compressor_log_path().display()),
+            0,
+        );
     }
+    let plan_started = Instant::now();
+    trace(
+        options,
+        format!(
+            "[batch] plan start files={total} outdir={} save_mode={}",
+            options.outdir.display(),
+            save_mode_label(options.save_mode)
+        ),
+    );
+    let plans = plan_targets(&files, options);
+    trace(
+        options,
+        format!(
+            "[batch] plan done count={} elapsed={:.1}ms",
+            plans.len(),
+            plan_started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
+    log_line(
+        format!(
+            "共 {} 张图片，质量 {}，{}{}，开始处理…",
+            total,
+            target_quality,
+            if options.to_jpeg {
+                "统一转为 JPG"
+            } else {
+                "保持原格式"
+            },
+            if workers > 1 {
+                format!("，{workers} 线程并发")
+            } else {
+                String::new()
+            }
+        ),
+        0,
+    );
+
+    let mut result = BatchResult::default();
+    let mut done = 0usize;
+    let mut handle = |item: FileResult, message: String, level: u8| {
+        log_line(message, level);
+        if item.category == 6 {
+            collect_failed_file(&item.path, options, &mut log_line);
+        }
+        record_summary(&mut result.summary, &item);
+        file_done(&item);
+        result.files.push(item);
+        done += 1;
+        progress(done, total);
+    };
+
+    if workers <= 1 {
+        for (seq, (path, plan)) in files.into_iter().zip(plans).enumerate() {
+            file_started(&path);
+            let processed = process_one(seq, path, options, tools.as_ref(), plan, target_quality);
+            handle(processed.0, processed.1, processed.2);
+        }
+    } else {
+        let files = Arc::new(files);
+        let plans = Arc::new(plans);
+        let next = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel::<WorkMessage>();
+        let tools_ref = tools.as_ref();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let files = Arc::clone(&files);
+                let plans = Arc::clone(&plans);
+                let next = Arc::clone(&next);
+                scope.spawn(move || loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= files.len() {
+                        break;
+                    }
+                    let path = files[index].clone();
+                    if tx.send(WorkMessage::Started(index)).is_err() {
+                        break;
+                    }
+                    let processed =
+                        process_one(index, path, options, tools_ref, plans[index].clone(), target_quality);
+                    if tx
+                        .send(WorkMessage::Finished(processed.0, processed.1, processed.2))
+                        .is_err()
+                    {
+                        break;
+                    }
+                });
+            }
+            drop(tx);
+            while let Ok(message) = rx.recv() {
+                match message {
+                    WorkMessage::Started(index) => file_started(&files[index]),
+                    WorkMessage::Finished(item, message, level) => handle(item, message, level),
+                }
+            }
+        });
+    }
+    drop(handle);
+    trace(
+        options,
+        format!(
+            "[batch] done elapsed={:.2}s ok={} bigger={} passed={} animated={} readonly={} failed={} saved_bytes={}",
+            batch_started.elapsed().as_secs_f64(),
+            result.summary.ok,
+            result.summary.bigger,
+            result.summary.passed,
+            result.summary.animated,
+            result.summary.readonly,
+            result.summary.failed,
+            result.summary.saved_bytes
+        ),
+    );
     Ok(result)
 }
 
@@ -927,6 +1659,60 @@ mod tests {
         assert!(!src.exists(), "覆盖原图并换格式时应删除旧 png");
         assert_eq!(result.before, original_len);
         assert!(result.after.unwrap() < result.before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_same_stem_writes_distinct_targets() {
+        let dir = temp_dir("concurrent-same-stem");
+        let out = dir.join("out");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let make = |tint: u8| {
+            image::RgbImage::from_fn(256, 256, |x, y| {
+                image::Rgb([
+                    ((x * 7 + y * 13 + u32::from(tint)) & 0xff) as u8,
+                    ((x * 3 + u32::from(tint)) & 0xff) as u8,
+                    ((y * 5 + u32::from(tint)) & 0xff) as u8,
+                ])
+            })
+        };
+        let first = a.join("same.png");
+        let second = b.join("same.png");
+        make(0).save(&first).unwrap();
+        make(97).save(&second).unwrap();
+        let options = Options {
+            source: first.clone(),
+            save_mode: 2,
+            outdir: out.clone(),
+            to_jpeg: true,
+            quality: 60,
+            force: false,
+            recursive: false,
+            enable_compress: true,
+            keep_exif: false,
+            encoder: 1,
+            collect_failed: false,
+            faildir: PathBuf::from("dist"),
+            enable_log: false,
+        };
+        let mut log = |_message: String, _kind: u8| {};
+        let batch = run_files_report_concurrent(
+            &options,
+            vec![first, second],
+            2,
+            &mut log,
+            &|_done: usize, _total: usize| {},
+            &|_path: &Path| {},
+            &|_item: &FileResult| {},
+        )
+        .unwrap();
+        assert_eq!(batch.summary.ok, 2);
+        assert_eq!(batch.files.len(), 2);
+        assert!(out.join("same.jpg").is_file());
+        assert!(out.join("same_2.jpg").is_file());
         let _ = fs::remove_dir_all(dir);
     }
 

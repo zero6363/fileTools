@@ -31,6 +31,9 @@ export component VideoCompressPage inherits Rectangle {
     in-out property <int> preset-index: 0;
     in-out property <int> concurrency: 1;
     in-out property <bool> encoder-ready: false;
+    /// 自定义模式保存的预设（名称由编码格式 / 质量 / preset 自动生成）
+    in-out property <[string]> saved-preset-names: [];
+    in-out property <int> saved-preset-index: 0;
 
     in-out property <string> output-text: "";
     in-out property <bool> burn-subtitles: true;
@@ -65,6 +68,9 @@ export component VideoCompressPage inherits Rectangle {
     callback mode-changed(int);
     callback codec-changed(int);
     callback concurrency-changed(int);
+    callback apply-preset(int);
+    callback save-preset();
+    callback delete-preset(int);
     callback files-dropped([string]);
     pure callback dropped-files(data-transfer) -> [string];
     callback toggle-select(int, bool);
@@ -182,13 +188,13 @@ export component VideoCompressPage inherits Rectangle {
                     width: 40px;
                     text: "质量";
                     font-size: 15.5px;
-                    color: root.mode-index == 2 ? Theme.text-2 : Theme.faint;
+                    color: (root.mode-index == 1 || root.mode-index == 2) ? Theme.text-2 : Theme.faint;
                     vertical-alignment: center;
                 }
 
                 NumberField {
                     width: 96px;
-                    enabled: root.mode-index == 2;
+                    enabled: root.mode-index == 1 || root.mode-index == 2;
                     value <=> root.quality;
                     minimum: 0;
                     maximum: 63;
@@ -199,13 +205,13 @@ export component VideoCompressPage inherits Rectangle {
                     width: 48px;
                     text: "preset";
                     font-size: 15.5px;
-                    color: root.mode-index == 2 ? Theme.text-2 : Theme.faint;
+                    color: (root.mode-index == 1 || root.mode-index == 2) ? Theme.text-2 : Theme.faint;
                     vertical-alignment: center;
                 }
 
                 SelectField {
                     width: 118px;
-                    enabled: root.mode-index == 2;
+                    enabled: root.mode-index == 1 || root.mode-index == 2;
                     options: root.preset-options;
                     current-index <=> root.preset-index;
                     selection-changed(index) => {
@@ -232,6 +238,64 @@ export component VideoCompressPage inherits Rectangle {
                     changed(value) => {
                         root.concurrency-changed(value);
                     }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: transparent;
+                }
+            }
+
+            // 自定义模式：保存 / 快速套用参数预设
+            if root.mode-index == 2 : HorizontalLayout {
+                height: 32px;
+                spacing: 10px;
+
+                Text {
+                    width: 64px;
+                    text: "我的预设";
+                    font-size: 15.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+
+                if root.saved-preset-names.length == 0 : Text {
+                    horizontal-stretch: 1;
+                    text: "还没有保存的预设，调好参数后点「保存预设」。";
+                    font-size: 12.5px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+
+                if root.saved-preset-names.length > 0 : SelectField {
+                    width: 268px;
+                    enabled: !root.running;
+                    options: root.saved-preset-names;
+                    current-index <=> root.saved-preset-index;
+                }
+
+                AppButton {
+                    label: "应用";
+                    kind: ButtonKind.secondary;
+                    compact: true;
+                    enabled: !root.running && root.saved-preset-names.length > 0;
+                    clicked => { root.apply-preset(root.saved-preset-index); }
+                }
+
+                AppButton {
+                    label: "保存预设";
+                    kind: ButtonKind.secondary;
+                    compact: true;
+                    enabled: !root.running;
+                    clicked => { root.save-preset(); }
+                }
+
+                AppButton {
+                    label: "删除";
+                    kind: ButtonKind.ghost;
+                    compact: true;
+                    enabled: !root.running && root.saved-preset-names.length > 0;
+                    clicked => { root.delete-preset(root.saved-preset-index); }
                 }
 
                 Rectangle {

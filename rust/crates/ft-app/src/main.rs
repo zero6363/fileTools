@@ -91,6 +91,8 @@ static DUP_SCAN_GEN: AtomicU64 = AtomicU64::new(0);
 /// 按文件夹视图每一行对应的真实目录集合，勾选时按行号取用。
 static DUP_FOLDER_TARGETS: LazyLock<Mutex<Vec<Vec<String>>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
+/// 重复分析卡片里的路径输入框内容；输入时只更新这里，避免重建模型打断焦点。
+static DUP_EDIT_PATHS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 /// 查询代际号：重复点击分析时，旧查询结果不能覆盖新结果。
 static CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
 /// Shift 连选的锚点（当前页行号）。
@@ -4406,21 +4408,27 @@ fn hash_plan_sources_text(plan: &hashscan::MergePlan) -> String {
 
 /// 在资源管理器里选中文件。参数分开传，避免 `/select,"..."` 被错误解析后
 /// 打开“文档”或直接调用文件的默认程序。
+///
+/// 网络盘上的 `canonicalize` / `is_file` 可能卡在 SMB 超时，放到后台线程，
+/// 右键菜单点击后界面不会被拖住；错误对话框由 `post_dialog` 负责切回 UI 线程。
 fn reveal_path_in_explorer(path: &Path) {
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let target = hash_plain_path(&target);
-    if !target.is_file() {
-        show_info(
-            "打开文件所在位置",
-            &format!("文件不存在：{}", target.display()),
-        );
-        return;
-    }
-    let text = target.to_string_lossy().replace('/', "\\");
-    let _ = std::process::Command::new("explorer.exe")
-        .arg("/select,")
-        .arg(text)
-        .spawn();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let target = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let target = hash_plain_path(&target);
+        if !target.is_file() {
+            show_info(
+                "打开文件所在位置",
+                &format!("文件不存在：{}", target.display()),
+            );
+            return;
+        }
+        let text = target.to_string_lossy().replace('/', "\\");
+        let _ = std::process::Command::new("explorer.exe")
+            .arg("/select,")
+            .arg(text)
+            .spawn();
+    });
 }
 
 fn hash_relative_display(base: &Path, path: &Path) -> String {
@@ -5247,6 +5255,7 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
             ui.set_vc_overall_text("0%（0/0）".into());
             ui.set_vc_selected_count(0);
             ui.set_vc_all_selected(false);
+            refresh_video_preset_list(ui);
             refresh_video_list(ui);
             refresh_video_param_ui(ui);
         }
@@ -5284,12 +5293,24 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
             ui.set_tool_number(100);
             ui.set_tool_check1(true);
             ui.set_tool_check2(true);
+            // 进入页面时就先提醒，避免列表里堆了几十张图、点开始后才发现
+            // 走的是很慢的内置 JPEG 编码器。
+            if previous != 13
+                && image_options().lock().unwrap().encoder == 0
+                && !image_compress::mozjpeg_available()
+            {
+                show_warning(
+                    "未找到 bin\\mozjpeg（cjpeg/jpegtran）。\n\
+                     本次图片压缩会回退到内置 JPEG 编码器，24MP/高质量图片可能非常慢。\n\
+                     请把 bin\\mozjpeg 放到 exe 同级目录。",
+                );
+            }
         }
         14 => {
             ui.set_tool_text("记录".into());
-            // 三个智能模式默认不勾选，由用户按需开启。
+            // 默认按文件夹分组输出 md 小标题；原图名称仍由用户按需开启。
             ui.set_tool_check1(false);
-            ui.set_tool_check2(false);
+            ui.set_tool_check2(true);
             ui.set_tool_check3(false);
         }
         15 => {
@@ -5729,7 +5750,7 @@ impl Default for ImageOptionsState {
             multithread: true,
             remember: true,
             force: false,
-            enable_log: false,
+            enable_log: true,
         }
     }
 }
@@ -5737,16 +5758,41 @@ impl Default for ImageOptionsState {
 static IMAGE_OPTIONS: OnceLock<Mutex<ImageOptionsState>> = OnceLock::new();
 static IMAGE_START_AFTER_OPTIONS: AtomicBool = AtomicBool::new(false);
 
-fn image_options_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("image-options.json")))
-        .unwrap_or_else(|| PathBuf::from("image-options.json"))
+/// 图片压缩不再在 exe 旁边单独生成 `image-options.json`，而是写入用户目录下
+/// 的统一配置 `%APPDATA%\FileToolbox-Rust\toolbox_config.json` 的 `compress` 分区。
+fn app_settings_path() -> PathBuf {
+    hash_config_dir().join("toolbox_config.json")
 }
 
-fn load_image_options() -> Option<ImageOptionsState> {
-    let text = std::fs::read_to_string(image_options_path()).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+fn load_settings_object() -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(app_settings_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// 旧版图片压缩配置：优先读 exe 同级，也兼容用户目录里曾经生成过的文件。
+fn legacy_image_options_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join("image-options.json"));
+        }
+    }
+    paths.push(hash_config_dir().join("image-options.json"));
+
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        if !unique.iter().any(|existing| existing == &path) {
+            unique.push(path);
+        }
+    }
+    unique
+}
+
+fn image_options_from_value(value: &serde_json::Value) -> Option<ImageOptionsState> {
+    value.as_object()?;
     let defaults = ImageOptionsState::default();
     Some(ImageOptionsState {
         save_mode: value
@@ -5803,15 +5849,49 @@ fn load_image_options() -> Option<ImageOptionsState> {
             .get("force")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(defaults.force),
-        enable_log: value
-            .get("enable_log")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(defaults.enable_log),
+        enable_log: if value
+            .get("log_schema")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+            < 1
+        {
+            // 旧配置没有 log_schema：升级后第一次运行强制打开详细日志，
+            // 避免用户历史配置里的 enable_log=false 把本轮排查能力关掉。
+            true
+        } else {
+            value
+                .get("enable_log")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(defaults.enable_log)
+        },
     })
 }
 
-fn save_image_options(options: &ImageOptionsState) {
-    let value = serde_json::json!({
+/// 返回（图片设置, 来源旧文件）。来源为空表示已经来自用户目录总配置。
+fn load_image_options_with_source() -> (Option<ImageOptionsState>, Option<PathBuf>) {
+    let settings = load_settings_object();
+    if let Some(value) = settings.get("compress") {
+        if let Some(state) = image_options_from_value(value) {
+            return (Some(state), None);
+        }
+    }
+
+    for path in legacy_image_options_paths() {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if let Some(state) = image_options_from_value(&value) {
+            return (Some(state), Some(path));
+        }
+    }
+    (None, None)
+}
+
+fn image_options_json(options: &ImageOptionsState) -> serde_json::Value {
+    serde_json::json!({
         "save_mode": options.save_mode,
         "output_dir": options.output_dir,
         "enable_compress": options.enable_compress,
@@ -5825,14 +5905,47 @@ fn save_image_options(options: &ImageOptionsState) {
         "remember": options.remember,
         "force": options.force,
         "enable_log": options.enable_log,
-    });
-    if let Ok(text) = serde_json::to_string_pretty(&value) {
-        let _ = std::fs::write(image_options_path(), text);
+        "log_schema": 1,
+    })
+}
+
+fn save_image_options(options: &ImageOptionsState) -> bool {
+    let mut root = load_settings_object();
+    root.insert("compress".into(), image_options_json(options));
+    let value = serde_json::Value::Object(root);
+    let Ok(text) = serde_json::to_string_pretty(&value) else {
+        return false;
+    };
+    let path = app_settings_path();
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
     }
+    if std::fs::write(&path, text).is_err() {
+        return false;
+    }
+
+    // 合并成功后清掉旧的 exe 级配置，避免下次又读到旧值、也避免用户误以为它仍在生效。
+    for legacy in legacy_image_options_paths() {
+        if legacy != path {
+            let _ = std::fs::remove_file(legacy);
+        }
+    }
+    true
 }
 
 fn image_options() -> &'static Mutex<ImageOptionsState> {
-    IMAGE_OPTIONS.get_or_init(|| Mutex::new(load_image_options().unwrap_or_default()))
+    IMAGE_OPTIONS.get_or_init(|| {
+        let (loaded, legacy) = load_image_options_with_source();
+        let state = loaded.unwrap_or_default();
+        // 首次升级读到旧 image-options.json 时，自动并入用户目录总配置；
+        // remember=false 表示用户不想记住本次设置，不强行写盘。
+        if legacy.is_some() && state.remember {
+            let _ = save_image_options(&state);
+        }
+        Mutex::new(state)
+    })
 }
 
 fn image_states() -> &'static Mutex<HashMap<PathBuf, String>> {
@@ -5847,6 +5960,22 @@ struct ImageResultInfo {
     category: i32,
 }
 
+/// ⑬ 图片列表的轻量元信息：文件大小、像素尺寸、源 JPEG 质量。
+/// 这些字段都要读文件，不能放在 UI 线程里逐张探测。
+#[derive(Clone, Default)]
+struct ImageMetaInfo {
+    size: Option<u64>,
+    dimensions: Option<(u32, u32)>,
+    quality: Option<u8>,
+}
+
+static IMAGE_META: OnceLock<Mutex<HashMap<PathBuf, ImageMetaInfo>>> = OnceLock::new();
+static IMAGE_META_PROBING: AtomicBool = AtomicBool::new(false);
+
+fn image_meta() -> &'static Mutex<HashMap<PathBuf, ImageMetaInfo>> {
+    IMAGE_META.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 static IMAGE_RESULTS: OnceLock<Mutex<HashMap<PathBuf, ImageResultInfo>>> = OnceLock::new();
 
 fn image_results() -> &'static Mutex<HashMap<PathBuf, ImageResultInfo>> {
@@ -5857,13 +5986,126 @@ static MERGE_DROP_PENDING: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static MERGE_DROP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// ⑬ 图片压缩：资源管理器拖入逐文件事件先攒批。
 static IMAGE_DROP_PENDING: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
-static IMAGE_DROP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 同一批拖入只允许一个攒批线程，避免几百个文件各起一个线程造成 UI 卡顿。
+static IMAGE_DROP_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// ⑧ 编码器探测结果（启动时后台跑一次，NVENC/QSV 需要真跑 0.2 秒验证）。
 static ENCODER_SET: OnceLock<Mutex<Option<encode::EncoderSet>>> = OnceLock::new();
 /// ⑧ 视频压制停止开关：每批开始前清零，用户点「停止」时置位。
 static VC_STOP: OnceLock<AtomicBool> = OnceLock::new();
 /// 用户是否手动改过并发：改过之后不再按显存直通自动重置默认值。
 static VC_CONCURRENCY_TOUCHED: AtomicBool = AtomicBool::new(false);
+/// 正在跨编码格式套用自定义预设：编码格式变化回调会优先消费这份参数，
+/// 避免 Slint 的异步回调在套用后再按默认值重置质量 / preset。
+static VC_PENDING_PRESET: OnceLock<Mutex<Option<VideoPreset>>> = OnceLock::new();
+
+/// ⑧ 自定义模式保存的编码预设：编码格式 + 质量 + preset。
+#[derive(Clone)]
+struct VideoPreset {
+    name: String,
+    codec: i32,
+    quality: i32,
+    preset: String,
+}
+
+static VIDEO_PRESETS: OnceLock<Mutex<Vec<VideoPreset>>> = OnceLock::new();
+
+fn encode_presets_path() -> PathBuf {
+    hash_config_dir().join("encode_presets.json")
+}
+
+fn load_video_presets() -> Vec<VideoPreset> {
+    let Ok(text) = fs::read_to_string(encode_presets_path()) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut presets: Vec<VideoPreset> = Vec::new();
+    for item in items {
+        let Some(name) = item.get("name").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let Some(codec) = item.get("codec").and_then(|value| value.as_i64()) else {
+            continue;
+        };
+        let Some(quality) = item.get("quality").and_then(|value| value.as_i64()) else {
+            continue;
+        };
+        let Some(preset) = item.get("preset").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let preset = preset.trim();
+        if !matches!(codec, 0 | 1) || !(0..=63).contains(&quality) || preset.is_empty() {
+            continue;
+        }
+        if presets.iter().any(|saved| {
+            saved.codec == codec as i32
+                && saved.quality == quality as i32
+                && saved.preset == preset
+        }) {
+            continue;
+        }
+        presets.push(VideoPreset {
+            name: name.to_string(),
+            codec: codec as i32,
+            quality: quality as i32,
+            preset: preset.to_string(),
+        });
+    }
+    presets
+}
+
+fn save_video_presets(presets: &[VideoPreset]) -> Result<(), String> {
+    let array: Vec<serde_json::Value> = presets
+        .iter()
+        .map(|preset| {
+            serde_json::json!({
+                "name": preset.name.as_str(),
+                "codec": preset.codec,
+                "quality": preset.quality,
+                "preset": preset.preset.as_str(),
+            })
+        })
+        .collect();
+    let text = serde_json::to_string_pretty(&serde_json::Value::Array(array))
+        .map_err(|error| format!("序列化视频预设失败：{error}"))?;
+    fs::create_dir_all(hash_config_dir())
+        .map_err(|error| format!("创建配置目录失败：{error}"))?;
+    fs::write(encode_presets_path(), text)
+        .map_err(|error| format!("保存视频预设失败：{error}"))
+}
+
+fn video_presets() -> &'static Mutex<Vec<VideoPreset>> {
+    VIDEO_PRESETS.get_or_init(|| Mutex::new(load_video_presets()))
+}
+
+fn vc_pending_preset() -> &'static Mutex<Option<VideoPreset>> {
+    VC_PENDING_PRESET.get_or_init(|| Mutex::new(None))
+}
+
+fn refresh_video_preset_list(ui: &AppWindow) {
+    let names: Vec<slint::SharedString> = {
+        let presets = video_presets().lock().unwrap();
+        presets
+            .iter()
+            .map(|preset| preset.name.as_str().into())
+            .collect()
+    };
+    let len = names.len() as i32;
+    ui.set_vc_saved_preset_names(ModelRc::new(VecModel::from(names)));
+    if len == 0 {
+        ui.set_vc_saved_preset_index(0);
+    } else {
+        ui.set_vc_saved_preset_index(ui.get_vc_saved_preset_index().clamp(0, len - 1));
+    }
+}
 
 fn vc_stop() -> &'static AtomicBool {
     VC_STOP.get_or_init(|| AtomicBool::new(false))
@@ -6023,7 +6265,7 @@ fn append_image_items(files: &[PathBuf]) -> usize {
     }
     drop(states);
     if added > 0 {
-        all.sort_by(|a, b| fsops::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+        all.sort_by_cached_key(|path| fsops::natural_key(&path.to_string_lossy()));
     }
     added
 }
@@ -6038,9 +6280,71 @@ fn short_size(bytes: u64) -> String {
     }
 }
 
+/// 读取单张图片的轻量元信息。只允许后台线程调用，避免在 UI 线程读盘。
+fn probe_image_meta(path: &Path) -> ImageMetaInfo {
+    let size = fs::metadata(path).ok().map(|meta| meta.len());
+    let dimensions = image::ImageReader::open(path)
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok());
+    let quality = image_compress::estimate_jpeg_quality(path);
+    ImageMetaInfo {
+        size,
+        dimensions,
+        quality,
+    }
+}
+
+/// 后台补齐列表里还没有探测过的图片元信息。
+/// 只允许一个探测线程；探测期间新增的文件会在下一次刷新时继续补。
+fn ensure_image_meta_probe(weak: slint::Weak<AppWindow>) {
+    // 压缩期间不再排队读网络盘：测尺寸/质量会额外开 2–3 个句柄，和 8 路压缩抢 SMB。
+    if weak
+        .upgrade()
+        .map(|ui| ui.get_tool_running())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let missing: Vec<PathBuf> = {
+        let files = image_items_snapshot();
+        let meta = image_meta().lock().unwrap();
+        files
+            .into_iter()
+            .filter(|path| !meta.contains_key(path))
+            .collect()
+    };
+    if missing.is_empty() || IMAGE_META_PROBING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let probed: Vec<(PathBuf, ImageMetaInfo)> = missing
+            .into_iter()
+            .map(|path| {
+                let info = probe_image_meta(&path);
+                (path, info)
+            })
+            .collect();
+        {
+            let mut meta = image_meta().lock().unwrap();
+            for (path, info) in probed {
+                meta.insert(path, info);
+            }
+        }
+        IMAGE_META_PROBING.store(false, Ordering::SeqCst);
+        let worker = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = worker.upgrade() {
+                refresh_image_list(&ui);
+            }
+        });
+    });
+}
+
 /// 图片列表：文件名 / 路径 / 大小 / 量化质量 / 压缩后大小 / 节省 / 状态。
 fn build_image_rows(files: &[PathBuf]) -> Vec<ImageItem> {
     let results = image_results().lock().unwrap().clone();
+    let meta_map = image_meta().lock().unwrap().clone();
+    let states = image_states().lock().unwrap().clone();
     files
         .iter()
         .map(|path| {
@@ -6053,18 +6357,23 @@ fn build_image_rows(files: &[PathBuf]) -> Vec<ImageItem> {
                 .map(|value| value.to_string_lossy().to_uppercase())
                 .unwrap_or_else(|| "—".into());
             let info = results.get(path).cloned().unwrap_or_default();
+            let meta = meta_map.get(path);
             let before = info
                 .before
-                .unwrap_or_else(|| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0));
+                .or_else(|| meta.and_then(|value| value.size))
+                .unwrap_or(0);
             let size = if before > 0 { short_size(before) } else { String::new() };
-            let resolution = image::ImageReader::open(path)
-                .ok()
-                .and_then(|reader| reader.into_dimensions().ok())
+            let resolution = meta
+                .and_then(|value| value.dimensions)
                 .map(|(width, height)| format!("{width}×{height}"))
-                .unwrap_or_else(|| "读取失败".into());
-            let source_quality = info
-                .quality
-                .or_else(|| image_compress::estimate_jpeg_quality(path));
+                .unwrap_or_else(|| {
+                    if meta.is_some() {
+                        "读取失败".into()
+                    } else {
+                        "读取中…".into()
+                    }
+                });
+            let source_quality = info.quality.or_else(|| meta.and_then(|value| value.quality));
             let quality = source_quality
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "—".into());
@@ -6105,9 +6414,7 @@ fn build_image_rows(files: &[PathBuf]) -> Vec<ImageItem> {
                 resolution: resolution.into(),
                 format: format.into(),
                 size: size.into(),
-                status: image_states()
-                    .lock()
-                    .unwrap()
+                status: states
                     .get(path)
                     .cloned()
                     .unwrap_or_else(|| "待压缩".into())
@@ -6153,65 +6460,122 @@ fn refresh_image_list(ui: &AppWindow) {
         )
         .into(),
     );
+    ensure_image_meta_probe(ui.as_weak());
 }
 
 /// ⑬ 拖入 / 添加图片：文件直接收，文件夹按「递归子目录」勾选展开。
+///
+/// 映射盘 / UNC 上每个 `metadata` 都是一次网络往返；旧实现把这一步放在 UI
+/// 线程，一次拖入上百张图就会「未响应」。这里把类型判断和目录展开全部放到
+/// 后台线程，UI 只负责亮起「正在读取」并接收最终列表。
 fn add_image_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
     let Some(ui) = weak.upgrade() else { return; };
     if ui.get_tool_running() || ui.get_tool_image_loading() {
         return;
     }
-    let mut files = Vec::new();
-    let mut dirs = Vec::new();
-    let mut ignored = 0usize;
-    for path in paths {
-        if path.is_file() {
-            if image_compress::is_image_file(&path) {
-                files.push(path);
-            } else {
-                ignored += 1;
-            }
-        } else if path.is_dir() {
-            dirs.push(path);
-        } else {
-            ignored += 1;
-        }
-    }
-    let recursive = true; // 文件夹一律遍历子文件夹（用户要求）。
-    if dirs.is_empty() {
-        if files.is_empty() {
-            ui.set_tool_status(format!("没有可添加的图片（忽略 {ignored} 个非图片/无效项）。").into());
-            return;
-        }
-        append_image_items(&files);
-        refresh_image_list(&ui);
-        ui.set_tool_status(format!("已添加图片；共 {} 张，点「一键压缩」。", image_items_snapshot().len()).into());
-        return;
-    }
-
     ui.set_tool_image_loading(true);
-    ui.set_tool_image_loading_text("正在读取文件夹中的图片…".into());
+    ui.set_tool_image_loading_text("正在读取图片信息…".into());
     let worker = weak.clone();
+    let log_enabled = ui.get_image_enable_log();
+    let path_count = paths.len();
     std::thread::spawn(move || {
+        let import_started = std::time::Instant::now();
+        if log_enabled {
+            image_compress::diag_log(format!(
+                "[import] start paths={path_count} log={}",
+                image_compress::compressor_log_file().display()
+            ));
+        }
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        let mut ignored = 0usize;
+        for path in paths {
+            if log_enabled {
+                image_compress::diag_log(format!("[import] metadata start path={}", path.display()));
+            }
+            let metadata_started = std::time::Instant::now();
+            let metadata = fs::metadata(&path);
+            if log_enabled {
+                image_compress::diag_log(format!(
+                    "[import] metadata path={} result={} elapsed={:.1}ms",
+                    path.display(),
+                    match &metadata {
+                        Ok(meta) if meta.is_file() => "file".to_string(),
+                        Ok(_) => "dir".to_string(),
+                        Err(error) => format!("error={error}"),
+                    },
+                    metadata_started.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
+            match metadata {
+                Ok(meta) if meta.is_file() => {
+                    if image_compress::is_image_file(&path) {
+                        files.push(path);
+                    } else {
+                        ignored += 1;
+                    }
+                }
+                Ok(meta) if meta.is_dir() => dirs.push(path),
+                _ => ignored += 1,
+            }
+        }
+        let recursive = true; // 文件夹一律遍历子文件夹（用户要求）。
         let mut found = files;
         let mut skipped = ignored;
         for dir in dirs {
-            match image_compress::collect_images(&dir, recursive) {
-                Ok(mut list) => found.append(&mut list),
-                Err(_) => skipped += 1,
+            let collect_started = std::time::Instant::now();
+            if log_enabled {
+                image_compress::diag_log(format!("[import] collect start dir={}", dir.display()));
             }
+            match image_compress::collect_images(&dir, recursive) {
+                Ok(mut list) => {
+                    if log_enabled {
+                        image_compress::diag_log(format!(
+                            "[import] collect dir={} found={} elapsed={:.1}ms",
+                            dir.display(),
+                            list.len(),
+                            collect_started.elapsed().as_secs_f64() * 1000.0
+                        ));
+                    }
+                    found.append(&mut list);
+                }
+                Err(error) => {
+                    skipped += 1;
+                    if log_enabled {
+                        image_compress::diag_log(format!(
+                            "[import] collect FAILED dir={} error={error} elapsed={:.1}ms",
+                            dir.display(),
+                            collect_started.elapsed().as_secs_f64() * 1000.0
+                        ));
+                    }
+                }
+            }
+        }
+        if log_enabled {
+            image_compress::diag_log(format!(
+                "[import] done found={} ignored={} elapsed={:.1}ms",
+                found.len(),
+                skipped,
+                import_started.elapsed().as_secs_f64() * 1000.0
+            ));
         }
         let worker_ui = worker.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = worker_ui.upgrade() {
-                append_image_items(&found);
+                let added = append_image_items(&found);
                 ui.set_tool_image_loading(false);
                 ui.set_tool_image_loading_text("".into());
                 refresh_image_list(&ui);
                 let count = image_items_snapshot().len();
-                ui.set_tool_status(
-                    format!("已添加图片；共 {count} 张，点「一键压缩」（忽略 {skipped} 个非图片/无效项）。").into(),
-                );
+                if added == 0 {
+                    ui.set_tool_status(
+                        format!("没有新增图片（忽略 {skipped} 个非图片/无效项）；当前共 {count} 张。").into(),
+                    );
+                } else {
+                    ui.set_tool_status(
+                        format!("已添加 {added} 张；当前共 {count} 张，点「一键压缩」（忽略 {skipped} 个非图片/无效项）。").into(),
+                    );
+                }
             }
         });
     });
@@ -6645,6 +7009,29 @@ fn refresh_video_param_ui(ui: &AppWindow) {
     ui.set_vc_preset_options(ModelRc::new(VecModel::from(options)));
     ui.set_vc_preset(preset.into());
     ui.set_vc_preset_index(index);
+}
+
+/// 把一条已保存预设写入界面：按当前编码器重建选项，再覆盖成预设里的质量 / preset。
+fn apply_video_preset(ui: &AppWindow, preset: &VideoPreset) {
+    refresh_video_param_ui(ui);
+    ui.set_vc_quality(preset.quality.clamp(0, 63));
+    let options = ui.get_vc_preset_options();
+    if let Some(index) = options
+        .iter()
+        .position(|value| value.as_str() == preset.preset.as_str())
+    {
+        ui.set_vc_preset(preset.preset.clone().into());
+        ui.set_vc_preset_index(index as i32);
+        ui.set_tool_status(format!("已应用预设：{}", preset.name).into());
+    } else {
+        ui.set_tool_status(
+            format!(
+                "已应用预设「{}」，但 preset「{}」不适用于当前编码器，已保留默认 preset。",
+                preset.name, preset.preset
+            )
+            .into(),
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -7221,16 +7608,19 @@ fn queue_dropped_merge(weak: &slint::Weak<AppWindow>, path: PathBuf) {
     });
 }
 
-/// ⑬：资源管理器多选拖入同样逐个文件发事件，先攒 200ms 再一次性添加。
+/// ⑬：资源管理器多选拖入是逐文件事件，先攒 200ms 再一次性添加。
+/// 整批只起一个攒批线程；否则几百个文件就会瞬间创建几百个 sleep 线程。
 fn queue_dropped_image(weak: &slint::Weak<AppWindow>, path: PathBuf) {
     image_drop_pending().lock().unwrap().push(path);
-    let epoch = IMAGE_DROP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    if IMAGE_DROP_TIMER_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let weak = weak.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if IMAGE_DROP_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
-            return;
-        }
+        std::thread::sleep(Duration::from_millis(200));
+        // 先放开“攒批中”，保证这段时间新到的文件要么被本次 take 走，
+        // 要么能自己再起下一批，不会丢。
+        IMAGE_DROP_TIMER_ACTIVE.store(false, Ordering::SeqCst);
         let paths = std::mem::take(&mut *image_drop_pending().lock().unwrap());
         if paths.is_empty() {
             return;
@@ -7769,6 +8159,15 @@ fn start_image_compress(weak: &slint::Weak<AppWindow>) {
         faildir: PathBuf::from(state.fail_dir.trim()),
         enable_log: state.enable_log,
     };
+    // 勾选“多线程”时按逻辑核心数并发，最多 8 路，避免大量 24MP 图片同时解码把内存打满。
+    let workers = if state.multithread {
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+    } else {
+        1
+    };
 
     ui.set_tool_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
     ui.set_tool_running(true);
@@ -7778,36 +8177,104 @@ fn start_image_compress(weak: &slint::Weak<AppWindow>) {
     {
         let mut states = image_states().lock().unwrap();
         states.clear();
-        for path in &files {
-            states.insert(path.clone(), "待压缩".into());
+        for (index, path) in files.iter().enumerate() {
+            states.insert(
+                path.clone(),
+                if index < workers {
+                    "压缩中…".into()
+                } else {
+                    "排队中".into()
+                },
+            );
         }
     }
     image_results().lock().unwrap().clear();
     refresh_image_list(&ui);
 
     let worker = weak.clone();
+    let log_path = image_compress::compressor_log_file();
+    let log_enabled = options.enable_log;
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        let logger = worker.clone();
-        let mut log = move |message: String, level: u8| push_tool_log(&logger, message, i32::from(level));
+        let mut image_log = ToolLogBatch::new(worker.clone());
         let progress_worker = worker.clone();
+        let progress_state = Arc::new(Mutex::new((Instant::now(), -1i32)));
         let progress = move |done: usize, total: usize| {
             let percent = if total == 0 {
                 0
             } else {
                 ((done as f64 / total as f64) * 100.0).round() as i32
             };
+            let should_send = {
+                let mut state = progress_state.lock().unwrap();
+                let changed = percent != state.1;
+                let due = state.0.elapsed() >= Duration::from_millis(200);
+                if changed && (due || percent >= 100) {
+                    state.0 = Instant::now();
+                    state.1 = percent;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !should_send {
+                return;
+            }
             let text = format!("{done}/{total}（{percent}%）");
             let ui_worker = progress_worker.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_worker.upgrade() {
                     ui.set_image_progress(percent.clamp(0, 100));
                     ui.set_image_progress_text(text.into());
+                    refresh_image_list(&ui);
                 }
             });
         };
-        push_tool_log(&worker, format!("开始压缩：共 {} 张图片。", files.len()), 0);
-        let result = image_compress::run_files_report(&options, files, &mut log, &progress);
+        let file_done = move |item: &image_compress::FileResult| {
+            let key = item.target.clone().unwrap_or_else(|| item.path.clone());
+            image_states()
+                .lock()
+                .unwrap()
+                .insert(item.path.clone(), item.status.into());
+            image_results().lock().unwrap().insert(
+                key,
+                ImageResultInfo {
+                    quality: item.quality,
+                    before: Some(item.before),
+                    after: item.after,
+                    category: item.category,
+                },
+            );
+        };
+        let file_started = move |path: &Path| {
+            image_states()
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf(), "压缩中…".into());
+        };
+        let result = {
+            let mut log = |message: String, level: u8| image_log.push(message, level);
+            if workers > 1 {
+                image_compress::run_files_report_concurrent(
+                    &options,
+                    files,
+                    workers,
+                    &mut log,
+                    &progress,
+                    &file_started,
+                    &file_done,
+                )
+            } else {
+                image_compress::run_files_report_observed(
+                    &options,
+                    files,
+                    &mut log,
+                    &progress,
+                    &file_done,
+                )
+            }
+        };
+        image_log.flush();
         let result_worker = worker.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = result_worker.upgrade() else { return };
@@ -7862,16 +8329,21 @@ fn start_image_compress(weak: &slint::Weak<AppWindow>) {
                         summary.passed,
                         summary.failed
                     );
+                    let log_note = if log_enabled {
+                        format!("详细日志：{}", log_path.display())
+                    } else {
+                        "详细日志未开启：请在“操作选项”勾选“开启详细日志（compressor.log）”。".to_string()
+                    };
                     ui.set_tool_status(status.clone().into());
                     push_tool_log(
                         &result_worker,
                         format!(
-                            "处理结束：耗时 {:.2} 秒；{status}",
+                            "处理结束：耗时 {:.2} 秒；{status}；{log_note}",
                             started.elapsed().as_secs_f64()
                         ),
                         0,
                     );
-                    show_info("完成", &format!("{status}\n详情见日志。"));
+                    show_info("完成", &format!("{status}\n{log_note}"));
                 }
                 Err(error) => {
                     ui.set_tool_status(format!("处理失败：{error}").into());
@@ -8358,6 +8830,42 @@ fn push_tool_log_batch(weak: &slint::Weak<AppWindow>, batch: Vec<LogLine>) {
             ui.set_tool_logs(ModelRc::new(VecModel::from(lines)));
         }
     });
+}
+
+/// 图片压缩逐文件日志很多，按 80 条 / 200ms 合并成一次 UI 刷新。
+/// 否则每张图都 invoke 一次、每次都重建整份日志模型，事件循环会被堵死。
+struct ToolLogBatch {
+    weak: slint::Weak<AppWindow>,
+    pending: Vec<LogLine>,
+    last: Instant,
+}
+
+impl ToolLogBatch {
+    fn new(weak: slint::Weak<AppWindow>) -> Self {
+        Self {
+            weak,
+            pending: Vec::new(),
+            last: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, message: impl Into<slint::SharedString>, level: u8) {
+        let time = chrono::Local::now().format("%H:%M:%S").to_string();
+        self.pending
+            .push(make_log_line(time.into(), message.into(), i32::from(level)));
+        if self.pending.len() >= 80 || self.last.elapsed() >= Duration::from_millis(200) {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.pending);
+        self.last = Instant::now();
+        push_tool_log_batch(&self.weak, batch);
+    }
 }
 
 /// 大批量逐个文件写日志时，按 80 条 / 200ms 合并成一次 UI 刷新，
@@ -10010,7 +10518,8 @@ fn restore_window_state(_ui: &AppWindow) {}
 
 // ---------------------------------------------------------------------------
 // 常用工具：侧栏「常用」组 + 页头收藏星
-// 收藏顺序存在 %APPDATA%\FileToolbox-Rust\favorites.txt（一行一个页码，新的在前）。
+// 收藏的页码存在 %APPDATA%\FileToolbox-Rust\favorites.txt（一行一个页码）；
+// 展示与落盘都按工具固定序号（导航数组顺序）排列，与添加先后无关。
 // ---------------------------------------------------------------------------
 
 static FAVORITES: OnceLock<Mutex<Vec<i32>>> = OnceLock::new();
@@ -10069,10 +10578,28 @@ fn favorite_mask(pages: &[i32]) -> Vec<bool> {
     mask
 }
 
-/// 把收藏同步到界面：侧栏「常用」组（按加入顺序）+ 星标遮挡表。
+/// 收藏页码按工具目录顺序（固定序号）排列；目录里找不到的页码排最后。
+fn sort_pages_by_catalog(pages: &mut [i32], catalog: &[NavEntry]) {
+    pages.sort_by_key(|page| {
+        catalog
+            .iter()
+            .position(|entry| entry.page == *page)
+            .unwrap_or(usize::MAX)
+    });
+}
+
+/// 收藏统一按工具固定序号（导航数组里的顺序）排列，与收藏先后无关。
+fn sort_favorite_pages(ui: &AppWindow, pages: &mut [i32]) {
+    let catalog = nav_catalog(ui);
+    sort_pages_by_catalog(pages, &catalog);
+}
+
+/// 把收藏同步到界面：侧栏「常用」组（按固定序号）+ 星标遮挡表。
 fn apply_favorites(ui: &AppWindow, pages: &[i32]) {
     let catalog = nav_catalog(ui);
-    let entries: Vec<NavEntry> = pages
+    let mut ordered = pages.to_vec();
+    sort_pages_by_catalog(&mut ordered, &catalog);
+    let entries: Vec<NavEntry> = ordered
         .iter()
         .filter_map(|page| catalog.iter().find(|entry| entry.page == *page).cloned())
         .collect();
@@ -10093,8 +10620,9 @@ fn toggle_favorite(ui: &AppWindow, page: i32) {
         Some(index) => {
             pages.remove(index);
         }
-        None => pages.insert(0, page),
+        None => pages.push(page),
     }
+    sort_favorite_pages(ui, &mut *pages);
     save_favorites(&pages);
     let snapshot = pages.clone();
     drop(pages);
@@ -10194,19 +10722,53 @@ fn load_dup_paths() -> Vec<String> {
     read_line_list("duplicate_roots.txt")
 }
 
-fn save_dup_paths(ui: &AppWindow, paths: &[String]) -> Result<(), String> {
-    write_line_list("duplicate_roots.txt", paths)?;
-    let values: Vec<slint::SharedString> = paths.iter().map(|path| path.as_str().into()).collect();
+fn normalize_dup_paths(values: &[String]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for raw in values {
+        let value = raw.trim().trim_matches('"');
+        if value.is_empty() || paths.iter().any(|item: &String| item.eq_ignore_ascii_case(value)) {
+            continue;
+        }
+        paths.push(value.to_string());
+    }
+    paths
+}
+
+fn dup_path_disks(paths: &[String]) -> Vec<String> {
+    let mut disks = Vec::new();
+    for path in paths {
+        let disk = duplicates::disk_of_path(path);
+        if !disk.is_empty() && !disks.iter().any(|item: &String| item.eq_ignore_ascii_case(&disk)) {
+            disks.push(disk);
+        }
+    }
+    disks
+}
+
+fn set_dup_path_models(ui: &AppWindow, paths: &[String]) {
+    let mut visible = paths.to_vec();
+    if visible.is_empty() {
+        visible.push(String::new());
+    }
+    *DUP_EDIT_PATHS.lock().unwrap() = visible.clone();
+    let values: Vec<slint::SharedString> = visible.iter().map(|path| path.as_str().into()).collect();
     ui.set_change_dup_paths(ModelRc::new(VecModel::from(values)));
+    ui.set_change_dup_can_start(
+        visible.iter().any(|path| !path.trim().is_empty()),
+    );
+    set_dup_disk_order(ui, &dup_path_disks(&normalize_dup_paths(&visible)));
+    ui.set_change_dup_keep_disk_index(0);
+}
+
+fn persist_dup_paths(paths: &[String]) -> Result<(), String> {
+    let normalized = normalize_dup_paths(paths);
+    write_line_list("duplicate_roots.txt", &normalized)
+}
+
+fn save_dup_paths(ui: &AppWindow, paths: &[String]) -> Result<(), String> {
+    persist_dup_paths(paths)?;
+    set_dup_path_models(ui, paths);
     Ok(())
-}
-
-fn load_dup_priority() -> Vec<String> {
-    read_line_list("duplicate_priority.txt")
-}
-
-fn save_dup_priority(order: &[String]) -> Result<(), String> {
-    write_line_list("duplicate_priority.txt", order)
 }
 
 fn load_dup_int(name: &str, default: i32) -> i32 {
@@ -10228,8 +10790,7 @@ fn set_dup_disk_order(ui: &AppWindow, order: &[String]) {
 
 fn init_duplicate_page(ui: &AppWindow) {
     let paths = load_dup_paths();
-    let values: Vec<slint::SharedString> = paths.iter().map(|path| path.as_str().into()).collect();
-    ui.set_change_dup_paths(ModelRc::new(VecModel::from(values)));
+    set_dup_path_models(ui, &paths);
     ui.set_change_dup_include_subdirs(true);
     ui.set_change_dup_same_mtime(false);
     ui.set_change_dup_keep_rule(load_dup_int("duplicate_same_disk_rule.txt", 0));
@@ -10240,15 +10801,16 @@ fn init_duplicate_page(ui: &AppWindow) {
     ui.set_change_dup_running(false);
     ui.set_change_dup_has_result(false);
     ui.set_change_dup_progress(0.0);
+    ui.set_change_dup_keep_disk_index(0);
     ui.set_change_dup_status(
         if paths.is_empty() {
-            "添加查重路径后点击「开始查重」。只按文件名与大小等元数据判定，不读取内容。".to_string()
+            "在路径输入框中填写目录，点击「开始查重」。只按文件名与大小等元数据判定，不读取内容。".to_string()
         } else {
             format!("已保存 {} 个查重路径，点击「开始查重」。", paths.len())
         }
         .into(),
     );
-    set_dup_disk_order(ui, &load_dup_priority());
+    set_dup_disk_order(ui, &dup_path_disks(&paths));
 }
 
 fn format_time_gap(seconds: i64) -> String {
@@ -10353,6 +10915,8 @@ fn invalidate_duplicate_result(ui: &AppWindow, message: &str) {
     *DUP_STATE.lock().unwrap() = None;
     DUP_FOLDER_TARGETS.lock().unwrap().clear();
     ui.set_change_dup_has_result(false);
+    ui.set_change_dup_keep_disk_index(0);
+    set_dup_disk_order(ui, &dup_path_disks(&DUP_EDIT_PATHS.lock().unwrap()));
     ui.set_change_dup_status(message.into());
     refresh_duplicate_view(ui);
 }
@@ -10392,29 +10956,80 @@ fn refresh_duplicate_view(ui: &AppWindow) {    let mut guard = DUP_STATE.lock().
         .iter()
         .map(|disk| disk.as_str().into())
         .collect();
+    let disk_count = order.len() as i32;
     ui.set_change_dup_disk_order(ModelRc::new(VecModel::from(order)));
+    if ui.get_change_dup_keep_disk_index() >= disk_count {
+        ui.set_change_dup_keep_disk_index(0);
+    }
 }
 
-fn add_duplicate_path(ui: &AppWindow, raw: &str) {
-    let value = raw.trim().trim_matches('"');
-    if value.is_empty() {
-        post_dialog(DialogKind::Warning, "路径为空", "请输入一个目录路径。", false, "知道了");
+fn update_duplicate_path(ui: &AppWindow, index: i32, value: &str) {
+    if index < 0 {
         return;
     }
-    let mut paths = load_dup_paths();
-    if paths.iter().any(|item| item.eq_ignore_ascii_case(value)) {
-        ui.set_change_dup_status("这个路径已经在查重范围里。".into());
+    let mut paths = DUP_EDIT_PATHS.lock().unwrap();
+    let Some(slot) = paths.get_mut(index as usize) else {
         return;
-    }
-    paths.push(value.to_string());
-    if let Err(error) = save_dup_paths(ui, &paths) {
-        post_dialog(DialogKind::Error, "保存失败", &error, false, "知道了");
-        return;
-    }
+    };
+    *slot = value.to_string();
+    let can_start = paths.iter().any(|path| !path.trim().is_empty());
+    let snapshot = paths.clone();
+    drop(paths);
+    ui.set_change_dup_can_start(can_start);
+    let _ = persist_dup_paths(&snapshot);
     if ui.get_change_dup_has_result() {
         invalidate_duplicate_result(ui, "查重范围已更新，请重新开始查重。");
     } else {
-        ui.set_change_dup_status(format!("已添加查重路径，共 {} 个。", paths.len()).into());
+        set_dup_disk_order(ui, &dup_path_disks(&normalize_dup_paths(&snapshot)));
+        ui.set_change_dup_keep_disk_index(0);
+    }
+}
+
+fn append_duplicate_path(ui: &AppWindow) {
+    let mut paths = DUP_EDIT_PATHS.lock().unwrap().clone();
+    paths.push(String::new());
+    if let Err(error) = persist_dup_paths(&paths) {
+        post_dialog(DialogKind::Error, "保存失败", &error, false, "知道了");
+        return;
+    }
+    set_dup_path_models(ui, &paths);
+    ui.set_change_dup_status("已添加一行路径输入框，请填写目录。".into());
+}
+
+fn browse_duplicate_path(ui: &AppWindow, index: i32) {
+    if index < 0 {
+        return;
+    }
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("选择重复文件查重目录")
+        .pick_folder()
+    else {
+        return;
+    };
+    let value = path.to_string_lossy().to_string();
+    let mut paths = DUP_EDIT_PATHS.lock().unwrap();
+    if index as usize >= paths.len() {
+        return;
+    }
+    if paths
+        .iter()
+        .enumerate()
+        .any(|(other, item)| other != index as usize && item.eq_ignore_ascii_case(&value))
+    {
+        drop(paths);
+        ui.set_change_dup_status("这个路径已经在查重范围里。".into());
+        return;
+    }
+    paths[index as usize] = value;
+    let snapshot = paths.clone();
+    drop(paths);
+    if let Err(error) = persist_dup_paths(&snapshot) {
+        post_dialog(DialogKind::Error, "保存失败", &error, false, "知道了");
+        return;
+    }
+    set_dup_path_models(ui, &snapshot);
+    if ui.get_change_dup_has_result() {
+        invalidate_duplicate_result(ui, "查重范围已更新，请重新开始查重。");
     }
 }
 
@@ -10422,29 +11037,28 @@ fn remove_duplicate_path(ui: &AppWindow, index: i32) {
     if index < 0 {
         return;
     }
-    let mut paths = load_dup_paths();
+    let mut paths = DUP_EDIT_PATHS.lock().unwrap().clone();
     if index as usize >= paths.len() {
         return;
     }
-    paths.remove(index as usize);
-    if let Err(error) = save_dup_paths(ui, &paths) {
+    let removed = paths.remove(index as usize);
+    if let Err(error) = persist_dup_paths(&paths) {
         post_dialog(DialogKind::Error, "保存失败", &error, false, "知道了");
         return;
     }
-    if ui.get_change_dup_has_result() {
+    set_dup_path_models(ui, &paths);
+    if ui.get_change_dup_has_result() && !removed.trim().is_empty() {
         invalidate_duplicate_result(ui, "查重范围已更新，请重新开始查重。");
+    } else {
+        ui.set_change_dup_status("已移除该查重路径。".into());
     }
 }
 
 fn duplicate_scan_options(ui: &AppWindow) -> Result<ScanOptions, String> {
-    let paths: Vec<String> = ui
-        .get_change_dup_paths()
-        .iter()
-        .map(|path| path.to_string())
-        .filter(|path| !path.trim().is_empty())
-        .collect();
+    let raw = DUP_EDIT_PATHS.lock().unwrap().clone();
+    let paths = normalize_dup_paths(&raw);
     if paths.is_empty() {
-        return Err("请先添加至少一个查重路径".to_string());
+        return Err("请先在路径输入框中填写至少一个查重路径".to_string());
     }
     Ok(ScanOptions {
         roots: paths,
@@ -10478,6 +11092,8 @@ fn start_duplicate_scan(ui: &AppWindow) {
     ui.set_change_dup_running(true);
     ui.set_change_dup_has_result(false);
     ui.set_change_dup_progress(0.0);
+    ui.set_change_dup_keep_disk_index(0);
+    set_dup_disk_order(ui, &dup_path_disks(&options.roots));
     ui.set_change_dup_rows(ModelRc::new(VecModel::from(Vec::<DuplicateRow>::new())));
     ui.set_change_dup_folder_rows(ModelRc::new(VecModel::from(Vec::<DuplicateFolderRow>::new())));
     ui.set_change_dup_selected_count(0);
@@ -10486,7 +11102,6 @@ fn start_duplicate_scan(ui: &AppWindow) {
 
     let weak = ui.as_weak();
     let keep_rule = options.keep_rule;
-    let priority = load_dup_priority();
     std::thread::spawn(move || {
         let mut last = Instant::now() - Duration::from_secs(1);
         let progress_weak = weak.clone();
@@ -10537,7 +11152,7 @@ fn start_duplicate_scan(ui: &AppWindow) {
             }
             match result {
                 Ok(scan) => {
-                    let mut state = DupState::new(scan, keep_rule, priority);
+                    let mut state = DupState::new(scan, keep_rule, Vec::new());
                     state.view = ViewMode::from_index(ui.get_change_dup_view_mode());
                     state.sort_mode = SortMode::from_index(ui.get_change_dup_sort_mode());
                     state.folder_sort = FolderSort::from_index(ui.get_change_dup_folder_sort());
@@ -10589,6 +11204,40 @@ fn smart_select_duplicates(ui: &AppWindow) {
         state.smart_select_all();
         drop(guard);
         refresh_duplicate_view(ui);
+    }
+}
+
+fn select_duplicate_keep_disk(ui: &AppWindow) {
+    let disks: Vec<String> = ui
+        .get_change_dup_disk_order()
+        .iter()
+        .map(|disk| disk.to_string())
+        .collect();
+    let index = ui.get_change_dup_keep_disk_index().max(0) as usize;
+    let Some(disk) = disks.get(index).cloned() else {
+        ui.set_change_dup_status("还没有可选的磁盘，请先开始查重。".into());
+        return;
+    };
+    let result = {
+        let mut guard = DUP_STATE.lock().unwrap();
+        guard
+            .as_mut()
+            .ok_or_else(|| "还没有查重结果".to_string())
+            .and_then(|state| state.select_keep_disk(&disk))
+    };
+    match result {
+        Ok((groups, files)) => {
+            refresh_duplicate_view(ui);
+            ui.set_change_dup_status(
+                format!(
+                    "已保留 {disk}，涉及 {groups} 个重复组，勾选其他磁盘上的 {files} 个副本。"
+                )
+                .into(),
+            );
+        }
+        Err(error) => {
+            ui.set_change_dup_status(error.into());
+        }
     }
 }
 
@@ -11362,31 +12011,27 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
 
-        ui.on_change_dup_manage_paths({
+        ui.on_change_dup_path_changed({
             let weak = weak.clone();
-            move || {
+            move |index, value| {
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_change_dup_path_dialog_open(true);
+                    update_duplicate_path(&ui, index, value.as_str());
                 }
             }
         });
         ui.on_change_dup_add_path({
             let weak = weak.clone();
-            move |value| {
+            move || {
                 if let Some(ui) = weak.upgrade() {
-                    add_duplicate_path(&ui, value.as_str());
+                    append_duplicate_path(&ui);
                 }
             }
         });
-        ui.on_change_dup_browse_add_path({
+        ui.on_change_dup_browse_path({
             let weak = weak.clone();
-            move || {
-                let Some(ui) = weak.upgrade() else { return; };
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("添加重复文件查重路径")
-                    .pick_folder()
-                {
-                    add_duplicate_path(&ui, &path.to_string_lossy());
+            move |index| {
+                if let Some(ui) = weak.upgrade() {
+                    browse_duplicate_path(&ui, index);
                 }
             }
         });
@@ -11398,137 +12043,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
         });
-        ui.on_change_dup_clear_paths({
-            let weak = weak.clone();
-            move || {
-                let Some(ui) = weak.upgrade() else { return; };
-                if let Err(error) = save_dup_paths(&ui, &[]) {
-                    post_dialog(DialogKind::Error, "保存失败", &error, false, "知道了");
-                    return;
-                }
-                if ui.get_change_dup_has_result() {
-                    invalidate_duplicate_result(&ui, "查重范围已清空，请重新开始查重。");
-                }
-            }
-        });
-        ui.on_change_dup_close_path_dialog({
+        ui.on_change_dup_select_keep_disk({
             let weak = weak.clone();
             move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_change_dup_path_dialog_open(false);
+                    select_duplicate_keep_disk(&ui);
                 }
-            }
-        });
-        ui.on_change_dup_open_priority({
-            let weak = weak.clone();
-            move || {
-                let Some(ui) = weak.upgrade() else { return; };
-                let order: Vec<slint::SharedString> = ui
-                    .get_change_dup_disk_order()
-                    .iter()
-                    .map(|disk| disk.as_str().into())
-                    .collect();
-                if order.is_empty() {
-                    let mut defaults = load_dup_priority();
-                    if defaults.is_empty() {
-                        for path in load_dup_paths() {
-                            let disk = duplicates::disk_of_path(&path);
-                            if !disk.is_empty()
-                                && !defaults.iter().any(|item| item.eq_ignore_ascii_case(&disk))
-                            {
-                                defaults.push(disk);
-                            }
-                        }
-                    }
-                    set_dup_disk_order(&ui, &defaults);
-                } else {
-                    set_dup_disk_order(&ui, &order.iter().map(|disk| disk.to_string()).collect::<Vec<_>>());
-                }
-                ui.set_change_dup_priority_dialog_open(true);
-            }
-        });
-        ui.on_change_dup_close_priority({
-            let weak = weak.clone();
-            move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.set_change_dup_priority_dialog_open(false);
-                }
-            }
-        });
-        ui.on_change_dup_priority_up({
-            let weak = weak.clone();
-            move |index| {
-                let Some(ui) = weak.upgrade() else { return; };
-                let mut order: Vec<String> = ui
-                    .get_change_dup_disk_order()
-                    .iter()
-                    .map(|disk| disk.to_string())
-                    .collect();
-                if index <= 0 || index as usize >= order.len() {
-                    return;
-                }
-                order.swap(index as usize, index as usize - 1);
-                set_dup_disk_order(&ui, &order);
-                if let Err(error) = save_dup_priority(&order) {
-                    post_dialog(DialogKind::Warning, "保存失败", &error, false, "知道了");
-                }
-                if let Some(state) = DUP_STATE.lock().unwrap().as_mut() {
-                    state.set_disk_order(order);
-                }
-                refresh_duplicate_view(&ui);
-            }
-        });
-        ui.on_change_dup_priority_down({
-            let weak = weak.clone();
-            move |index| {
-                let Some(ui) = weak.upgrade() else { return; };
-                let mut order: Vec<String> = ui
-                    .get_change_dup_disk_order()
-                    .iter()
-                    .map(|disk| disk.to_string())
-                    .collect();
-                if index < 0 || index as usize + 1 >= order.len() {
-                    return;
-                }
-                order.swap(index as usize, index as usize + 1);
-                set_dup_disk_order(&ui, &order);
-                if let Err(error) = save_dup_priority(&order) {
-                    post_dialog(DialogKind::Warning, "保存失败", &error, false, "知道了");
-                }
-                if let Some(state) = DUP_STATE.lock().unwrap().as_mut() {
-                    state.set_disk_order(order);
-                }
-                refresh_duplicate_view(&ui);
-            }
-        });
-        ui.on_change_dup_priority_reset({
-            let weak = weak.clone();
-            move || {
-                let Some(ui) = weak.upgrade() else { return; };
-                let mut order = Vec::new();
-                for path in load_dup_paths() {
-                    let disk = duplicates::disk_of_path(&path);
-                    if !disk.is_empty() && !order.iter().any(|item: &String| item.eq_ignore_ascii_case(&disk)) {
-                        order.push(disk);
-                    }
-                }
-                if let Some(state) = DUP_STATE.lock().unwrap().as_ref() {
-                    for group in &state.groups {
-                        for file in &group.files {
-                            if !order.iter().any(|item| item.eq_ignore_ascii_case(&file.disk)) {
-                                order.push(file.disk.clone());
-                            }
-                        }
-                    }
-                }
-                set_dup_disk_order(&ui, &order);
-                if let Err(error) = save_dup_priority(&order) {
-                    post_dialog(DialogKind::Warning, "保存失败", &error, false, "知道了");
-                }
-                if let Some(state) = DUP_STATE.lock().unwrap().as_mut() {
-                    state.set_disk_order(order);
-                }
-                refresh_duplicate_view(&ui);
             }
         });
         ui.on_change_dup_start({
@@ -12347,10 +12867,18 @@ fn main() -> Result<(), slint::PlatformError> {
                     let path = files.remove(index);
                     image_states().lock().unwrap().remove(&path);
                     image_results().lock().unwrap().remove(&path);
+                    image_meta().lock().unwrap().remove(&path);
                 }
             }
             refresh_image_list(&ui);
             ui.set_tool_status(format!("已移除 1 张；剩余 {} 张。", image_items_snapshot().len()).into());
+        }
+    });
+
+    ui.on_tool_image_reveal({
+        move |path| {
+            let path = PathBuf::from(path.as_str());
+            reveal_path_in_explorer(&path);
         }
     });
 
@@ -12364,6 +12892,7 @@ fn main() -> Result<(), slint::PlatformError> {
             tool_images().lock().unwrap().clear();
             image_states().lock().unwrap().clear();
             image_results().lock().unwrap().clear();
+            image_meta().lock().unwrap().clear();
             ui.set_image_progress(0);
             ui.set_image_progress_text("0%".into());
             refresh_image_list(&ui);
@@ -12890,6 +13419,105 @@ fn main() -> Result<(), slint::PlatformError> {
         VC_CONCURRENCY_TOUCHED.store(true, Ordering::SeqCst);
     });
 
+    ui.on_vc_apply_preset({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() || ui.get_vc_mode() != 2 {
+                return;
+            }
+            let preset = {
+                let presets = video_presets().lock().unwrap();
+                let index = index.max(0) as usize;
+                let Some(preset) = presets.get(index).cloned() else {
+                    return;
+                };
+                preset
+            };
+            if ui.get_vc_codec() == preset.codec {
+                // 编码格式没变，不会触发 codec-changed 回调，直接套用。
+                apply_video_preset(&ui, &preset);
+            } else {
+                // Slint 的 codec-changed 回调是异步的：先把预设挂起，等回调真正执行时再套用，
+                // 否则回调会把刚写入的质量 / preset 重置成新编码器的默认值。
+                *vc_pending_preset().lock().unwrap() = Some(preset.clone());
+                ui.set_vc_codec(preset.codec);
+            }
+        }
+    });
+
+    ui.on_vc_save_preset({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() || ui.get_vc_mode() != 2 {
+                return;
+            }
+            let codec = i32::from(ui.get_vc_codec());
+            let quality = i32::from(ui.get_vc_quality()).clamp(0, 63);
+            let preset = ui.get_vc_preset().to_string();
+            if preset.is_empty() || preset == "检测中" || preset == "无" {
+                show_error("当前 preset 还没准备好，无法保存预设。");
+                return;
+            }
+            let codec_label = if codec == 1 { "AV1" } else { "H.265" };
+            let name = format!("{codec_label} · Q{quality} · {preset}");
+            let mut presets = video_presets().lock().unwrap().clone();
+            if let Some(index) = presets.iter().position(|saved| {
+                saved.codec == codec && saved.quality == quality && saved.preset == preset
+            }) {
+                drop(presets);
+                ui.set_vc_saved_preset_index(index as i32);
+                ui.set_tool_status(format!("该参数组合已保存：{name}").into());
+                return;
+            }
+            presets.push(VideoPreset {
+                name: name.clone(),
+                codec,
+                quality,
+                preset: preset.clone(),
+            });
+            if let Err(error) = save_video_presets(&presets) {
+                show_error(&error);
+                return;
+            }
+            *video_presets().lock().unwrap() = presets;
+            refresh_video_preset_list(&ui);
+            let len = video_presets().lock().unwrap().len() as i32;
+            ui.set_vc_saved_preset_index((len - 1).max(0));
+            ui.set_tool_status(format!("已保存预设：{name}").into());
+        }
+    });
+
+    ui.on_vc_delete_preset({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_tool_running() || ui.get_vc_mode() != 2 {
+                return;
+            }
+            let mut presets = video_presets().lock().unwrap().clone();
+            let index = index.max(0) as usize;
+            if index >= presets.len() {
+                return;
+            }
+            let removed = presets.remove(index);
+            if let Err(error) = save_video_presets(&presets) {
+                show_error(&error);
+                return;
+            }
+            *video_presets().lock().unwrap() = presets;
+            refresh_video_preset_list(&ui);
+            let len = video_presets().lock().unwrap().len() as i32;
+            ui.set_vc_saved_preset_index(if len == 0 {
+                0
+            } else {
+                (index as i32).min(len - 1)
+            });
+            ui.set_tool_status(format!("已删除预设：{}", removed.name).into());
+        }
+    });
+
     ui.on_vc_mode_changed({
         let weak = weak.clone();
         move |_index| {
@@ -12906,6 +13534,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = weak.clone();
         move |_index| {
             if let Some(ui) = weak.upgrade() {
+                if let Some(preset) = vc_pending_preset().lock().unwrap().take() {
+                    apply_video_preset(&ui, &preset);
+                    return;
+                }
                 refresh_video_param_ui(&ui);
                 // 自动切 H.265 的提示只在启动时有效；用户手动选 AV1 后要说明已改用软件编码，
                 // 避免状态栏一直挂着「已自动切到 H.265」与实际编码格式矛盾。
@@ -14852,12 +15484,26 @@ mod tests {
     use super::{
         build_hash_dup_view, build_mirror_tree, filter_item_paths, flatten_mirror_tree,
         format_thousands, hash_mirror_file_row, hash_plain_path, hash_relative_time_at,
-        hash_repair_stored_path, hash_sort_optional, wrap_dialog_message, DupViewFile,
-        DupViewGroup, HASH_DUP_MAX_ROWS,
+        hash_repair_stored_path, hash_sort_optional, image_options_from_value,
+        image_options_json, sort_pages_by_catalog, wrap_dialog_message, DupViewFile, DupViewGroup,
+        ImageOptionsState, NavEntry, HASH_DUP_MAX_ROWS,
     };
     use crate::hashscan::{MirrorKind, MirrorRow};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn favorites_follow_tool_sequence_not_insert_order() {
+        let catalog = vec![
+            NavEntry { num: "01".into(), label: "文件分组".into(), page: 0 },
+            NavEntry { num: "02".into(), label: "文件名添加路径".into(), page: 1 },
+            NavEntry { num: "20".into(), label: "硬盘哈希扫描".into(), page: 20 },
+            NavEntry { num: "22".into(), label: "硬盘分析".into(), page: 22 },
+        ];
+        let mut pages = vec![22, 20, 1];
+        sort_pages_by_catalog(&mut pages, &catalog);
+        assert_eq!(pages, vec![1, 20, 22]);
+    }
 
     #[test]
     fn formats_counts_with_thousands_separators() {
@@ -14865,6 +15511,35 @@ mod tests {
         assert_eq!(format_thousands(999), "999");
         assert_eq!(format_thousands(100_000), "100,000");
         assert_eq!(format_thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn image_options_roundtrip_keeps_compress_settings() {
+        let mut state = ImageOptionsState::default();
+        state.quality = 83;
+        state.encoder = 1;
+        state.output_dir = "D:\\out".into();
+        state.remember = true;
+
+        let value = image_options_json(&state);
+        let parsed = image_options_from_value(&value).expect("compress section");
+        assert_eq!(parsed.quality, 83);
+        assert_eq!(parsed.encoder, 1);
+        assert_eq!(parsed.output_dir, "D:\\out");
+        assert!(parsed.remember);
+        assert!(parsed.enable_log);
+    }
+
+    #[test]
+    fn legacy_image_options_without_log_schema_forces_log() {
+        let value = serde_json::json!({
+            "quality": 91,
+            "enable_compress": true,
+            "enable_log": false,
+        });
+        let parsed = image_options_from_value(&value).expect("legacy object");
+        assert_eq!(parsed.quality, 91);
+        assert!(parsed.enable_log);
     }
 
     #[test]

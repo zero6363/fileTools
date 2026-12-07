@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -89,6 +89,72 @@ pub fn locate() -> Option<(PathBuf, Option<PathBuf>)> {
 /// 运行子进程并收集合并后的输出（stdout + stderr）。返回 (返回码, 文本)。
 pub fn run(exe: &Path, args: &[String]) -> Result<(i32, String), String> {
     run_in(exe, args, None)
+}
+
+/// 同 `run`，但 stdout 按二进制返回（cjpeg/jpegtran 直接输出 JPEG 到 stdout）。
+/// stderr 单独作为文本返回，便于失败时读错误；成功时 stdout 不经过 UTF-8 转换。
+pub fn run_bytes(exe: &Path, args: &[String]) -> Result<(i32, Vec<u8>, String), String> {
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("无法启动 {}：{error}", exe.display()))?;
+    let text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Ok((
+        output.status.code().unwrap_or(-1),
+        output.stdout,
+        text,
+    ))
+}
+
+/// 同 `run_bytes`，但把 `input` 从 stdin 送给子进程；stdout 仍按二进制返回。
+/// cjpeg 不指定输入文件时就从 stdin 读 PPM，这样 PNG 转 JPG 不需要把 PPM 落到磁盘。
+pub fn run_bytes_with_input(
+    exe: &Path,
+    args: &[String],
+    input: Vec<u8>,
+) -> Result<(i32, Vec<u8>, String), String> {
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("无法启动 {}：{error}", exe.display()))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("无法写入 {} 的标准输入", exe.display()))?;
+    // 必须和 wait_with_output 并发写：否则 cjpeg 的输出缓冲区填满后会互相等待。
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("等待 {} 失败：{error}", exe.display()))?;
+    let _ = writer.join();
+    let text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Ok((
+        output.status.code().unwrap_or(-1),
+        output.stdout,
+        text,
+    ))
 }
 
 /// 同 `run`，可指定工作目录（字幕滤镜用相对文件名，避免 Windows 盘符转义）。

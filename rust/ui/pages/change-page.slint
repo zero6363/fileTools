@@ -12,8 +12,6 @@ import { Segmented } from "../components/segmented.slint";
 import { EditableCombo } from "../components/editable-combo.slint";
 import { Checkbox } from "../components/checkbox.slint";
 import { ChangeRootDialog } from "../components/change-root-dialog.slint";
-import { DuplicatePathDialog } from "../components/duplicate-path-dialog.slint";
-import { DuplicatePriorityDialog } from "../components/duplicate-priority-dialog.slint";
 import { DuplicateAnalysisCard } from "../components/duplicate-analysis-card.slint";
 import { AppButton, ButtonKind } from "../components/app-button.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
@@ -79,26 +77,20 @@ export component ChangePage inherits Rectangle {
     in-out property <int> dup-folder-sort: 0;
     in-out property <int> dup-keep-rule: 0;
     in property <[string]> dup-disk-order: [];
+    in-out property <int> dup-keep-disk-index: 0;
+    in property <bool> dup-can-start: false;
     in-out property <string> dup-target: "";
     in property <int> dup-selected-count: 0;
     in property <int> dup-group-count: 0;
     in property <string> dup-selected-size: "0 B";
     in property <string> dup-reclaimable: "0 B";
     in-out property <bool> dup-folder-merge: true;
-    in-out property <bool> dup-path-dialog-open: false;
-    in-out property <bool> dup-priority-dialog-open: false;
 
-    callback dup-manage-paths();
-    callback dup-add-path(string);
-    callback dup-browse-add-path();
+    callback dup-path-changed(int, string);
+    callback dup-add-path();
+    callback dup-browse-path(int);
     callback dup-remove-path(int);
-    callback dup-clear-paths();
-    callback dup-close-path-dialog();
-    callback dup-open-priority();
-    callback dup-close-priority();
-    callback dup-priority-up(int);
-    callback dup-priority-down(int);
-    callback dup-priority-reset();
+    callback dup-select-keep-disk();
     callback dup-start();
     callback dup-stop();
     callback dup-smart-select();
@@ -704,6 +696,8 @@ export component ChangePage inherits Rectangle {
                 folder-sort <=> root.dup-folder-sort;
                 keep-rule <=> root.dup-keep-rule;
                 disk-order: root.dup-disk-order;
+                keep-disk-index <=> root.dup-keep-disk-index;
+                can-start: root.dup-can-start;
                 target <=> root.dup-target;
                 selected-count: root.dup-selected-count;
                 group-count: root.dup-group-count;
@@ -711,8 +705,11 @@ export component ChangePage inherits Rectangle {
                 reclaimable: root.dup-reclaimable;
                 folder-merge <=> root.dup-folder-merge;
 
-                manage-paths => { root.dup-manage-paths(); }
-                priority => { root.dup-open-priority(); }
+                path-changed(index, value) => { root.dup-path-changed(index, value); }
+                add-path => { root.dup-add-path(); }
+                browse-path(index) => { root.dup-browse-path(index); }
+                remove-path(index) => { root.dup-remove-path(index); }
+                select-keep-disk => { root.dup-select-keep-disk(); }
                 start => { root.dup-start(); }
                 stop => { root.dup-stop(); }
                 smart-select => { root.dup-smart-select(); }
@@ -787,24 +784,5 @@ export component ChangePage inherits Rectangle {
         set-current(index) => { root.set-root-current(index); }
         clear => { root.clear-roots(); }
         close => { root.close-root-dialog(); }
-    }
-
-    if root.dup-path-dialog-open : DuplicatePathDialog {
-        open: true;
-        paths: root.dup-paths;
-        add(value) => { root.dup-add-path(value); }
-        browse => { root.dup-browse-add-path(); }
-        remove(index) => { root.dup-remove-path(index); }
-        clear => { root.dup-clear-paths(); }
-        close => { root.dup-close-path-dialog(); }
-    }
-
-    if root.dup-priority-dialog-open : DuplicatePriorityDialog {
-        open: true;
-        disks: root.dup-disk-order;
-        move-up(index) => { root.dup-priority-up(index); }
-        move-down(index) => { root.dup-priority-down(index); }
-        reset => { root.dup-priority-reset(); }
-        close => { root.dup-close-priority(); }
     }
 }
