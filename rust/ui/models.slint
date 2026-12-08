@@ -155,6 +155,12 @@ export struct HashHistoryRow {
 // ⑳ 检查重复：分组标题或组内文件
 export struct HashDupRow {
     header: bool,
+    /// 文件行：是否勾选；组头：整组是否全部勾选
+    checked: bool,
+    /// 组头：组内只勾选了一部分
+    partial: bool,
+    /// 所属重复组序号（组头与组内文件一致），用于「反转本组选择」
+    group: int,
     title: string,
     path: string,
     size: string,

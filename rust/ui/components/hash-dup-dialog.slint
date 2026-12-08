@@ -1,27 +1,99 @@
 import { Theme } from "../theme.slint";
 import { HashDupRow } from "../models.slint";
 import { AppButton, ButtonKind } from "./app-button.slint";
+import { Checkbox } from "./checkbox.slint";
 import { ScrollView } from "std-widgets.slint";
 
-/// ⑳ 检查重复：按 SHA256 分组列出重复文件；右键可复制完整路径或打开所在位置。
+/// 右键菜单条目：13px 常规字，悬停浅底。
+component DupMenuEntry inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> enabled: true;
+    callback clicked();
+
+    min-height: 26px;
+    max-height: 26px;
+    border-radius: 4px;
+    background: root.enabled && touch.has-hover ? Theme.hover : transparent;
+
+    Text {
+        x: 8px;
+        text: root.text;
+        font-size: 13px;
+        color: root.enabled ? Theme.text-2 : Theme.faint;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// 菜单分隔线。
+component DupMenuSep inherits Rectangle {
+    min-height: 7px;
+    max-height: 7px;
+    background: transparent;
+    Rectangle {
+        y: 3px;
+        height: 1px;
+        width: parent.width;
+        background: Theme.line-soft;
+    }
+}
+
+/// ⑳ 检查重复：按 SHA256 分组列出重复文件。
+/// 每行可勾选；右键菜单提供「打开文件」与整组 / 全局批量选择命令，
+/// 选中的副本可直接移动、删除、回收站、硬链接、软链接。
 export component HashDupDialog inherits Rectangle {
     in property <bool> open: false;
     in property <string> root-path: "";
     in property <string> summary-text: "";
     in property <[HashDupRow]> rows: [];
+    /// 底部状态：「已选 3 / 25 个文件 · 12.3 MB」
+    in property <string> selection-text: "已选 0 个文件";
+    in property <int> selected-count: 0;
+    /// 自定义选择模式：点行体即切换勾选
+    in property <bool> manual-mode: false;
+    /// 批量操作进行中：禁用按钮，避免重复触发
+    in property <bool> busy: false;
+
+    /// 内联确认 / 提示卡片（不依赖全局 AppDialog，避免和本窗口的遮罩叠层冲突）
+    in property <bool> notice-open: false;
+    /// 0 普通 1 成功 2 警告 3 错误 4 确认
+    in property <int> notice-kind: 0;
+    in property <string> notice-title: "";
+    in property <string> notice-body: "";
+    in property <string> notice-primary: "知道了";
+    in property <bool> notice-cancel: false;
 
     callback close();
     callback copy-path(int);
     callback reveal(int);
+    callback open-file(int);
+    callback toggle-row(int);
+    callback toggle-group(int);
+    /// 0 除最长路径 1 除最短路径 2 除最大大小 3 除最小大小
+    /// 4 除最新 5 除最旧 6 反转本组 7 反转全部 8 全选 9 取消全选 10 自定义模式
+    /// 第二个参数是右键所在行的组号（反转本组用）
+    callback select-command(int, int);
+    /// 20 移动 21 删除 22 回收站 23 硬链接 24 软链接
+    callback action(int);
+    callback notice-confirm();
+    callback notice-cancel-clicked();
 
     property <bool> menu-open: false;
     property <int> menu-index: 0;
+    property <int> menu-group: -1;
+    property <bool> menu-header: false;
     property <int> selected-index: -1;
     property <length> menu-x: 0px;
     property <length> menu-y: 0px;
 
     visible: root.open;
-    z: 500;
+    // 必须压过「管理扫描目录」(z 100) 和查询历史 (z 500)，又不能盖住全局 AppDialog (z 600)：
+    // 这个窗口是从管理目录里点「检查重复」打开的，不带 z 就会被底下的目录窗口挡住。
+    z: 520;
     background: #00000066;
 
     changed open => {
@@ -39,7 +111,7 @@ export component HashDupDialog inherits Rectangle {
 
     card := Rectangle {
         width: min(1220px, parent.width - 40px);
-        height: min(640px, parent.height - 40px);
+        height: min(660px, parent.height - 40px);
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         border-radius: Theme.radius-modal + 4px;
@@ -89,9 +161,11 @@ export component HashDupDialog inherits Rectangle {
                 overflow: elide;
             }
             Text {
-                text: "单击文件选中；右键可复制完整路径 / 打开所在位置；双击文件直接打开所在位置。";
+                text: root.manual-mode
+                    ? "自定义选择中：单击行体即勾选 / 取消该行；再选一次右键菜单「自定义选择 / 取消选择」退出。"
+                    : "勾选要处理的副本；右键文件行可打开文件、按组或全局批量选择；双击打开所在位置。";
                 font-size: 12px;
-                color: Theme.faint;
+                color: root.manual-mode ? Theme.accent : Theme.faint;
                 overflow: elide;
             }
 
@@ -116,6 +190,7 @@ export component HashDupDialog inherits Rectangle {
                             padding-right: 10px;
                             spacing: 8px;
 
+                            Text { width: 34px; text: "选"; font-size: 13px; font-weight: 600; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
                             Text { horizontal-stretch: 1; text: "重复组 / 相对路径"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
                             Text { width: 90px; text: "文件大小"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
                             Text { width: 150px; text: "修改时间"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
@@ -138,15 +213,35 @@ export component HashDupDialog inherits Rectangle {
                             for row[index] in root.rows : Rectangle {
                                 height: row.header ? 32px : 30px;
                                 background: row.header
-                                    ? Theme.accent-soft
+                                    ? (row.checked || row.partial ? Theme.accent-soft : Theme.surface-subtle)
                                     : (index == root.selected-index
                                         ? Theme.accent-soft
-                                        : (Math.mod(index, 2) == 0 ? Theme.white : Theme.surface-subtle));
+                                        : (row.checked
+                                            ? Theme.selected
+                                            : (Math.mod(index, 2) == 0 ? Theme.white : Theme.surface-subtle)));
 
+                                // 组头：整组勾选 + 组标题
                                 if row.header : HorizontalLayout {
                                     padding-left: 10px;
                                     padding-right: 10px;
                                     spacing: 8px;
+
+                                    Checkbox {
+                                        width: 34px;
+                                        height: parent.height;
+                                        center-box: true;
+                                        checked: row.checked;
+                                        partial: row.partial;
+                                        toggled => { root.toggle-group(index); }
+                                        secondary-clicked(x, y) => {
+                                            root.menu-index = index;
+                                            root.menu-group = row.group;
+                                            root.menu-header = true;
+                                            root.menu-x = x - root.absolute-position.x;
+                                            root.menu-y = y - root.absolute-position.y;
+                                            root.menu-open = true;
+                                        }
+                                    }
                                     Text {
                                         horizontal-stretch: 1;
                                         text: row.title;
@@ -164,23 +259,19 @@ export component HashDupDialog inherits Rectangle {
                                     }
                                 }
 
-                                if !row.header : file-hit := TouchArea {
-                                    width: parent.width;
+                                // 组头行体：右击打开菜单（复选框列留给 Checkbox）。
+                                if row.header : header-hit := TouchArea {
+                                    x: 44px;
+                                    width: parent.width - self.x;
                                     height: parent.height;
-                                    clicked => {
-                                        root.selected-index = index;
-                                        root.menu-open = false;
-                                    }
-                                    double-clicked => {
-                                        root.selected-index = index;
-                                        root.reveal(index);
-                                    }
                                     pointer-event(event) => {
-                                        if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
-                                            root.selected-index = index;
+                                        if (event.kind == PointerEventKind.up
+                                            && event.button == PointerEventButton.right) {
                                             root.menu-index = index;
-                                            root.menu-x = file-hit.absolute-position.x + file-hit.mouse-x - root.absolute-position.x;
-                                            root.menu-y = file-hit.absolute-position.y + file-hit.mouse-y - root.absolute-position.y;
+                                            root.menu-group = row.group;
+                                            root.menu-header = true;
+                                            root.menu-x = header-hit.absolute-position.x + header-hit.mouse-x - root.absolute-position.x;
+                                            root.menu-y = header-hit.absolute-position.y + header-hit.mouse-y - root.absolute-position.y;
                                             root.menu-open = true;
                                         }
                                     }
@@ -190,17 +281,67 @@ export component HashDupDialog inherits Rectangle {
                                     padding-left: 10px;
                                     padding-right: 10px;
                                     spacing: 8px;
+
+                                    Checkbox {
+                                        width: 34px;
+                                        height: parent.height;
+                                        center-box: true;
+                                        checked: row.checked;
+                                        toggled => { root.toggle-row(index); }
+                                        // 右击复选框与右击行体一致。
+                                        secondary-clicked(x, y) => {
+                                            root.menu-index = index;
+                                            root.menu-group = row.group;
+                                            root.menu-header = false;
+                                            root.selected-index = index;
+                                            root.menu-x = x - root.absolute-position.x;
+                                            root.menu-y = y - root.absolute-position.y;
+                                            root.menu-open = true;
+                                        }
+                                    }
+
                                     Text {
                                         horizontal-stretch: 1;
                                         text: row.path;
                                         font-size: 12.5px;
-                                        color: Theme.text-2;
+                                        font-weight: row.checked ? 600 : 400;
+                                        color: row.checked ? Theme.accent-ink : Theme.text-2;
                                         vertical-alignment: center;
                                         overflow: elide;
                                     }
                                     Text { width: 90px; text: row.size; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
                                     Text { width: 150px; text: row.mtime; font-size: 12.5px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
                                     Text { width: 300px; text: row.dir; font-size: 12px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+                                }
+
+                                // 文件行体：左键高亮（自定义模式切换勾选）、双击打开位置、右击菜单。
+                                if !row.header : file-hit := TouchArea {
+                                    x: 44px;
+                                    width: parent.width - self.x;
+                                    height: parent.height;
+                                    clicked => {
+                                        root.selected-index = index;
+                                        root.menu-open = false;
+                                        if (root.manual-mode) {
+                                            root.toggle-row(index);
+                                        }
+                                    }
+                                    double-clicked => {
+                                        root.selected-index = index;
+                                        root.reveal(index);
+                                    }
+                                    pointer-event(event) => {
+                                        if (event.kind == PointerEventKind.up
+                                            && event.button == PointerEventButton.right) {
+                                            root.selected-index = index;
+                                            root.menu-index = index;
+                                            root.menu-group = row.group;
+                                            root.menu-header = false;
+                                            root.menu-x = file-hit.absolute-position.x + file-hit.mouse-x - root.absolute-position.x;
+                                            root.menu-y = file-hit.absolute-position.y + file-hit.mouse-y - root.absolute-position.y;
+                                            root.menu-open = true;
+                                        }
+                                    }
                                 }
                             }
 
@@ -219,7 +360,52 @@ export component HashDupDialog inherits Rectangle {
 
             HorizontalLayout {
                 height: 32px;
+                spacing: 8px;
+
+                Text {
+                    text: root.selection-text;
+                    font-size: 12.5px;
+                    color: root.selected-count > 0 ? Theme.accent-ink : Theme.faint;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                AppButton {
+                    label: "移动…";
+                    compact: true;
+                    kind: ButtonKind.secondary;
+                    enabled: root.selected-count > 0 && !root.busy;
+                    clicked => { root.action(20); }
+                }
+                AppButton {
+                    label: "删除";
+                    compact: true;
+                    kind: ButtonKind.danger;
+                    enabled: root.selected-count > 0 && !root.busy;
+                    clicked => { root.action(21); }
+                }
+                AppButton {
+                    label: "回收站";
+                    compact: true;
+                    kind: ButtonKind.secondary;
+                    enabled: root.selected-count > 0 && !root.busy;
+                    clicked => { root.action(22); }
+                }
+                AppButton {
+                    label: "硬链接";
+                    compact: true;
+                    kind: ButtonKind.secondary;
+                    enabled: root.selected-count > 0 && !root.busy;
+                    clicked => { root.action(23); }
+                }
+                AppButton {
+                    label: "软链接";
+                    compact: true;
+                    kind: ButtonKind.secondary;
+                    enabled: root.selected-count > 0 && !root.busy;
+                    clicked => { root.action(24); }
+                }
                 AppButton { label: "关闭"; compact: true; kind: ButtonKind.primary; clicked => { root.close(); } }
             }
         }
@@ -233,10 +419,11 @@ export component HashDupDialog inherits Rectangle {
     }
 
     if root.menu-open : menu := Rectangle {
-        width: 200px;
-        height: 70px;
-        x: min(root.menu-x, root.width - self.width - 8px);
-        y: min(root.menu-y, root.height - self.height - 8px);
+        width: 218px;
+        // 14 条 26px + 3 条 7px 分隔线 + 上下 4px 内边距 = 393px，按内容定高不留空白底。
+        height: 393px;
+        x: Math.max(8px, Math.min(root.menu-x, root.width - self.width - 8px));
+        y: Math.max(8px, Math.min(root.menu-y, root.height - self.height - 8px));
         z: 30;
         border-radius: 6px;
         border-width: 1px;
@@ -245,36 +432,169 @@ export component HashDupDialog inherits Rectangle {
         drop-shadow-blur: 16px;
         drop-shadow-color: #00000033;
 
-        VerticalLayout {
+        menu-layout := VerticalLayout {
             padding: 4px;
-            spacing: 2px;
+            spacing: 0px;
 
-            menu-copy := TouchArea {
-                height: 30px;
+            DupMenuEntry {
+                text: "打开文件";
+                enabled: !root.menu-header;
+                clicked => {
+                    root.menu-open = false;
+                    root.open-file(root.menu-index);
+                }
+            }
+            DupMenuSep { }
+
+            DupMenuEntry {
+                text: "选择除最长路径外的所有项";
+                clicked => { root.menu-open = false; root.select-command(0, root.menu-group); }
+            }
+            DupMenuEntry {
+                text: "选择除最短路径外的所有项";
+                clicked => { root.menu-open = false; root.select-command(1, root.menu-group); }
+            }
+            DupMenuEntry {
+                text: "选择除最大大小外的所有项";
+                clicked => { root.menu-open = false; root.select-command(2, root.menu-group); }
+            }
+            DupMenuEntry {
+                text: "选择除最小大小外的所有项";
+                clicked => { root.menu-open = false; root.select-command(3, root.menu-group); }
+            }
+            DupMenuEntry {
+                text: "选择除最新外的所有项";
+                clicked => { root.menu-open = false; root.select-command(4, root.menu-group); }
+            }
+            DupMenuEntry {
+                text: "选择除最旧外的所有项";
+                clicked => { root.menu-open = false; root.select-command(5, root.menu-group); }
+            }
+            DupMenuSep { }
+
+            DupMenuEntry {
+                text: "反转组中的选择";
+                enabled: root.menu-group >= 0;
+                clicked => { root.menu-open = false; root.select-command(6, root.menu-group); }
+            }
+            DupMenuEntry {
+                text: "反转选择";
+                clicked => { root.menu-open = false; root.select-command(7, root.menu-group); }
+            }
+            DupMenuEntry {
+                text: "全选";
+                clicked => { root.menu-open = false; root.select-command(8, root.menu-group); }
+            }
+            DupMenuEntry {
+                text: "取消全选";
+                clicked => { root.menu-open = false; root.select-command(9, root.menu-group); }
+            }
+            DupMenuEntry {
+                text: root.manual-mode ? "自定义选择 / 取消选择（已开启）" : "自定义选择 / 取消选择";
+                clicked => { root.menu-open = false; root.select-command(10, root.menu-group); }
+            }
+            DupMenuSep { }
+
+            DupMenuEntry {
+                text: "复制文件完整路径";
+                enabled: !root.menu-header;
                 clicked => {
                     root.menu-open = false;
                     root.copy-path(root.menu-index);
                 }
-                Text {
-                    text: "复制文件完整路径";
-                    font-size: 13px;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                    x: 8px;
-                }
             }
-            menu-reveal := TouchArea {
-                height: 30px;
+            DupMenuEntry {
+                text: "打开文件所在位置";
+                enabled: !root.menu-header;
                 clicked => {
                     root.menu-open = false;
                     root.reveal(root.menu-index);
                 }
-                Text {
-                    text: "打开文件所在位置";
+            }
+        }
+    }
+
+    // 内联确认 / 结果卡片：本窗口自己画，点按钮不会落到别的叠层上。
+    if root.notice-open : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #00000055;
+        z: 40;
+
+        notice-card := Rectangle {
+            width: min(620px, parent.width - 80px);
+            height: min(420px, max(170px, notice-body.preferred-height + 186px));
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius-modal + 2px;
+            border-width: 1px;
+            border-color: Theme.line;
+            background: Theme.white;
+            clip: true;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000033;
+
+            VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: root.notice-kind == 3 ? #faeaea : root.notice-kind == 2 ? #fbf1dc : root.notice-kind == 1 ? #e8f4ed : root.notice-kind == 4 ? #fff4e4 : Theme.accent-soft;
+                        Text {
+                            text: root.notice-kind == 3 ? "!" : root.notice-kind == 2 ? "!" : root.notice-kind == 1 ? "✓" : root.notice-kind == 4 ? "?" : "i";
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: root.notice-kind == 3 ? Theme.danger : root.notice-kind == 2 ? Theme.warning : root.notice-kind == 1 ? Theme.success : root.notice-kind == 4 ? #9a6512 : Theme.accent;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.notice-title;
+                        font-size: 16px;
+                        font-weight: 600;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                notice-body := Text {
+                    vertical-stretch: 1;
+                    text: root.notice-body;
                     font-size: 13px;
                     color: Theme.text-2;
-                    vertical-alignment: center;
-                    x: 8px;
+                    wrap: word-wrap;
+                    vertical-alignment: top;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    height: 36px;
+                    spacing: 10px;
+                    alignment: end;
+
+                    if root.notice-cancel : AppButton {
+                        label: "取消";
+                        compact: true;
+                        kind: ButtonKind.secondary;
+                        clicked => { root.notice-cancel-clicked(); }
+                    }
+                    AppButton {
+                        label: root.notice-primary;
+                        compact: true;
+                        kind: root.notice-kind == 3 ? ButtonKind.danger : ButtonKind.primary;
+                        clicked => { root.notice-confirm(); }
+                    }
                 }
             }
         }

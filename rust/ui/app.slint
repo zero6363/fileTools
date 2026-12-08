@@ -274,6 +274,16 @@ export component AppWindow inherits Window {
     in-out property <string> hash-dup-root: "";
     in-out property <string> hash-dup-summary: "";
     in-out property <[HashDupRow]> hash-dup-rows: [];
+    in-out property <string> hash-dup-selection-text: "已选 0 个文件";
+    in-out property <int> hash-dup-selected-count: 0;
+    in-out property <bool> hash-dup-manual: false;
+    in-out property <bool> hash-dup-busy: false;
+    in-out property <bool> hash-dup-notice-open: false;
+    in-out property <int> hash-dup-notice-kind: 0;
+    in-out property <string> hash-dup-notice-title: "";
+    in-out property <string> hash-dup-notice-body: "";
+    in-out property <string> hash-dup-notice-primary: "知道了";
+    in-out property <bool> hash-dup-notice-cancel: false;
     in-out property <bool> hash-history-open: false;
     in-out property <[HashHistoryRow]> hash-history-rows: [];
     in-out property <string> hash-history-summary: "";
@@ -454,6 +464,13 @@ export component AppWindow inherits Window {
     callback hash-dup-close();
     callback hash-dup-copy(int);
     callback hash-dup-reveal(int);
+    callback hash-dup-open-file(int);
+    callback hash-dup-toggle-row(int);
+    callback hash-dup-toggle-group(int);
+    callback hash-dup-select(int, int);
+    callback hash-dup-action(int);
+    callback hash-dup-notice-confirm();
+    callback hash-dup-notice-cancel-clicked();
     callback hash-history-close();
     callback hash-select-page();
     callback hash-select-all();
@@ -1669,9 +1686,26 @@ export component AppWindow inherits Window {
         root-path: root.hash-dup-root;
         summary-text: root.hash-dup-summary;
         rows: root.hash-dup-rows;
+        selection-text: root.hash-dup-selection-text;
+        selected-count: root.hash-dup-selected-count;
+        manual-mode: root.hash-dup-manual;
+        busy: root.hash-dup-busy;
+        notice-open: root.hash-dup-notice-open;
+        notice-kind: root.hash-dup-notice-kind;
+        notice-title: root.hash-dup-notice-title;
+        notice-body: root.hash-dup-notice-body;
+        notice-primary: root.hash-dup-notice-primary;
+        notice-cancel: root.hash-dup-notice-cancel;
         close => { root.hash-dup-close(); }
         copy-path(index) => { root.hash-dup-copy(index); }
         reveal(index) => { root.hash-dup-reveal(index); }
+        open-file(index) => { root.hash-dup-open-file(index); }
+        toggle-row(index) => { root.hash-dup-toggle-row(index); }
+        toggle-group(index) => { root.hash-dup-toggle-group(index); }
+        select-command(command, group) => { root.hash-dup-select(command, group); }
+        action(kind) => { root.hash-dup-action(kind); }
+        notice-confirm => { root.hash-dup-notice-confirm(); }
+        notice-cancel-clicked => { root.hash-dup-notice-cancel-clicked(); }
     }
 
     HashHistoryDialog {

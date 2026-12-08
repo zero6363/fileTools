@@ -505,8 +505,6 @@ static HASH_MIRROR_COLLAPSED: LazyLock<Mutex<HashSet<String>>> =
 /// 镜像列表当前单选的文件键：`左相对路径|右相对路径`。
 static HASH_MIRROR_SELECTED: Mutex<Option<String>> = Mutex::new(None);
 static HASH_MIRROR_SYNCING: AtomicBool = AtomicBool::new(false);
-static HASH_DUP_GROUPS: Mutex<Vec<hashscan::DupGroup>> = Mutex::new(Vec::new());
-static HASH_DUP_PATHS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn has_ffmpeg_pair(dir: &Path) -> bool {
     dir.join("ffmpeg.exe").is_file() && dir.join("ffprobe.exe").is_file()
@@ -613,6 +611,17 @@ enum PendingAction {
     DupRecycle(Vec<PathBuf>),
     /// ㉒ 重复文件：确认后按 (源, 目标) 批量移动
     DupMove(Vec<(PathBuf, PathBuf)>),
+    /// ㉑ 检查重复：确认后按 (源, 目标) 移动选中的副本
+    HashDupMove(Vec<(PathBuf, PathBuf)>),
+    /// ㉑ 检查重复：确认后永久删除
+    HashDupDelete(Vec<PathBuf>),
+    /// ㉑ 检查重复：确认后移入回收站
+    HashDupRecycle(Vec<PathBuf>),
+    /// ㉑ 检查重复：确认后把目标文件替换成指向源的硬链接 / 软链接
+    HashDupLink {
+        hard: bool,
+        items: Vec<(PathBuf, PathBuf)>,
+    },
 }
 
 static UI_HANDLE: OnceLock<Mutex<Option<slint::Weak<AppWindow>>>> = OnceLock::new();
@@ -765,6 +774,67 @@ fn show_completion() {
 fn request_confirm(message: &str, action: PendingAction) {
     *pending_slot().lock().unwrap() = Some(action);
     post_dialog(DialogKind::Confirm, "确认操作", message, true, "确认执行");
+}
+
+/// 带自定义标题的确认框：删除这类高风险动作标题要直接写明后果。
+fn request_confirm_with(title: &str, message: &str, action: PendingAction) {
+    *pending_slot().lock().unwrap() = Some(action);
+    post_dialog_ex(
+        DialogKind::Confirm,
+        title,
+        message,
+        true,
+        "确认执行",
+        "取消",
+        false,
+        "",
+        40,
+    );
+}
+
+/// 检查重复对话框自带的提示 / 确认卡片。
+///
+/// 这些弹层不走全局 AppDialog：全屏对话框打开时，全局弹窗的按钮收不到鼠标点击，
+/// 而本对话框内部的按钮是正常的，所以确认和结果都在本窗口内画。
+static HASH_DUP_NOTICE_ACTION: Mutex<Option<PendingAction>> = Mutex::new(None);
+
+/// kind：0 普通 1 成功 2 警告 3 错误 4 确认
+fn hash_dup_notice(
+    ui: &AppWindow,
+    kind: i32,
+    title: &str,
+    body: &str,
+    primary: &str,
+    show_cancel: bool,
+    action: Option<PendingAction>,
+) {
+    *HASH_DUP_NOTICE_ACTION.lock().unwrap() = action;
+    ui.set_hash_dup_notice_kind(kind);
+    ui.set_hash_dup_notice_title(title.into());
+    ui.set_hash_dup_notice_body(wrap_dialog_message(body, 40).into());
+    ui.set_hash_dup_notice_primary(primary.into());
+    ui.set_hash_dup_notice_cancel(show_cancel);
+    ui.set_hash_dup_notice_open(true);
+}
+
+fn hide_hash_dup_notice(ui: &AppWindow) {
+    ui.set_hash_dup_notice_open(false);
+}
+
+/// 取出并清空待执行动作（点「确认执行」时用，必须先取再关卡片）。
+fn take_hash_dup_notice_action() -> Option<PendingAction> {
+    HASH_DUP_NOTICE_ACTION.lock().unwrap().take()
+}
+
+/// 把待执行的批量动作真正跑起来（确认卡片点「确认执行」后调用）。
+fn run_hash_dup_action(weak: &slint::Weak<AppWindow>, action: PendingAction) {
+    match action {
+        PendingAction::HashDupMove(pairs) => execute_hash_dup_move(weak, pairs),
+        PendingAction::HashDupDelete(paths) => execute_hash_dup_delete(weak, paths),
+        PendingAction::HashDupRecycle(paths) => execute_hash_dup_recycle(weak, paths),
+        PendingAction::HashDupLink { hard, items } => execute_hash_dup_link(weak, hard, items),
+        _ => {}
+    }
 }
 
 fn select_rename_source(ui: &AppWindow, path: &Path) {
@@ -3371,118 +3441,940 @@ fn open_hash_mirror(
     run_hash_mirror(ui, true);
 }
 
+/// 检查重复：重复组的元信息（表头与统计用）。
+#[derive(Clone)]
+struct HashDupMeta {
+    sha256: String,
+    size: Option<u64>,
+}
+
+/// 检查重复：列表里的一行文件；表头行没有 entry。
+#[derive(Clone)]
+struct HashDupEntry {
+    full: PathBuf,
+    rel: String,
+    /// 指向 `HashDupView::metas` 的下标
+    group: usize,
+    /// 文件字节数；库里没有大小时为 None（显示 —）
+    bytes: Option<u64>,
+    mtime: f64,
+}
+
+impl HashDupEntry {
+    fn key(&self) -> String {
+        self.full.to_string_lossy().to_lowercase()
+    }
+
+    fn path_len(&self) -> usize {
+        self.full.to_string_lossy().chars().count()
+    }
+}
+
 struct HashDupView {
-    rows: Vec<HashDupRow>,
-    paths: Vec<String>,
-    summary: String,
+    metas: Vec<HashDupMeta>,
+    entries: Vec<HashDupEntry>,
     root_label: String,
-    groups: usize,
+    /// 命中重复的文件总数（超过展示上限时提示只显示一部分）
+    total_files: usize,
+    /// 是否因为行数上限截断了展示
+    truncated: bool,
 }
 
 /// 重复结果对话框是 ScrollView + for 一次性创建所有行，不是虚拟列表；
 /// 2 万行就会让 UI 线程卡十几秒。这里硬性截断，统计仍按全量算。
 const HASH_DUP_MAX_ROWS: usize = 1_000;
 
+/// 对话框当前数据；勾选状态单独存 `HASH_DUP_CHECKED`，行数据随时可重建。
+static HASH_DUP_DATA: Mutex<Option<HashDupView>> = Mutex::new(None);
+/// 与界面行一一对应的文件快照（表头为 None），供复制路径 / 打开 / 定位使用。
+static HASH_DUP_SLOTS: Mutex<Vec<Option<HashDupEntry>>> = Mutex::new(Vec::new());
+/// 已勾选文件（完整路径小写）。
+static HASH_DUP_CHECKED: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// 自定义选择模式：点行体即切换勾选。
+static HASH_DUP_MANUAL: AtomicBool = AtomicBool::new(false);
+/// 批量操作执行中。
+static HASH_DUP_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// 生成结果视图：只保留能完整展示的组，超出上限的部分计入 truncated。
 fn build_hash_dup_view(root_label: &str, groups: &[DupViewGroup]) -> HashDupView {
-    let mut rows = Vec::new();
-    let mut paths = Vec::new();
-    let mut reclaim = 0u64;
+    let mut metas = Vec::new();
+    let mut entries = Vec::new();
+    let mut rows_used = 0usize;
     let mut total_files = 0usize;
-    let mut shown_files = 0usize;
-    for (group_index, group) in groups.iter().enumerate() {
+    for group in groups {
         total_files += group.files.len();
-        if let Some(size) = group.size {
-            reclaim += size.saturating_mul(group.files.len().saturating_sub(1) as u64);
-        }
-        if rows.len() >= HASH_DUP_MAX_ROWS {
+        // 至少要有「表头 + 1 行文件」才值得建这一组。
+        if rows_used + 2 > HASH_DUP_MAX_ROWS {
             continue;
         }
-        rows.push(HashDupRow {
-            header: true,
-            title: format!(
-                "重复组 {} · {} 个文件 · {}{}",
-                group_index + 1,
-                group.files.len(),
-                group
-                    .size
-                    .map(hash_size_text)
-                    .unwrap_or_else(|| "—".into()),
-                if group.files.len() > 1 {
-                    format!(
-                        " · 可省 {}",
-                        hash_size_text(
-                            group
-                                .size
-                                .unwrap_or(0)
-                                .saturating_mul(group.files.len().saturating_sub(1) as u64)
-                        )
-                    )
-                } else {
-                    String::new()
-                }
-            )
-            .into(),
-            path: String::new().into(),
-            size: String::new().into(),
-            mtime: String::new().into(),
-            dir: String::new().into(),
-            detail: group.sha256.chars().take(12).collect::<String>().into(),
-        });
-        paths.push(String::new());
+        let mut group_entries = Vec::new();
         for file in &group.files {
-            if rows.len() >= HASH_DUP_MAX_ROWS {
+            if rows_used + 1 + group_entries.len() >= HASH_DUP_MAX_ROWS {
                 break;
             }
-            let full = PathBuf::from(&file.full);
-            let dir = full
-                .parent()
-                .map(|path| path.to_string_lossy().to_string())
-                .unwrap_or_default();
-            rows.push(HashDupRow {
-                header: false,
-                title: file.rel.clone().into(),
-                path: file.rel.clone().into(),
-                size: file
-                    .size
-                    .or(group.size)
-                    .map(hash_size_text)
-                    .unwrap_or_else(|| "—".into())
-                    .into(),
-                mtime: hashscan::fmt_time(file.mtime).into(),
-                dir: dir.into(),
-                detail: String::new().into(),
+            group_entries.push(HashDupEntry {
+                full: PathBuf::from(&file.full),
+                rel: file.rel.clone(),
+                group: metas.len(),
+                bytes: file.size.or(group.size),
+                mtime: file.mtime.unwrap_or(0.0),
             });
-            paths.push(file.full.clone());
-            shown_files += 1;
         }
+        if group_entries.is_empty() {
+            continue;
+        }
+        metas.push(HashDupMeta {
+            sha256: group.sha256.clone(),
+            size: group.size,
+        });
+        rows_used += 1 + group_entries.len();
+        entries.extend(group_entries);
     }
-    let mut summary = format!(
-        "共 {} 组重复 · 涉及 {} 个文件 · 估算可回收 {} · 双击或右键文件可打开所在位置",
-        groups.len(),
-        total_files,
-        hash_size_text(reclaim)
-    );
-    if shown_files < total_files {
-        summary.push_str(&format!(
-            "（结果过多，仅显示前 {shown_files} 个文件）"
-        ));
-    }
+    let truncated = total_files > entries.len();
     HashDupView {
-        rows,
-        paths,
-        summary,
+        metas,
+        entries,
         root_label: root_label.to_string(),
-        groups: groups.len(),
+        total_files,
+        truncated,
     }
 }
 
+/// 把 entries 拼成「组头 + 文件行」，同时按勾选集合写回 checked / partial。
+fn compose_hash_dup_rows(
+    metas: &[HashDupMeta],
+    entries: &[HashDupEntry],
+    checked: &HashSet<String>,
+) -> (Vec<HashDupRow>, Vec<Option<HashDupEntry>>) {
+    let mut rows: Vec<HashDupRow> = Vec::new();
+    let mut slots: Vec<Option<HashDupEntry>> = Vec::new();
+    let mut group_no = 0i32;
+    let mut start = 0usize;
+    while start < entries.len() {
+        let group = entries[start].group;
+        let mut end = start + 1;
+        while end < entries.len() && entries[end].group == group {
+            end += 1;
+        }
+        let files = &entries[start..end];
+        let meta = metas.get(group);
+        let on = files.iter().filter(|file| checked.contains(&file.key())).count();
+
+        let size_text = meta
+            .and_then(|meta| meta.size)
+            .map(hash_size_text)
+            .unwrap_or_else(|| "—".into());
+        let mut title = format!(
+            "重复组 {} · {} 个文件 · {}",
+            group_no + 1,
+            files.len(),
+            size_text
+        );
+        if let Some(size) = meta.and_then(|meta| meta.size) {
+            if files.len() > 1 {
+                title.push_str(&format!(
+                    " · 可省 {}",
+                    hash_size_text(size.saturating_mul(files.len() as u64 - 1))
+                ));
+            }
+        }
+        rows.push(HashDupRow {
+            header: true,
+            checked: on == files.len() && on > 0,
+            partial: on > 0 && on < files.len(),
+            group: group_no,
+            title: title.into(),
+            path: "".into(),
+            size: "".into(),
+            mtime: "".into(),
+            dir: "".into(),
+            detail: meta
+                .map(|meta| meta.sha256.chars().take(12).collect::<String>())
+                .unwrap_or_default()
+                .into(),
+        });
+        slots.push(None);
+
+        for file in files {
+            rows.push(HashDupRow {
+                header: false,
+                checked: checked.contains(&file.key()),
+                partial: false,
+                group: group_no,
+                title: file.rel.clone().into(),
+                path: file.rel.clone().into(),
+                size: file
+                    .bytes
+                    .map(hash_size_text)
+                    .unwrap_or_else(|| "—".into())
+                    .into(),
+                mtime: hashscan::fmt_time((file.mtime > 0.0).then_some(file.mtime)).into(),
+                dir: file
+                    .full
+                    .parent()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .unwrap_or_default()
+                    .into(),
+                detail: "".into(),
+            });
+            slots.push(Some(file.clone()));
+        }
+        group_no += 1;
+        start = end;
+    }
+    (rows, slots)
+}
+
+fn hash_dup_summary(data: &HashDupView) -> String {
+    let mut reclaim = 0u64;
+    for (index, meta) in data.metas.iter().enumerate() {
+        let count = data
+            .entries
+            .iter()
+            .filter(|entry| entry.group == index)
+            .count() as u64;
+        if let Some(size) = meta.size {
+            reclaim = reclaim.saturating_add(size.saturating_mul(count.saturating_sub(1)));
+        }
+    }
+    let files = data.entries.len();
+    let mut text = format!(
+        "共 {} 组重复 · {} 个文件 · 估算可回收 {}",
+        data.metas.len(),
+        files,
+        hash_size_text(reclaim)
+    );
+    if data.truncated {
+        text.push_str(&format!("（结果过多，仅显示前 {files} 个文件）"));
+    }
+    text
+}
+
+/// 重画对话框：行由「数据 + 勾选集合」重算，删除 / 移动后也能直接刷新。
+fn refresh_hash_dup_dialog(ui: &AppWindow) {
+    let (rows, slots, selected, bytes, summary) = {
+        let guard = HASH_DUP_DATA.lock().unwrap();
+        let Some(data) = guard.as_ref() else { return };
+        let checked = HASH_DUP_CHECKED.lock().unwrap();
+        let (rows, slots) = compose_hash_dup_rows(&data.metas, &data.entries, &checked);
+        let selected = slots
+            .iter()
+            .flatten()
+            .filter(|entry| checked.contains(&entry.key()))
+            .count();
+        let bytes = slots
+            .iter()
+            .flatten()
+            .filter(|entry| checked.contains(&entry.key()))
+            .filter_map(|entry| entry.bytes)
+            .fold(0u64, |sum, value| sum.saturating_add(value));
+        (rows, slots, selected, bytes, hash_dup_summary(data))
+    };
+    *HASH_DUP_SLOTS.lock().unwrap() = slots;
+    ui.set_hash_dup_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_hash_dup_summary(summary.into());
+    ui.set_hash_dup_selected_count(selected as i32);
+    ui.set_hash_dup_selection_text(
+        format!("已选 {selected} 个文件 · {}", hash_size_text(bytes)).into(),
+    );
+}
+
+fn hash_dup_path_at(index: i32) -> String {
+    HASH_DUP_SLOTS
+        .lock()
+        .unwrap()
+        .get(index.max(0) as usize)
+        .and_then(|slot| slot.as_ref())
+        .map(|entry| entry.full.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
 fn open_hash_duplicates(ui: &AppWindow, view: HashDupView) {
-    HASH_DUP_GROUPS.lock().unwrap().clear();
-    *HASH_DUP_PATHS.lock().unwrap() = view.paths;
-    ui.set_hash_dup_rows(ModelRc::new(VecModel::from(view.rows)));
-    ui.set_hash_dup_root(view.root_label.into());
-    ui.set_hash_dup_summary(view.summary.into());
+    HASH_DUP_CHECKED.lock().unwrap().clear();
+    HASH_DUP_MANUAL.store(false, Ordering::SeqCst);
+    HASH_DUP_BUSY.store(false, Ordering::SeqCst);
+    ui.set_hash_dup_manual(false);
+    ui.set_hash_dup_busy(false);
+    ui.set_hash_dup_root(view.root_label.clone().into());
+    *HASH_DUP_DATA.lock().unwrap() = Some(view);
+    refresh_hash_dup_dialog(ui);
     ui.set_hash_dup_open(true);
+}
+
+/// 分组区间：entries 按 group 连续排列，返回 (组下标, 起..止)。
+fn hash_dup_group_ranges(entries: &[HashDupEntry]) -> Vec<(usize, std::ops::Range<usize>)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < entries.len() {
+        let group = entries[start].group;
+        let mut end = start + 1;
+        while end < entries.len() && entries[end].group == group {
+            end += 1;
+        }
+        ranges.push((group, start..end));
+        start = end;
+    }
+    ranges
+}
+
+/// 勾选后要处理的文件，按列表顺序返回。
+fn hash_dup_selected_entries() -> Vec<HashDupEntry> {
+    let guard = HASH_DUP_DATA.lock().unwrap();
+    let Some(data) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let checked = HASH_DUP_CHECKED.lock().unwrap();
+    data.entries
+        .iter()
+        .filter(|entry| checked.contains(&entry.key()))
+        .cloned()
+        .collect()
+}
+
+/// 选中项合计字节数。
+fn hash_dup_selected_bytes(entries: &[HashDupEntry]) -> u64 {
+    entries
+        .iter()
+        .filter_map(|entry| entry.bytes)
+        .fold(0u64, |sum, value| sum.saturating_add(value))
+}
+
+/// 选择命令的纯计算部分（便于单测）：
+/// 0 除最长路径 1 除最短路径 2 除最大大小 3 除最小大小 4 除最新 5 除最旧
+/// 6 反转本组 7 反转全部 8 全选 9 取消全选
+fn hash_dup_selection_after(
+    entries: &[HashDupEntry],
+    current: &HashSet<String>,
+    command: i32,
+    group: usize,
+) -> HashSet<String> {
+    let mut next = current.clone();
+    match command {
+        0..=5 => {
+            // 每组留一项（最长/最短路径、最大/最小、最新/最旧），其余全勾上。
+            for (_, range) in hash_dup_group_ranges(entries) {
+                let mut pick = range.start;
+                for index in range.clone() {
+                    let candidate = &entries[index];
+                    let kept = &entries[pick];
+                    let better = match command {
+                        0 => candidate.path_len() > kept.path_len(),
+                        1 => candidate.path_len() < kept.path_len(),
+                        2 => candidate.bytes.unwrap_or(0) > kept.bytes.unwrap_or(0),
+                        3 => candidate.bytes.unwrap_or(0) < kept.bytes.unwrap_or(0),
+                        4 => candidate.mtime > kept.mtime,
+                        5 => candidate.mtime < kept.mtime,
+                        _ => false,
+                    };
+                    if better {
+                        pick = index;
+                    }
+                }
+                for index in range {
+                    let key = entries[index].key();
+                    if index == pick {
+                        next.remove(&key);
+                    } else {
+                        next.insert(key);
+                    }
+                }
+            }
+        }
+        6 => {
+            for entry in entries {
+                if entry.group != group {
+                    continue;
+                }
+                let key = entry.key();
+                if !next.remove(&key) {
+                    next.insert(key);
+                }
+            }
+        }
+        7 => {
+            for entry in entries {
+                let key = entry.key();
+                if !next.remove(&key) {
+                    next.insert(key);
+                }
+            }
+        }
+        8 => {
+            for entry in entries {
+                next.insert(entry.key());
+            }
+        }
+        9 => next.clear(),
+        _ => {}
+    }
+    next
+}
+
+fn hash_dup_apply_select(ui: &AppWindow, command: i32, group: i32) {
+    if command == 10 {
+        let manual = !HASH_DUP_MANUAL.load(Ordering::SeqCst);
+        HASH_DUP_MANUAL.store(manual, Ordering::SeqCst);
+        ui.set_hash_dup_manual(manual);
+        ui.set_tool_status(
+            if manual {
+                "自定义选择：单击列表行即可勾选 / 取消该文件。"
+            } else {
+                "已退出自定义选择：改用左侧勾选框选择文件。"
+            }
+            .into(),
+        );
+        return;
+    }
+    let next = {
+        let guard = HASH_DUP_DATA.lock().unwrap();
+        let Some(data) = guard.as_ref() else { return };
+        let group = group.max(0) as usize;
+        if command == 6 && !data.entries.iter().any(|entry| entry.group == group) {
+            drop(guard);
+            ui.set_tool_status("这一组没有可反转的文件。".into());
+            return;
+        }
+        let current = HASH_DUP_CHECKED.lock().unwrap().clone();
+        hash_dup_selection_after(&data.entries, &current, command, group)
+    };
+    *HASH_DUP_CHECKED.lock().unwrap() = next;
+    refresh_hash_dup_dialog(ui);
+}
+
+fn hash_dup_toggle_row(ui: &AppWindow, index: i32) {
+    {
+        let slots = HASH_DUP_SLOTS.lock().unwrap();
+        let Some(Some(entry)) = slots.get(index.max(0) as usize) else {
+            return;
+        };
+        let key = entry.key();
+        let mut checked = HASH_DUP_CHECKED.lock().unwrap();
+        if !checked.remove(&key) {
+            checked.insert(key);
+        }
+    }
+    refresh_hash_dup_dialog(ui);
+}
+
+fn hash_dup_toggle_group(ui: &AppWindow, index: i32) {
+    let Some(row) = ui
+        .get_hash_dup_rows()
+        .row_data(index.max(0) as usize)
+        else {
+        return;
+    };
+    if !row.header {
+        return;
+    }
+    let group = row.group.max(0) as usize;
+    // 组头已全选时点一下取消整组；部分勾选时点一下补齐整组。
+    let turn_off = row.checked;
+    {
+        let guard = HASH_DUP_DATA.lock().unwrap();
+        let Some(data) = guard.as_ref() else { return };
+        let mut checked = HASH_DUP_CHECKED.lock().unwrap();
+        for entry in &data.entries {
+            if entry.group != group {
+                continue;
+            }
+            let key = entry.key();
+            if turn_off {
+                checked.remove(&key);
+            } else {
+                checked.insert(key);
+            }
+        }
+    }
+    refresh_hash_dup_dialog(ui);
+}
+
+/// 目标目录里的一级子目录名：把盘符 / UNC 主机名里的非法字符换掉。
+fn hash_dup_safe_component(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if matches!(ch, ':' | '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|') {
+            out.push('_');
+        } else if ch != '\0' {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim_matches(|ch| ch == '_' || ch == '.').to_string();
+    if trimmed.is_empty() {
+        "root".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// 移动目标：`<目标>\<盘符或共享名>\<原相对目录>\<文件名>`。
+/// 保留原层级，避免不同目录下的同名副本在目标里互相覆盖。
+fn hash_dup_move_target(dest: &Path, entry: &HashDupEntry) -> PathBuf {
+    let disk = entry
+        .full
+        .components()
+        .next()
+        .map(|part| part.as_os_str().to_string_lossy().to_string())
+        .unwrap_or_default();
+    let normalized = entry.rel.replace('\\', "/");
+    let rel = Path::new(&normalized);
+    let mut target = dest.join(hash_dup_safe_component(&disk));
+    if let Some(parent) = rel.parent() {
+        if !parent.as_os_str().is_empty() {
+            target = target.join(parent);
+        }
+    }
+    let name = rel
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .or_else(|| {
+            entry
+                .full
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "file".to_string());
+    target.join(name)
+}
+
+fn hash_dup_same_volume(left: &Path, right: &Path) -> bool {
+    let root = |path: &Path| {
+        path.components()
+            .next()
+            .map(|part| part.as_os_str().to_string_lossy().to_uppercase())
+            .unwrap_or_default()
+    };
+    let left = root(left);
+    !left.is_empty() && left == root(right)
+}
+
+/// 把 target 换成指向 source 的硬链接 / 软链接：先改名备份，链接成功后再删备份；
+/// 链接失败就把备份改回去，保证原文件名不会凭空消失。
+fn hash_dup_replace_with_link(hard: bool, source: &Path, target: &Path) -> Result<(), String> {
+    if !fsops::path_exists(source) {
+        return Err(format!("链接源不存在：{}", source.display()));
+    }
+    if !fsops::path_exists(target) {
+        return Err(format!("目标文件不存在：{}", target.display()));
+    }
+    if hard && !hash_dup_same_volume(source, target) {
+        return Err(format!(
+            "硬链接要求同一磁盘：{} ↔ {}",
+            source.display(),
+            target.display()
+        ));
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = target
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let backup = target.with_file_name(format!(".ftdup-bak-{nanos:x}-{name}"));
+    fsops::rename_light(target, &backup).map_err(|error| format!("改名到备份失败：{error}"))?;
+    let linked = if hard {
+        fs::hard_link(source, target).map_err(|error| format!("创建硬链接失败：{error}"))
+    } else {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(source, target)
+                .map_err(|error| format!("创建软链接失败（需开发者模式或管理员权限）：{error}"))
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(source, target)
+                .map_err(|error| format!("创建软链接失败：{error}"))
+        }
+    };
+    match linked {
+        Ok(()) => {
+            if let Err(error) = fs::remove_file(&backup) {
+                return Err(format!(
+                    "链接已建立，但备份文件删除失败，请手动清理：{}：{error}",
+                    backup.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fsops::rename_light(&backup, target);
+            Err(error)
+        }
+    }
+}
+
+/// 从对话框数据里移除已处理的文件；组内不足两个文件时整组收起并重排下标。
+fn hash_dup_drop_entries(keys: &HashSet<String>) {
+    let mut guard = HASH_DUP_DATA.lock().unwrap();
+    let Some(data) = guard.as_mut() else { return };
+    data.entries.retain(|entry| !keys.contains(&entry.key()));
+
+    let mut order: Vec<usize> = data.entries.iter().map(|entry| entry.group).collect();
+    order.sort_unstable();
+    order.dedup();
+    let mut kept: Vec<usize> = Vec::new();
+    for group in order {
+        let count = data
+            .entries
+            .iter()
+            .filter(|entry| entry.group == group)
+            .count();
+        if count >= 2 {
+            kept.push(group);
+        }
+    }
+    let mut remap: HashMap<usize, usize> = HashMap::new();
+    let mut metas = Vec::new();
+    for (new_index, old) in kept.iter().enumerate() {
+        remap.insert(*old, new_index);
+        metas.push(data.metas[*old].clone());
+    }
+    data.entries.retain(|entry| remap.contains_key(&entry.group));
+    for entry in data.entries.iter_mut() {
+        entry.group = remap[&entry.group];
+    }
+    data.metas = metas;
+    data.truncated = false;
+    let alive: HashSet<String> = data.entries.iter().map(|entry| entry.key()).collect();
+    drop(guard);
+    HASH_DUP_CHECKED.lock().unwrap().retain(|key| alive.contains(key));
+}
+
+fn hash_dup_clear_checks(keys: &HashSet<String>) {
+    let mut checked = HASH_DUP_CHECKED.lock().unwrap();
+    for key in keys {
+        checked.remove(key);
+    }
+}
+
+/// 批量操作收尾：刷新列表 + 统一的结果弹窗（失败明细最多列 20 条）。
+fn finish_hash_dup_batch(
+    ui: &AppWindow,
+    title: &str,
+    verb: &str,
+    success: usize,
+    errors: Vec<String>,
+    removed: Vec<PathBuf>,
+) {
+    if !removed.is_empty() {
+        let keys: HashSet<String> = removed
+            .iter()
+            .map(|path| path.to_string_lossy().to_lowercase())
+            .collect();
+        hash_dup_drop_entries(&keys);
+    }
+    refresh_hash_dup_dialog(ui);
+
+    let mut message = format!("{verb} {success} 个文件");
+    if !errors.is_empty() {
+        message.push_str(&format!("；失败 {} 个", errors.len()));
+    }
+    ui.set_tool_status(message.clone().into());
+    let mut body = message;
+    if !errors.is_empty() {
+        body.push_str("\n\n失败明细（前 20 条）：\n");
+        for error in errors.iter().take(20) {
+            body.push_str(error);
+            body.push('\n');
+        }
+    }
+    hash_dup_notice(
+        ui,
+        if errors.is_empty() { 1 } else { 2 },
+        title,
+        &body,
+        "知道了",
+        false,
+        None,
+    );
+}
+
+fn execute_hash_dup_move(weak: &slint::Weak<AppWindow>, pairs: Vec<(PathBuf, PathBuf)>) {
+    if let Some(ui) = weak.upgrade() {
+        HASH_DUP_BUSY.store(true, Ordering::SeqCst);
+        ui.set_hash_dup_busy(true);
+        ui.set_tool_status(format!("正在移动 {} 个文件…", pairs.len()).into());
+    }
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let mut removed = Vec::new();
+        let mut errors = Vec::new();
+        for (source, target) in &pairs {
+            match fsops::move_duplicate_file(source, target) {
+                Ok(_) => removed.push(source.clone()),
+                Err(error) => errors.push(format!("{}：{error}", source.display())),
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            HASH_DUP_BUSY.store(false, Ordering::SeqCst);
+            ui.set_hash_dup_busy(false);
+            let count = removed.len();
+            finish_hash_dup_batch(&ui, "移动重复文件", "已移动", count, errors, removed);
+        });
+    });
+}
+
+fn execute_hash_dup_delete(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
+    if let Some(ui) = weak.upgrade() {
+        HASH_DUP_BUSY.store(true, Ordering::SeqCst);
+        ui.set_hash_dup_busy(true);
+        ui.set_tool_status(format!("正在删除 {} 个文件…", paths.len()).into());
+    }
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let mut removed = Vec::new();
+        let mut errors = Vec::new();
+        for path in &paths {
+            match fs::remove_file(path) {
+                Ok(()) => removed.push(path.clone()),
+                Err(error) => errors.push(format!("{}：{error}", path.display())),
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            HASH_DUP_BUSY.store(false, Ordering::SeqCst);
+            ui.set_hash_dup_busy(false);
+            let count = removed.len();
+            finish_hash_dup_batch(&ui, "永久删除", "已删除", count, errors, removed);
+        });
+    });
+}
+
+fn execute_hash_dup_recycle(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
+    if let Some(ui) = weak.upgrade() {
+        HASH_DUP_BUSY.store(true, Ordering::SeqCst);
+        ui.set_hash_dup_busy(true);
+        ui.set_tool_status(format!("正在移入回收站：{} 个文件…", paths.len()).into());
+    }
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let result = fsops::recycle_paths(&paths);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            HASH_DUP_BUSY.store(false, Ordering::SeqCst);
+            ui.set_hash_dup_busy(false);
+            match result {
+                Ok(count) => {
+                    finish_hash_dup_batch(&ui, "移入回收站", "已移入回收站", count, Vec::new(), paths);
+                }
+                Err(error) => {
+                    ui.set_tool_status(format!("移入回收站失败：{error}").into());
+                    post_dialog(DialogKind::Error, "移入回收站失败", &error, false, "知道了");
+                }
+            }
+        });
+    });
+}
+
+fn execute_hash_dup_link(
+    weak: &slint::Weak<AppWindow>,
+    hard: bool,
+    items: Vec<(PathBuf, PathBuf)>,
+) {
+    let label = if hard { "硬链接" } else { "软链接" };
+    if let Some(ui) = weak.upgrade() {
+        HASH_DUP_BUSY.store(true, Ordering::SeqCst);
+        ui.set_hash_dup_busy(true);
+        ui.set_tool_status(format!("正在替换为{label}：{} 个文件…", items.len()).into());
+    }
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let mut linked = Vec::new();
+        let mut errors = Vec::new();
+        for (source, target) in &items {
+            match hash_dup_replace_with_link(hard, source, target) {
+                Ok(()) => linked.push(target.clone()),
+                Err(error) => errors.push(format!("{}：{error}", target.display())),
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            HASH_DUP_BUSY.store(false, Ordering::SeqCst);
+            ui.set_hash_dup_busy(false);
+            if !linked.is_empty() {
+                let keys: HashSet<String> = linked
+                    .iter()
+                    .map(|path| path.to_string_lossy().to_lowercase())
+                    .collect();
+                hash_dup_clear_checks(&keys);
+            }
+            let count = linked.len();
+            let title = if hard { "替换为硬链接" } else { "替换为软链接" };
+            let verb = if hard { "已替换为硬链接" } else { "已替换为软链接" };
+            finish_hash_dup_batch(&ui, title, verb, count, errors, Vec::new());
+        });
+    });
+}
+
+fn hash_dup_request_action(ui: &AppWindow, kind: i32) {
+    if HASH_DUP_BUSY.load(Ordering::SeqCst) {
+        return;
+    }
+    let selected = hash_dup_selected_entries();
+    if selected.is_empty() {
+        hash_dup_notice(
+            ui,
+            2,
+            "没有选中的文件",
+            "请先勾选要处理的副本：可以点左侧勾选框，或在右键菜单里用「选择除…外的所有项」批量勾选。",
+            "知道了",
+            false,
+            None,
+        );
+        return;
+    }
+    let bytes = hash_dup_selected_bytes(&selected);
+    match kind {
+        20 => {
+            let Some(dest) = rfd::FileDialog::new()
+                .set_title("选择重复文件的移动目标")
+                .pick_folder()
+            else {
+                return;
+            };
+            let pairs: Vec<(PathBuf, PathBuf)> = selected
+                .iter()
+                .map(|entry| (entry.full.clone(), hash_dup_move_target(&dest, entry)))
+                .collect();
+            let sample = pairs
+                .first()
+                .map(|(_, target)| target.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let message = format!(
+                "将把 {} 个文件（{}）移动到：\n{}\n\n落盘结构：目标目录\\盘符\\原相对目录\\文件名，例如：\n{}\n\n同名文件自动加 _1 后缀，不覆盖已有文件。",
+                pairs.len(),
+                hash_size_text(bytes),
+                dest.display(),
+                sample
+            );
+            hash_dup_notice(
+                ui,
+                4,
+                "移动重复文件",
+                &message,
+                "确认执行",
+                true,
+                Some(PendingAction::HashDupMove(pairs)),
+            );
+        }
+        21 => {
+            let paths: Vec<PathBuf> = selected.iter().map(|entry| entry.full.clone()).collect();
+            let message = format!(
+                "将永久删除 {} 个文件（{}）。\n\n不进回收站，删除后无法恢复。\n\n确认删除？",
+                paths.len(),
+                hash_size_text(bytes)
+            );
+            hash_dup_notice(
+                ui,
+                3,
+                "永久删除",
+                &message,
+                "永久删除",
+                true,
+                Some(PendingAction::HashDupDelete(paths)),
+            );
+        }
+        22 => {
+            let paths: Vec<PathBuf> = selected.iter().map(|entry| entry.full.clone()).collect();
+            let disabled = fsops::recycle_disabled_roots(&paths);
+            if !disabled.is_empty() {
+                let message = format!(
+                    "以下磁盘已关闭回收站：{}。继续操作会永久删除文件，已取消。请改用「移动」或「删除」。",
+                    disabled.join("、")
+                );
+                ui.set_tool_status("该磁盘已关闭回收站，已取消".into());
+                hash_dup_notice(ui, 3, "已取消", &message, "知道了", false, None);
+                return;
+            }
+            let message = format!(
+                "将把 {} 个文件（{}）移入回收站。\n\n移入后仍可从回收站恢复。",
+                paths.len(),
+                hash_size_text(bytes)
+            );
+            hash_dup_notice(
+                ui,
+                4,
+                "移入回收站",
+                &message,
+                "移入回收站",
+                true,
+                Some(PendingAction::HashDupRecycle(paths)),
+            );
+        }
+        23 | 24 => {
+            let hard = kind == 23;
+            let label = if hard { "硬链接" } else { "软链接" };
+            let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut skipped_groups = 0usize;
+            {
+                let guard = HASH_DUP_DATA.lock().unwrap();
+                let Some(data) = guard.as_ref() else { return };
+                let checked = HASH_DUP_CHECKED.lock().unwrap();
+                for (_, range) in hash_dup_group_ranges(&data.entries) {
+                    // 每组保留第一个未勾选的文件当链接源。
+                    let kept = range
+                        .clone()
+                        .find(|index| !checked.contains(&data.entries[*index].key()));
+                    let Some(kept) = kept else {
+                        skipped_groups += 1;
+                        continue;
+                    };
+                    let source = data.entries[kept].full.clone();
+                    for index in range {
+                        if checked.contains(&data.entries[index].key()) {
+                            items.push((source.clone(), data.entries[index].full.clone()));
+                        }
+                    }
+                }
+            }
+            if items.is_empty() {
+                let title = format!("无法建立{label}");
+                hash_dup_notice(
+                    ui,
+                    2,
+                    &title,
+                    "每个重复组都要保留一个未勾选的文件作为链接源。当前勾选把整组都选上了，请先取消其中一个。",
+                    "知道了",
+                    false,
+                    None,
+                );
+                return;
+            }
+            let mut message = format!(
+                "将把 {} 个文件替换为指向同组保留文件的{label}。\n\n每组保留第一个未勾选的文件作为链接源，共涉及 {} 个源文件。",
+                items.len(),
+                items
+                    .iter()
+                    .map(|(source, _)| source.to_string_lossy().to_lowercase())
+                    .collect::<HashSet<_>>()
+                    .len()
+            );
+            if skipped_groups > 0 {
+                message.push_str(&format!(
+                    "\n\n有 {skipped_groups} 个组整组都被勾选，没有可保留的源文件，将跳过。"
+                ));
+            }
+            message.push_str(if hard {
+                "\n\n硬链接不占额外空间，但要求源与目标在同一磁盘的 NTFS 卷；删除任一链接不影响另一份。"
+            } else {
+                "\n\n软链接只是指向源文件的快捷引用，源文件被删除后链接会失效；创建软链接需要开发者模式或管理员权限。"
+            });
+            let action = PendingAction::HashDupLink { hard, items };
+            hash_dup_notice(
+                ui,
+                4,
+                &format!("替换为{label}"),
+                &message,
+                "确认执行",
+                true,
+                Some(action),
+            );
+        }
+        _ => {}
+    }
 }
 
 fn hash_visible_relative(ui: &AppWindow, index: i32) -> Option<String> {
@@ -14786,7 +15678,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     match view {
                         Some(view) => {
                             ui.set_tool_status(
-                                format!("检查重复完成：{} 组", view.groups).into(),
+                                format!("检查重复完成：{} 组", view.metas.len()).into(),
                             );
                             open_hash_duplicates(&ui, view);
                         }
@@ -15013,6 +15905,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = weak.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
+                hide_hash_dup_notice(&ui);
                 ui.set_hash_dup_open(false);
             }
         }
@@ -15022,12 +15915,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = weak.clone();
         move |index| {
             let Some(ui) = weak.upgrade() else { return; };
-            let path = HASH_DUP_PATHS
-                .lock()
-                .unwrap()
-                .get(index.max(0) as usize)
-                .cloned()
-                .unwrap_or_default();
+            let path = hash_dup_path_at(index);
             if path.is_empty() {
                 return;
             }
@@ -15042,16 +15930,78 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = weak.clone();
         move |index| {
             let Some(_ui) = weak.upgrade() else { return; };
-            let full = HASH_DUP_PATHS
-                .lock()
-                .unwrap()
-                .get(index.max(0) as usize)
-                .cloned()
-                .unwrap_or_default();
+            let full = hash_dup_path_at(index);
             if full.is_empty() {
                 return;
             }
             reveal_path_in_explorer(Path::new(&full));
+        }
+    });
+
+    ui.on_hash_dup_open_file({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            let full = hash_dup_path_at(index);
+            if full.is_empty() {
+                return;
+            }
+            // 资源管理器里双击同款：交给系统默认程序打开。
+            match open_folder_shell(Path::new(&full)) {
+                Ok(()) => ui.set_tool_status(format!("已打开文件：{full}").into()),
+                Err(error) => show_error(&format!("打开文件失败：{error}\n{full}")),
+            }
+        }
+    });
+
+    ui.on_hash_dup_toggle_row({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            hash_dup_toggle_row(&ui, index);
+        }
+    });
+
+    ui.on_hash_dup_toggle_group({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return; };
+            hash_dup_toggle_group(&ui, index);
+        }
+    });
+
+    ui.on_hash_dup_select({
+        let weak = weak.clone();
+        move |command, group| {
+            let Some(ui) = weak.upgrade() else { return; };
+            hash_dup_apply_select(&ui, command, group);
+        }
+    });
+
+    ui.on_hash_dup_action({
+        let weak = weak.clone();
+        move |kind| {
+            let Some(ui) = weak.upgrade() else { return; };
+            hash_dup_request_action(&ui, kind);
+        }
+    });
+    ui.on_hash_dup_notice_confirm({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let action = take_hash_dup_notice_action();
+            hide_hash_dup_notice(&ui);
+            if let Some(action) = action {
+                run_hash_dup_action(&weak, action);
+            }
+        }
+    });
+    ui.on_hash_dup_notice_cancel_clicked({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            take_hash_dup_notice_action();
+            hide_hash_dup_notice(&ui);
         }
     });
 
@@ -15236,6 +16186,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 Some(PendingAction::HashMirrorSync(plan)) => execute_mirror_sync(&weak, *plan),
                 Some(PendingAction::DupRecycle(paths)) => execute_duplicate_recycle(&weak, paths),
                 Some(PendingAction::DupMove(pairs)) => execute_duplicate_move(&weak, pairs),
+                Some(PendingAction::HashDupMove(pairs)) => execute_hash_dup_move(&weak, pairs),
+                Some(PendingAction::HashDupDelete(paths)) => execute_hash_dup_delete(&weak, paths),
+                Some(PendingAction::HashDupRecycle(paths)) => {
+                    execute_hash_dup_recycle(&weak, paths)
+                }
+                Some(PendingAction::HashDupLink { hard, items }) => {
+                    execute_hash_dup_link(&weak, hard, items)
+                }
                 None => {}
             }
         }
@@ -15266,6 +16224,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 | Some(PendingAction::HashMirrorSync(_))
                 | Some(PendingAction::DupRecycle(_))
                 | Some(PendingAction::DupMove(_))
+                | Some(PendingAction::HashDupMove(_))
+                | Some(PendingAction::HashDupDelete(_))
+                | Some(PendingAction::HashDupRecycle(_))
+                | Some(PendingAction::HashDupLink { .. })
                 | None => {}
             }
         }
@@ -15350,6 +16312,77 @@ fn main() -> Result<(), slint::PlatformError> {
             });
             slint::Timer::single_shot(std::time::Duration::from_millis(700), move || {
                 start_hash_scan(&weak, false);
+            });
+        }
+    }
+
+    // 调试构建：FT_DUP_DEMO=<目录> 时递归收集目录下的文件、按大小分组（大小相同视为同一组），
+    // 直接打开「检查重复」窗口，方便本地回归右键菜单与批量操作（release 不包含）。
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("FT_DUP_DEMO") {
+        let root = PathBuf::from(raw.trim());
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.is_file() {
+                    files.push(path);
+                }
+            }
+        }
+        fsops::sort_natural(&mut files);
+        let mut buckets: std::collections::BTreeMap<u64, Vec<PathBuf>> =
+            std::collections::BTreeMap::new();
+        for path in files {
+            if let Ok(meta) = fs::metadata(&path) {
+                buckets.entry(meta.len()).or_default().push(path);
+            }
+        }
+        let mut groups: Vec<DupViewGroup> = Vec::new();
+        for (size, paths) in buckets {
+            if paths.len() < 2 {
+                continue;
+            }
+            let views: Vec<DupViewFile> = paths
+                .iter()
+                .map(|path| DupViewFile {
+                    rel: path
+                        .strip_prefix(&root)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .to_string(),
+                    full: path.to_string_lossy().to_string(),
+                    size: Some(size),
+                    mtime: fs::metadata(path)
+                        .ok()
+                        .and_then(|meta| meta.modified().ok())
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|span| span.as_secs_f64()),
+                })
+                .collect();
+            groups.push(DupViewGroup {
+                sha256: format!("{:064x}", groups.len() + 1),
+                size: Some(size),
+                files: views,
+            });
+        }
+        if !groups.is_empty() {
+            let weak = ui.as_weak();
+            let label = root.to_string_lossy().to_string();
+            slint::Timer::single_shot(std::time::Duration::from_millis(600), move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_current_page(20);
+                    let view = build_hash_dup_view(&label, &groups);
+                    open_hash_duplicates(&ui, view);
+                    // 回归用：顺便打开「管理扫描目录」，验证检查重复窗口压在它上面。
+                    if std::env::var_os("FT_DUP_ROOT").is_some() {
+                        ui.set_hash_manage_open(true);
+                    }
+                }
             });
         }
     }
@@ -15483,10 +16516,10 @@ fn main() -> Result<(), slint::PlatformError> {
 mod tests {
     use super::{
         build_hash_dup_view, build_mirror_tree, filter_item_paths, flatten_mirror_tree,
-        format_thousands, hash_mirror_file_row, hash_plain_path, hash_relative_time_at,
-        hash_repair_stored_path, hash_sort_optional, image_options_from_value,
-        image_options_json, sort_pages_by_catalog, wrap_dialog_message, DupViewFile, DupViewGroup,
-        ImageOptionsState, NavEntry, HASH_DUP_MAX_ROWS,
+        format_thousands, hash_dup_selection_after, hash_dup_summary, hash_mirror_file_row,
+        hash_plain_path, hash_relative_time_at, hash_repair_stored_path, hash_sort_optional,
+        image_options_from_value, image_options_json, sort_pages_by_catalog, wrap_dialog_message,
+        DupViewFile, DupViewGroup, HashDupEntry, ImageOptionsState, NavEntry, HASH_DUP_MAX_ROWS,
     };
     use crate::hashscan::{MirrorKind, MirrorRow};
     use std::collections::HashSet;
@@ -15558,10 +16591,73 @@ mod tests {
             files,
         };
         let view = build_hash_dup_view("C:\\test", &[group]);
-        assert_eq!(view.groups, 1);
-        // 一组表头 + 最多 HASH_DUP_MAX_ROWS 个文件行。
-        assert!(view.rows.len() <= HASH_DUP_MAX_ROWS + 1);
-        assert!(view.summary.contains("仅显示前"));
+        assert_eq!(view.metas.len(), 1);
+        // 一条组头 + 最多 HASH_DUP_MAX_ROWS - 1 个文件行。
+        assert!(view.entries.len() < HASH_DUP_MAX_ROWS);
+        assert!(view.truncated);
+        assert!(hash_dup_summary(&view).contains("仅显示前"));
+    }
+
+    fn dup_entry(group: usize, name: &str, bytes: u64, mtime: f64) -> HashDupEntry {
+        HashDupEntry {
+            full: PathBuf::from(format!("C:\\root\\g{group}\\{name}")),
+            rel: name.to_string(),
+            group,
+            bytes: Some(bytes),
+            mtime,
+        }
+    }
+
+    #[test]
+    fn selection_keeps_newest_in_each_group() {
+        let entries = vec![
+            dup_entry(0, "a.txt", 10, 100.0),
+            dup_entry(0, "very-long-name-b.txt", 10, 300.0),
+            dup_entry(1, "c.txt", 20, 50.0),
+            dup_entry(1, "d.txt", 20, 400.0),
+        ];
+        let selected = hash_dup_selection_after(&entries, &HashSet::new(), 4, 0);
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains("c:\\root\\g0\\a.txt"));
+        assert!(selected.contains("c:\\root\\g1\\c.txt"));
+        assert!(!selected.contains("c:\\root\\g0\\very-long-name-b.txt"));
+        assert!(!selected.contains("c:\\root\\g1\\d.txt"));
+    }
+
+    #[test]
+    fn selection_keeps_oldest_and_longest_path_rules() {
+        let entries = vec![
+            dup_entry(0, "short.txt", 10, 100.0),
+            dup_entry(0, "much-longer-name.txt", 10, 200.0),
+        ];
+        // 除最旧外全选：留下 mtime 更小的 short.txt
+        let oldest = hash_dup_selection_after(&entries, &HashSet::new(), 5, 0);
+        assert!(!oldest.contains("c:\\root\\g0\\short.txt"));
+        assert!(oldest.contains("c:\\root\\g0\\much-longer-name.txt"));
+
+        // 除最长路径外全选：留下路径更长的 much-longer-name.txt
+        let longest = hash_dup_selection_after(&entries, &HashSet::new(), 0, 0);
+        assert!(longest.contains("c:\\root\\g0\\short.txt"));
+        assert!(!longest.contains("c:\\root\\g0\\much-longer-name.txt"));
+    }
+
+    #[test]
+    fn selection_invert_group_only_touches_that_group() {
+        let entries = vec![
+            dup_entry(0, "a.txt", 10, 100.0),
+            dup_entry(0, "b.txt", 10, 200.0),
+            dup_entry(1, "c.txt", 10, 300.0),
+            dup_entry(1, "d.txt", 10, 400.0),
+        ];
+        let mut current = HashSet::new();
+        current.insert("c:\\root\\g0\\a.txt".to_string());
+        current.insert("c:\\root\\g1\\c.txt".to_string());
+        let next = hash_dup_selection_after(&entries, &current, 6, 0);
+        assert!(!next.contains("c:\\root\\g0\\a.txt"));
+        assert!(next.contains("c:\\root\\g0\\b.txt"));
+        // 第二组保持原样
+        assert!(next.contains("c:\\root\\g1\\c.txt"));
+        assert!(!next.contains("c:\\root\\g1\\d.txt"));
     }
 
     #[test]

@@ -37,9 +37,25 @@ pub struct Options {
 pub struct Summary {
     pub files: usize,
     pub moved: usize,
+    /// 已经位于目标分组文件夹里、无需移动（对整理过的目录再分一次时常见）
+    pub in_place: usize,
     pub skipped: usize,
     pub failed: usize,
     pub folders: usize,
+}
+
+/// 逐条明细日志的上限：命中量很大时只列前若干条，避免刷屏并拖慢界面。
+const DETAIL_LOG_LIMIT: usize = 20;
+
+/// 判断两个路径是否指向同一个文件（Windows 路径大小写不敏感，正反斜杠等价）。
+fn same_path(a: &Path, b: &Path) -> bool {
+    fn normalize(path: &Path) -> String {
+        path.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    }
+    normalize(a) == normalize(b)
 }
 
 /// 扫描到的一个待分组文件。
@@ -273,6 +289,9 @@ fn log_summary(log: &mut dyn FnMut(String, u8), mode: GroupMode, summary: &Summa
             summary.moved, summary.skipped, summary.folders
         ),
     };
+    if summary.in_place > 0 {
+        message.push_str(&format!("已就位 {} 个。", summary.in_place));
+    }
     if summary.failed > 0 {
         message.push_str(&format!("失败 {} 个。", summary.failed));
     }
@@ -295,6 +314,9 @@ pub fn status_text(mode: GroupMode, summary: &Summary) -> String {
     };
     if summary.failed > 0 {
         text.push_str(&format!("，失败 {} 个", summary.failed));
+    }
+    if summary.in_place > 0 {
+        text.push_str(&format!("，已就位 {} 个", summary.in_place));
     }
     text
 }
@@ -350,13 +372,21 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
         ..Summary::default()
     };
 
+    let mut skip_logs = 0usize;
+    let mut fail_logs = 0usize;
+
     for group_index in 1..=total_groups {
         let group_dir = options.source.join(format!("{prefix}_{group_index}"));
         let start = (group_index - 1) * per_group;
         let end = (group_index * per_group).min(files.len());
         let chunk = &files[start..end];
+        let existed = group_dir.is_dir();
         match fs::create_dir_all(&group_dir) {
-            Ok(()) => summary.folders += 1,
+            Ok(()) => {
+                if !existed {
+                    summary.folders += 1;
+                }
+            }
             Err(err) => {
                 summary.failed += chunk.len();
                 log(
@@ -371,22 +401,34 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
             let source_path = options.source.join(&entry.rel);
             // 只取文件名：子目录里的文件也直接放进分组文件夹，不重建原来的层级
             let target_path = group_dir.join(&entry.name);
+            // 文件本来就在这个分组文件夹里（对整理过的目录再分一次时很常见）：
+            // 不是同名冲突，直接算“已就位”，既不移动也不报错。
+            if same_path(&source_path, &target_path) {
+                summary.in_place += 1;
+                continue;
+            }
             if fsops::path_exists(&target_path) {
                 summary.skipped += 1;
-                log(
-                    format!(
-                        "  跳过（分组文件夹内已存在同名文件，防止覆盖）：{}",
-                        entry.rel
-                    ),
-                    2,
-                );
+                if skip_logs < DETAIL_LOG_LIMIT {
+                    skip_logs += 1;
+                    log(
+                        format!(
+                            "  跳过（分组文件夹内已存在同名文件，防止覆盖）：{}",
+                            entry.rel
+                        ),
+                        2,
+                    );
+                }
                 continue;
             }
             match fs::rename(&source_path, &target_path) {
                 Ok(()) => summary.moved += 1,
                 Err(err) => {
                     summary.failed += 1;
-                    log(format!("  移动失败：{} -> {err}", entry.rel), 2);
+                    if fail_logs < DETAIL_LOG_LIMIT {
+                        fail_logs += 1;
+                        log(format!("  移动失败：{} -> {err}", entry.rel), 2);
+                    }
                 }
             }
         }
@@ -403,6 +445,25 @@ fn run_count(options: Options, log: LogFn) -> Result<Summary, String> {
         );
     }
 
+    if summary.in_place > 0 {
+        log(
+            format!(
+                "  已有 {} 个文件就在目标文件夹里，保持原位（对整理过的目录再分一次时属正常）。",
+                summary.in_place
+            ),
+            0,
+        );
+    }
+    if summary.skipped > DETAIL_LOG_LIMIT {
+        log(
+            format!(
+                "  另有 {} 个同名跳过未逐条列出（合计 {} 个）。",
+                summary.skipped - DETAIL_LOG_LIMIT,
+                summary.skipped
+            ),
+            0,
+        );
+    }
     log_summary(log, GroupMode::Count, &summary);
     Ok(summary)
 }
@@ -434,6 +495,8 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
         ..Summary::default()
     };
     let mut folders = HashSet::new();
+    let mut skip_logs = 0usize;
+    let mut fail_logs = 0usize;
 
     for entry in &files {
         let source_path = options.source.join(&entry.rel);
@@ -441,30 +504,47 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
             Ok(time) => time,
             Err(err) => {
                 summary.failed += 1;
-                log(format!("  读取修改时间失败：{} -> {err}", entry.rel), 2);
+                if fail_logs < DETAIL_LOG_LIMIT {
+                    fail_logs += 1;
+                    log(format!("  读取修改时间失败：{} -> {err}", entry.rel), 2);
+                }
                 continue;
             }
         };
         let folder_name = format_year_month(modified);
         let folder_path = options.source.join(&folder_name);
 
+        // 文件已经在这个月份文件夹里：算“已就位”，不移动也不报错。
+        if let Some(parent) = source_path.parent() {
+            if same_path(parent, &folder_path) {
+                summary.in_place += 1;
+                continue;
+            }
+        }
+
         if !folders.contains(&folder_name) {
             if fsops::path_exists(&folder_path) && !folder_path.is_dir() {
                 summary.failed += 1;
-                log(
-                    format!(
-                        "目标路径已被同名文件占用，跳过：{} -> {folder_name}",
-                        entry.rel
-                    ),
-                    2,
-                );
+                if fail_logs < DETAIL_LOG_LIMIT {
+                    fail_logs += 1;
+                    log(
+                        format!(
+                            "目标路径已被同名文件占用，跳过：{} -> {folder_name}",
+                            entry.rel
+                        ),
+                        2,
+                    );
+                }
                 continue;
             }
+            let existed = folder_path.is_dir();
             match fs::create_dir_all(&folder_path) {
                 Ok(()) => {
                     folders.insert(folder_name.clone());
-                    summary.folders += 1;
-                    log(format!("  已创建文件夹：{folder_name}"), 0);
+                    if !existed {
+                        summary.folders += 1;
+                        log(format!("  已创建文件夹：{folder_name}"), 0);
+                    }
                 }
                 Err(err) => {
                     summary.failed += 1;
@@ -478,13 +558,16 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
         let target_path = folder_path.join(&entry.name);
         if fsops::path_exists(&target_path) {
             summary.skipped += 1;
-            log(
-                format!(
-                    "  跳过（{folder_name} 内已存在同名文件，防止覆盖）：{}",
-                    entry.rel
-                ),
-                2,
-            );
+            if skip_logs < DETAIL_LOG_LIMIT {
+                skip_logs += 1;
+                log(
+                    format!(
+                        "  跳过（{folder_name} 内已存在同名文件，防止覆盖）：{}",
+                        entry.rel
+                    ),
+                    2,
+                );
+            }
             continue;
         }
         match fs::rename(&source_path, &target_path) {
@@ -499,11 +582,23 @@ fn run_year_month(options: Options, log: LogFn) -> Result<Summary, String> {
             }
             Err(err) => {
                 summary.failed += 1;
-                log(format!("  移动失败：{} -> {err}", entry.rel), 2);
+                if fail_logs < DETAIL_LOG_LIMIT {
+                    fail_logs += 1;
+                    log(format!("  移动失败：{} -> {err}", entry.rel), 2);
+                }
             }
         }
     }
 
+    if summary.in_place > 0 {
+        log(
+            format!(
+                "  已有 {} 个文件就在对应月份文件夹里，保持原位。",
+                summary.in_place
+            ),
+            0,
+        );
+    }
     log_summary(log, GroupMode::YearMonth, &summary);
     Ok(summary)
 }
@@ -765,5 +860,60 @@ mod tests {
         assert_eq!(summary.folders, 1);
         assert!(dir.path.join(&folder).join("a.txt").exists());
         assert!(!dir.path.join(&folder).join("sub").exists());
+    }
+
+    /// 对已经分过组的目录再分一次：文件本来就在目标文件夹里，应当算“已就位”，
+    /// 不能报同名冲突，也不能移动（旧实现会逐条打“跳过”，海量文件时把界面拖死）。
+    #[test]
+    fn regrouping_already_grouped_tree_keeps_files_in_place() {
+        let dir = TempDir::new("regroup");
+        dir.sub_file("mp4_1/a.mp4", b"a");
+        dir.sub_file("mp4_1/b.mp4", b"b");
+        dir.sub_file("mp4_2/c.mp4", b"c");
+        let options = Options {
+            mode: GroupMode::Count,
+            source: dir.path.clone(),
+            recursive: true,
+            suffix: ".mp4".into(),
+            per_group: 2,
+            prefix: "mp4".into(),
+            sort: SortKey::Name,
+            descending: false,
+        };
+        let (summary, messages) = capture(options);
+        assert_eq!(summary.files, 3);
+        assert_eq!(summary.moved, 0);
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(summary.in_place, 3);
+        assert_eq!(summary.folders, 0);
+        assert!(dir.path.join("mp4_1/a.mp4").exists());
+        assert!(dir.path.join("mp4_2/c.mp4").exists());
+        assert!(!messages.iter().any(|line| line.contains("跳过（")));
+        assert!(messages.iter().any(|line| line.contains("保持原位")));
+    }
+
+    /// 明细日志设上限：大量同名跳过时只列前 20 条，其余汇总一行。
+    #[test]
+    fn detail_logs_are_capped_for_many_skips() {
+        let dir = TempDir::new("logcap");
+        for index in 0..30 {
+            dir.sub_file(&format!("sub{index:02}/dup.jpg"), b"x");
+        }
+        let options = Options {
+            mode: GroupMode::Count,
+            source: dir.path.clone(),
+            recursive: true,
+            suffix: ".jpg".into(),
+            per_group: 30,
+            prefix: "g".into(),
+            sort: SortKey::Name,
+            descending: false,
+        };
+        let (summary, messages) = capture(options);
+        assert_eq!(summary.moved, 1);
+        assert_eq!(summary.skipped, 29);
+        let detail = messages.iter().filter(|line| line.contains("跳过（")).count();
+        assert_eq!(detail, DETAIL_LOG_LIMIT);
+        assert!(messages.iter().any(|line| line.contains("未逐条列出")));
     }
 }

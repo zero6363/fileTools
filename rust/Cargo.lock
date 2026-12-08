@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "ft-app"
-version = "3.3.13"
+version = "3.3.14"
 dependencies = [
  "ab_glyph",
  "aes-gcm",
