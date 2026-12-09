@@ -1,4 +1,5 @@
-//! ⑬ 图片压缩：优先 mozjpeg（cjpeg 重编码 / jpegtran 无损回退），
+//! ⑬ 图片压缩：优先 mozjpeg（JPEG 走 jpegtran 无损重压缩，其它格式先转 PPM 再 cjpeg 重编码），
+//! 两个工具都从 stdin 读、stdout 写，避免中文/特殊字符路径被 ANSI 代码页截断；
 //! 目标不是 JPEG 时用 image crate 按原格式重编码。
 //!
 //! 与 Python 版一致的红线：
@@ -703,8 +704,36 @@ fn compress_one(
                     "[file {seq}] stage=encode encoder=mozjpeg source_is_jpeg={source_is_jpeg} quality={target_quality}"
                 ),
             );
-            let ppm = if source_is_jpeg {
-                None
+            if source_is_jpeg {
+                // JPEG 走 jpegtran 无损重压缩。mozjpeg 是控制台程序，按系统 ANSI 代码页
+                // 解析命令行：文件名里含 U+00A0、生僻符号等字符时会被替换成 '?'，
+                // 表现为“can't open ... for reading”。统一从 stdin 喂字节、stdout 收结果，
+                // 彻底绕开路径编码，中文/特殊字符路径都能处理。
+                let source_bytes =
+                    fs::read(source).map_err(|error| format!("读取源文件失败：{error}"))?;
+                let args: Vec<String> = vec!["-optimize".into(), "-copy".into(), "all".into()];
+                let jpegtran_started = Instant::now();
+                trace(
+                    options,
+                    format!(
+                        "[file {seq}] stage=jpegtran start input=stdin bytes={}",
+                        source_bytes.len()
+                    ),
+                );
+                let (code, bytes, text) =
+                    ffmpeg::run_bytes_with_input(jpegtran, &args, source_bytes)?;
+                trace(
+                    options,
+                    format!(
+                        "[file {seq}] stage=jpegtran done code={code} bytes={} elapsed={:.1}ms text={text}",
+                        bytes.len(),
+                        jpegtran_started.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
+                if code != 0 || bytes.is_empty() {
+                    return Err(format!("jpegtran 失败：{text}"));
+                }
+                bytes
             } else {
                 let ppm_started = Instant::now();
                 trace(
@@ -723,68 +752,30 @@ fn compress_one(
                         ppm_started.elapsed().as_secs_f64() * 1000.0
                     ),
                 );
-                Some(ppm)
-            };
-            let mut args: Vec<String> = vec![
-                "-quality".into(),
-                target_quality.to_string(),
-                "-optimize".into(),
-                "-progressive".into(),
-            ];
-            if ppm.is_none() {
-                args.push(source.to_string_lossy().to_string());
-            }
-            let cjpeg_started = Instant::now();
-            trace(
-                options,
-                format!(
-                    "[file {seq}] stage=cjpeg start input={} output=memory",
-                    if ppm.is_some() {
-                        "stdin(PPM)".to_string()
-                    } else {
-                        source.display().to_string()
-                    }
-                ),
-            );
-            let (code, bytes, text) = if let Some(ppm) = ppm {
-                ffmpeg::run_bytes_with_input(cjpeg, &args, ppm)?
-            } else {
-                ffmpeg::run_bytes(cjpeg, &args)?
-            };
-            trace(
-                options,
-                format!(
-                    "[file {seq}] stage=cjpeg done code={code} bytes={} elapsed={:.1}ms text={text}",
-                    bytes.len(),
-                    cjpeg_started.elapsed().as_secs_f64() * 1000.0
-                ),
-            );
-            if code == 0 && !bytes.is_empty() {
-                bytes
-            } else if source_is_jpeg {
                 let args: Vec<String> = vec![
+                    "-quality".into(),
+                    target_quality.to_string(),
                     "-optimize".into(),
-                    "-copy".into(),
-                    "all".into(),
-                    source.to_string_lossy().to_string(),
+                    "-progressive".into(),
                 ];
-                let jpegtran_started = Instant::now();
-                trace(options, format!("[file {seq}] stage=jpegtran start"));
-                let (code, bytes, text) = ffmpeg::run_bytes(jpegtran, &args)?;
+                let cjpeg_started = Instant::now();
+                trace(
+                    options,
+                    format!("[file {seq}] stage=cjpeg start input=stdin(PPM) output=memory"),
+                );
+                let (code, bytes, text) = ffmpeg::run_bytes_with_input(cjpeg, &args, ppm)?;
                 trace(
                     options,
                     format!(
-                        "[file {seq}] stage=jpegtran done code={code} bytes={} elapsed={:.1}ms text={text}",
+                        "[file {seq}] stage=cjpeg done code={code} bytes={} elapsed={:.1}ms text={text}",
                         bytes.len(),
-                        jpegtran_started.elapsed().as_secs_f64() * 1000.0
+                        cjpeg_started.elapsed().as_secs_f64() * 1000.0
                     ),
                 );
                 if code != 0 || bytes.is_empty() {
-                    return Err(format!("jpegtran 失败：{text}"));
+                    return Err(format!("cjpeg 失败：{text}"));
                 }
                 bytes
-            } else {
-                return Err(format!("cjpeg 失败：{text}"));
             }
         } else {
             trace(
@@ -1753,6 +1744,41 @@ mod tests {
         assert_eq!(batch.summary.ok, 0);
         assert_eq!(batch.files[0].status, "跳过");
         assert_eq!(fs::read(&path).unwrap(), before, "跳过后不应改写源文件");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 回归：文件名含 U+00A0 这类 ANSI 代码页表示不了的字符时，
+    /// mozjpeg 以前会把路径里的字符换成 '?' 导致“can't open ... for reading”。
+    /// 现在统一走 stdin/stdout，必须不报错。
+    #[test]
+    fn mozjpeg_reads_unicode_path_via_stdin() {
+        if !mozjpeg_available() {
+            return;
+        }
+        let dir = temp_dir("unicode-path");
+        let src = dir.join("窄\u{00A0}空格 【测试】.jpg");
+        write_jpeg(&src, 90);
+        let options = Options {
+            source: src.clone(),
+            save_mode: 0,
+            outdir: PathBuf::new(),
+            to_jpeg: true,
+            quality: 40,
+            force: true,
+            recursive: false,
+            enable_compress: true,
+            keep_exif: false,
+            encoder: 0,
+            collect_failed: false,
+            faildir: PathBuf::from("dist"),
+            enable_log: false,
+        };
+        let mut log = |_message: String, _kind: u8| {};
+        let batch =
+            run_files_report(&options, vec![src.clone()], &mut log, &|_done: usize, _total: usize| {})
+                .unwrap();
+        let result = &batch.files[0];
+        assert_ne!(result.category, 6, "不应失败：{}", result.detail);
         let _ = fs::remove_dir_all(dir);
     }
 }
