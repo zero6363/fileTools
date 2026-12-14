@@ -646,9 +646,17 @@ pub fn check_selected(
             }
         };
         outcome.checked += 1;
+        let new_size = metadata.len();
+        let new_mtime = mtime_secs(&metadata);
         let stored = record.sha256.as_deref().unwrap_or("").trim();
-        let kind = if stored.is_empty() {
-            DiffKind::Filled
+        let missing_hash = stored.is_empty();
+        let kind = if missing_hash {
+            // 与完整扫描同一口径：缺哈希但大小变了 → 变更，不是补哈希。
+            if missing_hash_size_changed(record.size, new_size) {
+                DiffKind::Changed
+            } else {
+                DiffKind::Filled
+            }
         } else if stored.eq_ignore_ascii_case(&digest) {
             if record.kind == DiffKind::Missing {
                 DiffKind::Restored
@@ -661,13 +669,25 @@ pub fn check_selected(
         if kind == DiffKind::Same {
             continue;
         }
-        let new_size = metadata.len();
-        let new_mtime = mtime_secs(&metadata);
         let detail = change_detail(record.size, Some(new_size), record.mtime, Some(new_mtime));
         let note = match kind {
+            DiffKind::Changed if missing_hash => {
+                if detail.is_empty() {
+                    "库内缺哈希 · 大小已变，内容未验证".to_string()
+                } else {
+                    format!("库内缺哈希 · {detail}")
+                }
+            }
             DiffKind::Changed if detail.is_empty() => "内容变化".to_string(),
             DiffKind::Changed => detail,
-            DiffKind::Filled => "库内缺哈希，已补算".to_string(),
+            DiffKind::Filled => {
+                if detail.is_empty() {
+                    "库内缺哈希".to_string()
+                } else {
+                    // 大小没变、只是修改时间变了：内容同样无法验证。
+                    format!("库内缺哈希 · {detail}")
+                }
+            }
             DiffKind::Restored => "库内标记缺失，文件仍在".to_string(),
             _ => "检查结果".to_string(),
         };
@@ -766,7 +786,7 @@ pub fn fill_missing_with_progress(
                     mtime: None,
                     last_hash_time: Some(now_secs()),
                     sha256: Some(digest),
-                    note: "补齐 SHA256".into(),
+                    note: "库内缺哈希".into(),
                 });
             }
             Err(error) => {
@@ -1307,6 +1327,12 @@ fn change_detail(
     parts.join(" · ")
 }
 
+/// 库内缺哈希时的分类依据：大小确实变了 → 文件已不是库里记录的那一份，
+/// 必须报「变更」；大小相同、或库内没有大小（旧库字段缺失）→ 只能归「补哈希」。
+fn missing_hash_size_changed(old_size: Option<u64>, new_size: u64) -> bool {
+    old_size.map(|old| old != new_size).unwrap_or(false)
+}
+
 fn change_duration_text(seconds: f64) -> String {
     let seconds = seconds.round().max(1.0) as u64;
     if seconds >= 86_400 {
@@ -1597,7 +1623,10 @@ fn record_history(
                 mode.history_op(),
                 status,
                 summary.files as i64,
-                (summary.new + summary.changed + summary.same) as i64,
+                // 处理条数要含补哈希与恢复：以前漏这两类，历史里的
+                // 「已处理」会小于实际扫描过的文件数。
+                (summary.new + summary.changed + summary.same + summary.filled + summary.restored)
+                    as i64,
                 summary.new as i64,
                 summary.changed as i64,
                 summary.missing as i64,
@@ -2638,7 +2667,50 @@ pub fn run_with_progress(
                         continue;
                     }
                 };
-                if row.sha256.is_none() {
+                // 空字符串与 NULL 都算「库内缺哈希」（旧库可能写过 ''）。
+                let stored_hash = row.sha256.as_deref().unwrap_or("").trim().to_string();
+                if stored_hash.is_empty() {
+                    let old_size = row.old_size.map(|value| value.max(0) as u64);
+                    let new_size = size.max(0) as u64;
+                    // 缺哈希时没法比对内容，但大小变了就说明文件已经不是库里
+                    // 记录的那一份（典型的「快速建档后改了文件再完整建档」），
+                    // 必须报「变更」；只有大小一致（或库内大小未知）才归「补哈希」。
+                    if missing_hash_size_changed(old_size, new_size) {
+                        summary.changed += 1;
+                        if let Some(statement) = update_hash_stmt.as_mut() {
+                            statement
+                                .execute(params![digest.clone(), size, mtime, now_secs(), id])
+                                .map_err(|error| format!("写记录失败：{error}"))?;
+                            pending += 1;
+                        }
+                        let detail = change_detail(old_size, Some(new_size), row.old_mtime, Some(mtime));
+                        summary.rows.push(DiffRow {
+                            root: String::new(), kind: DiffKind::Changed,
+                            rel_path: rel.to_string(),
+                            size: Some(new_size),
+                            mtime: Some(mtime),
+                            last_hash_time: Some(now_secs()),
+                            sha256: Some(digest.clone()),
+                            note: if detail.is_empty() {
+                                "库内缺哈希 · 大小已变，内容未验证".into()
+                            } else {
+                                format!("库内缺哈希 · {detail}")
+                            },
+                        });
+                        log(
+                            format!(
+                                "变更　{rel}（库内缺哈希，无法比对内容{}）",
+                                if detail.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("，{detail}")
+                                }
+                            ),
+                            2,
+                        );
+                        maybe_commit!();
+                        continue;
+                    }
                     summary.filled += 1;
                     if let Some(statement) = update_hash_stmt.as_mut() {
                         statement
@@ -2646,20 +2718,26 @@ pub fn run_with_progress(
                             .map_err(|error| format!("写记录失败：{error}"))?;
                         pending += 1;
                     }
+                    // 大小没变但修改时间变了的，也留一句提示：内容没法验证。
+                    let time_detail = change_detail(None, None, row.old_mtime, Some(mtime));
                     summary.rows.push(DiffRow {
                         root: String::new(), kind: DiffKind::Filled,
                         rel_path: rel.to_string(),
-                        size: Some(size as u64),
+                        size: Some(new_size),
                         mtime: Some(mtime),
                         last_hash_time: Some(now_secs()),
                         sha256: Some(digest.clone()),
-                        note: "补齐 SHA256".into(),
+                        note: if time_detail.is_empty() {
+                            "库内缺哈希".into()
+                        } else {
+                            format!("库内缺哈希 · {time_detail}")
+                        },
                     });
                     log(format!("补哈希　{rel}"), 0);
                     maybe_commit!();
                     continue;
                 }
-                if row.sha256.as_deref() == Some(digest.as_str()) {
+                if stored_hash.eq_ignore_ascii_case(&digest) {
                     summary.same += 1;
                     if !same {
                         // 内容一致，只是复制/恢复导致大小或时间变了：静默刷新
@@ -3071,6 +3149,96 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ft-hash-{tag}-{unique}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// 典型现场：先快速建档（不算哈希），然后给文件加了内容，再完整建档。
+    /// 库里没有旧哈希可比，但大小确实变了 → 必须报「变更」，不能算「补哈希」。
+    #[test]
+    fn missing_hash_with_size_change_is_changed() {
+        let dir = temp_dir("size-change");
+        let file = dir.join("a.txt");
+        fs::write(&file, b"abc").unwrap();
+        let quiet = &mut |_: String, _: u8| {};
+        let quick = run(
+            Options {
+                source: dir.clone(),
+                db: PathBuf::new(),
+                mode: Mode::Quick,
+                recursive: false,
+                sample_percent: 0,
+                slow: false,
+            },
+            quiet,
+        )
+        .unwrap();
+        assert_eq!(quick.new, 1);
+
+        fs::write(&file, b"abcdef").unwrap();
+        let full = run(
+            Options {
+                source: dir.clone(),
+                db: PathBuf::new(),
+                mode: Mode::Full,
+                recursive: false,
+                sample_percent: 0,
+                slow: false,
+            },
+            quiet,
+        )
+        .unwrap();
+        assert_eq!(full.changed, 1, "大小变了必须归变更");
+        assert_eq!(full.filled, 0, "缺哈希但大小变了不能归补哈希");
+        let row = full
+            .rows
+            .iter()
+            .find(|row| row.kind == DiffKind::Changed)
+            .expect("changed row");
+        assert!(row.note.contains("库内缺哈希"), "note={}", row.note);
+        assert!(row.note.contains("大小"), "note={}", row.note);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 大小没变、只是库里缺哈希：这才是真正的「补哈希」。
+    #[test]
+    fn missing_hash_with_same_size_is_filled() {
+        let dir = temp_dir("same-size");
+        fs::write(dir.join("b.txt"), b"abc").unwrap();
+        let quiet = &mut |_: String, _: u8| {};
+        run(
+            Options {
+                source: dir.clone(),
+                db: PathBuf::new(),
+                mode: Mode::Quick,
+                recursive: false,
+                sample_percent: 0,
+                slow: false,
+            },
+            quiet,
+        )
+        .unwrap();
+        let full = run(
+            Options {
+                source: dir.clone(),
+                db: PathBuf::new(),
+                mode: Mode::Full,
+                recursive: false,
+                sample_percent: 0,
+                slow: false,
+            },
+            quiet,
+        )
+        .unwrap();
+        assert_eq!(full.filled, 1);
+        assert_eq!(full.changed, 0);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_hash_size_check_ignores_unknown_old_size() {
+        // 旧库没有 file_size 时不判变更，避免整库误报。
+        assert!(!missing_hash_size_changed(None, 10));
+        assert!(!missing_hash_size_changed(Some(10), 10));
+        assert!(missing_hash_size_changed(Some(9), 10));
     }
 
     #[test]

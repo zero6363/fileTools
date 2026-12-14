@@ -1655,7 +1655,13 @@ fn hash_row_model(row: &hashscan::DiffRow, selected: &HashSet<String>) -> HashRo
             .map(|value| value.chars().take(12).collect::<String>())
             .unwrap_or_else(|| "—".into())
             .into(),
-        status: if row.kind == hashscan::DiffKind::Changed && !row.note.trim().is_empty() {
+        // 变更与补哈希都带原因：前者可能只是大小/时间变了，后者要说明
+        // 是「库内缺哈希、已补算」而不是文件内容变了。
+        status: if matches!(
+            row.kind,
+            hashscan::DiffKind::Changed | hashscan::DiffKind::Filled
+        ) && !row.note.trim().is_empty()
+        {
             format!("{} · {}", row.kind.label(), row.note.trim()).into()
         } else {
             row.kind.label().into()
@@ -1700,17 +1706,17 @@ fn refresh_hash_rows(ui: &AppWindow) {
                 row.kind,
                 hashscan::DiffKind::New | hashscan::DiffKind::Restored
             ),
-            2 => matches!(
-                row.kind,
-                hashscan::DiffKind::Changed | hashscan::DiffKind::Filled
-            ),
+            2 => row.kind == hashscan::DiffKind::Changed,
             3 => row.kind == hashscan::DiffKind::Missing,
-            4 => row
+            // 4 = 补哈希：库内原本缺 SHA256，本次只是补算，文件本身没变，
+            // 不能混进「变更」。与 5/6 的已计算/未计算是正交维度。
+            4 => row.kind == hashscan::DiffKind::Filled,
+            5 => row
                 .sha256
                 .as_deref()
                 .map(|value| !value.trim().is_empty())
                 .unwrap_or(false),
-            5 => !row
+            6 => !row
                 .sha256
                 .as_deref()
                 .map(|value| !value.trim().is_empty())
@@ -1721,11 +1727,13 @@ fn refresh_hash_rows(ui: &AppWindow) {
 
     // 分组计数按 Python 版口径：先应用「含缺失」和搜索条件，再统计各分类。
     // 「已计算 / 未计算」是正交维度（按 SHA256 是否已有值），会和新增/更新/删除同时计数。
+    // 「补哈希」单独一类：只代表库内缺哈希被补算，文件内容/大小/时间都没变。
     // 以前这里先 collect 一份 base、再分别过滤 5 次；百万条结果时等于在 UI
     // 线程走 6~7 遍全表。现在只统计一遍，第二遍只取当前页 500 行。
     let mut all_count = 0usize;
     let mut new_count = 0usize;
     let mut changed_count = 0usize;
+    let mut filled_count = 0usize;
     let mut missing_count = 0usize;
     let mut computed_count = 0usize;
     let mut filtered_total = 0usize;
@@ -1743,7 +1751,8 @@ fn refresh_hash_rows(ui: &AppWindow) {
         all_count += 1;
         match row.kind {
             hashscan::DiffKind::New | hashscan::DiffKind::Restored => new_count += 1,
-            hashscan::DiffKind::Changed | hashscan::DiffKind::Filled => changed_count += 1,
+            hashscan::DiffKind::Changed => changed_count += 1,
+            hashscan::DiffKind::Filled => filled_count += 1,
             hashscan::DiffKind::Missing => missing_count += 1,
             _ => {}
         }
@@ -1766,6 +1775,7 @@ fn refresh_hash_rows(ui: &AppWindow) {
     ui.set_hash_all_count(all_count as i32);
     ui.set_hash_new_count(new_count as i32);
     ui.set_hash_changed_count(changed_count as i32);
+    ui.set_hash_filled_count(filled_count as i32);
     ui.set_hash_missing_count(missing_count as i32);
     ui.set_hash_computed_count(computed_count as i32);
     ui.set_hash_uncomputed_count(uncomputed_count as i32);
@@ -1986,17 +1996,16 @@ fn hash_row_matches(
             row.kind,
             hashscan::DiffKind::New | hashscan::DiffKind::Restored
         ),
-        2 => matches!(
-            row.kind,
-            hashscan::DiffKind::Changed | hashscan::DiffKind::Filled
-        ),
+        2 => row.kind == hashscan::DiffKind::Changed,
         3 => row.kind == hashscan::DiffKind::Missing,
-        4 => row
+        // 4 = 补哈希：仅库内缺 SHA256 被补算，不代表文件变化。
+        4 => row.kind == hashscan::DiffKind::Filled,
+        5 => row
             .sha256
             .as_deref()
             .map(|value| !value.trim().is_empty())
             .unwrap_or(false),
-        5 => !row
+        6 => !row
             .sha256
             .as_deref()
             .map(|value| !value.trim().is_empty())
@@ -2105,7 +2114,9 @@ fn hash_diff_rows(rows: Vec<hashscan::DiffRow>) -> Vec<hashscan::DiffRow> {
         .collect()
 }
 
-fn hash_write_counts(rows: &[hashscan::DiffRow]) -> (usize, usize, usize) {
+/// 写库确认框的分项计数：新增（含恢复）/ 内容变更 / 补哈希 / 删除记录。
+/// 补哈希要单独报，否则用户会以为这些记录是内容变了才被更新。
+fn hash_write_counts(rows: &[hashscan::DiffRow]) -> (usize, usize, usize, usize) {
     let added = rows
         .iter()
         .filter(|row| {
@@ -2115,20 +2126,19 @@ fn hash_write_counts(rows: &[hashscan::DiffRow]) -> (usize, usize, usize) {
             )
         })
         .count();
-    let updated = rows
+    let changed = rows
         .iter()
-        .filter(|row| {
-            matches!(
-                row.kind,
-                hashscan::DiffKind::Changed | hashscan::DiffKind::Filled
-            )
-        })
+        .filter(|row| row.kind == hashscan::DiffKind::Changed)
+        .count();
+    let filled = rows
+        .iter()
+        .filter(|row| row.kind == hashscan::DiffKind::Filled)
         .count();
     let removed = rows
         .iter()
         .filter(|row| row.kind == hashscan::DiffKind::Missing)
         .count();
-    (added, updated, removed)
+    (added, changed, filled, removed)
 }
 
 fn write_hash_rows(
@@ -4577,13 +4587,25 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
                     format!("补全 {} 条", summary.filled)
                 } else if build_mode {
                     format!(
-                        "新增 {} 条｜变更 {} 条｜缺失 {} 条｜恢复 {} 条",
-                        summary.new, summary.changed, summary.missing, summary.restored
+                        "新增 {} 条｜变更 {} 条｜补哈希 {} 条｜缺失 {} 条｜恢复 {} 条",
+                        summary.new,
+                        summary.changed,
+                        summary.filled,
+                        summary.missing,
+                        summary.restored
                     )
                 } else {
                     format!(
-                        "差异 {} 条",
-                        summary.new + summary.changed + summary.missing + summary.restored
+                        "差异 {} 条（新增 {}｜变更 {}｜补哈希 {}｜缺失 {}）",
+                        summary.new
+                            + summary.changed
+                            + summary.missing
+                            + summary.restored
+                            + summary.filled,
+                        summary.new + summary.restored,
+                        summary.changed,
+                        summary.filled,
+                        summary.missing
                     )
                 };
                 let text = if was_cancelled {
@@ -4651,11 +4673,18 @@ fn start_hash_scan(weak: &slint::Weak<AppWindow>, fill_only: bool) {
                     true,
                 );
                 let total_rows = row_count;
+                // 只有「补哈希」没有「变更」时，把筛选自动切到补哈希页签：
+                // 否则用户会停在空的「变更」标签上，误以为这次扫描什么都没发现。
+                let only_filled = !was_cancelled && summary.changed == 0 && summary.filled > 0;
                 scan_log.flush();
                 let ui_worker = worker.clone();
                 let text_for_ui = text.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_worker.upgrade() {
+                        // 用户在扫描中手动切过筛选就不抢他的选择。
+                        if only_filled && ui.get_hash_filter() == 0 {
+                            ui.set_hash_filter(4);
+                        }
                         ui.set_hash_page(1);
                         refresh_hash_rows(&ui);
                         refresh_hash_info(&ui);
@@ -15120,15 +15149,27 @@ fn main() -> Result<(), slint::PlatformError> {
                 .collect();
 
             if !checked_diff.is_empty() {
-                let (added, updated, removed) = hash_write_counts(&checked_diff);
-                let message = format!(
-                    "把勾选的{} 条差异写回数据库?\n新增{}条，更新{}条，删除记录{}条\n涉及1个数据库：{}",
-                    checked_diff.len(),
-                    added,
-                    updated,
-                    removed,
-                    db.display()
-                );
+                let (added, changed, filled, removed) = hash_write_counts(&checked_diff);
+                let message = if filled > 0 {
+                    format!(
+                        "把勾选的{} 条结果写回数据库?\n新增{}条，内容变更{}条，补哈希{}条，删除记录{}条\n涉及1个数据库：{}",
+                        checked_diff.len(),
+                        added,
+                        changed,
+                        filled,
+                        removed,
+                        db.display()
+                    )
+                } else {
+                    format!(
+                        "把勾选的{} 条差异写回数据库?\n新增{}条，内容变更{}条，删除记录{}条\n涉及1个数据库：{}",
+                        checked_diff.len(),
+                        added,
+                        changed,
+                        removed,
+                        db.display()
+                    )
+                };
                 *HASH_WRITE_CHOICE.lock().unwrap() = None;
                 post_dialog_labels(
                     DialogKind::Confirm,
@@ -16293,6 +16334,12 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Ok(raw) = std::env::var("FT_TEST_HASH") {
         if !raw.trim().is_empty() {
             let source = PathBuf::from(&raw);
+            // 默认 2 = 完整建档；FT_TEST_HASH_MODE 可指定 0/1/3/4，便于回归
+            // 「完整检查」这类只读模式（release 不包含本钩子）。
+            let mode_index = std::env::var("FT_TEST_HASH_MODE")
+                .ok()
+                .and_then(|value| value.trim().parse::<i32>().ok())
+                .unwrap_or(2);
             ui.set_current_page(20);
             let weak = ui.as_weak();
             let source_text = raw.clone();
@@ -16304,7 +16351,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     if let Some(ui) = weak.upgrade() {
                         ui.set_tool_source(source_text.clone().into());
                         ui.set_tool_output(db_text.clone().into());
-                        ui.set_tool_select(2);
+                        ui.set_tool_select(mode_index);
                         ui.set_tool_check1(true);
                         refresh_hash_info(&ui);
                     }
@@ -16517,11 +16564,12 @@ mod tests {
     use super::{
         build_hash_dup_view, build_mirror_tree, filter_item_paths, flatten_mirror_tree,
         format_thousands, hash_dup_selection_after, hash_dup_summary, hash_mirror_file_row,
-        hash_plain_path, hash_relative_time_at, hash_repair_stored_path, hash_sort_optional,
-        image_options_from_value, image_options_json, sort_pages_by_catalog, wrap_dialog_message,
-        DupViewFile, DupViewGroup, HashDupEntry, ImageOptionsState, NavEntry, HASH_DUP_MAX_ROWS,
+        hash_plain_path, hash_relative_time_at, hash_repair_stored_path, hash_row_matches,
+        hash_sort_optional, hash_write_counts, image_options_from_value, image_options_json,
+        sort_pages_by_catalog, wrap_dialog_message, DupViewFile, DupViewGroup, HashDupEntry,
+        ImageOptionsState, NavEntry, HASH_DUP_MAX_ROWS,
     };
-    use crate::hashscan::{MirrorKind, MirrorRow};
+    use crate::hashscan::{DiffKind, DiffRow, MirrorKind, MirrorRow};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
@@ -16573,6 +16621,43 @@ mod tests {
         let parsed = image_options_from_value(&value).expect("legacy object");
         assert_eq!(parsed.quality, 91);
         assert!(parsed.enable_log);
+    }
+
+    /// 补哈希是「库内缺 SHA256 被补算」，不是文件变更：必须单独成类。
+    /// 这里锁住筛选索引（2 变更 / 4 补哈希 / 5 已计算 / 6 未计算）与写库分项口径，
+    /// 防止以后又把 Filled 并回「变更」。
+    #[test]
+    fn filled_hash_rows_stay_out_of_changed_filter() {
+        let row = |kind: DiffKind, sha: Option<String>| DiffRow {
+            kind,
+            rel_path: "a.txt".into(),
+            root: String::new(),
+            size: Some(1),
+            mtime: Some(1.0),
+            last_hash_time: None,
+            sha256: sha,
+            note: String::new(),
+        };
+        let changed = row(DiffKind::Changed, Some("b".repeat(64)));
+        let filled = row(DiffKind::Filled, Some("a".repeat(64)));
+        let unhashed = row(DiffKind::New, None);
+
+        // 变更页签只装真变化；补哈希页签只装补算的行。
+        assert!(hash_row_matches(&changed, "", 0, true, 2));
+        assert!(!hash_row_matches(&filled, "", 0, true, 2));
+        assert!(!hash_row_matches(&changed, "", 0, true, 4));
+        assert!(hash_row_matches(&filled, "", 0, true, 4));
+        // 已计算 / 未计算仍按 SHA256 是否已有值判定，与上面正交。
+        assert!(hash_row_matches(&filled, "", 0, true, 5));
+        assert!(!hash_row_matches(&filled, "", 0, true, 6));
+        assert!(hash_row_matches(&unhashed, "", 0, true, 6));
+        // 全部页签照旧收全部结果。
+        assert!(hash_row_matches(&filled, "", 0, true, 0));
+
+        // 写库确认框把补哈希单列，不再混进「更新」。
+        let (added, changed_n, filled_n, removed) =
+            hash_write_counts(&[changed, filled, unhashed]);
+        assert_eq!((added, changed_n, filled_n, removed), (1, 1, 1, 0));
     }
 
     #[test]

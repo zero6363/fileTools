@@ -208,6 +208,7 @@ export component AppWindow inherits Window {
     in-out property <int> hash-all-count: 0;
     in-out property <int> hash-new-count: 0;
     in-out property <int> hash-changed-count: 0;
+    in-out property <int> hash-filled-count: 0;
     in-out property <int> hash-missing-count: 0;
     in-out property <int> hash-computed-count: 0;
     in-out property <int> hash-uncomputed-count: 0;
@@ -1165,6 +1166,7 @@ export component AppWindow inherits Window {
                 all-count: root.hash-all-count;
                 new-count: root.hash-new-count;
                 changed-count: root.hash-changed-count;
+                filled-count: root.hash-filled-count;
                 missing-count: root.hash-missing-count;
                 computed-count: root.hash-computed-count;
                 uncomputed-count: root.hash-uncomputed-count;

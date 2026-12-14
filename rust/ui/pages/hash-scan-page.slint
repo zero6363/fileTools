@@ -456,6 +456,8 @@ export component HashScanPage inherits Rectangle {
     in-out property <int> all-count: 0;
     in-out property <int> new-count: 0;
     in-out property <int> changed-count: 0;
+    /// 本次扫描里「库内缺哈希、已补算」的行数：独立一类，不计入变更。
+    in-out property <int> filled-count: 0;
     in-out property <int> missing-count: 0;
     in-out property <int> computed-count: 0;
     in-out property <int> uncomputed-count: 0;
@@ -1044,8 +1046,9 @@ export component HashScanPage inherits Rectangle {
                         HashFilterTab { label: "新增"; count: root.new-count; active: root.filter-index == 1; clicked => { root.filter(1); } }
                         HashFilterTab { label: "变更"; count: root.changed-count; active: root.filter-index == 2; clicked => { root.filter(2); } }
                         HashFilterTab { label: "缺失"; count: root.missing-count; active: root.filter-index == 3; clicked => { root.filter(3); } }
-                        HashFilterTab { label: "已计算"; count: root.computed-count; active: root.filter-index == 4; clicked => { root.filter(4); } }
-                        HashFilterTab { label: "未计算"; count: root.uncomputed-count; active: root.filter-index == 5; clicked => { root.filter(5); } }
+                        HashFilterTab { label: "补哈希"; count: root.filled-count; active: root.filter-index == 4; clicked => { root.filter(4); } }
+                        HashFilterTab { label: "已计算"; count: root.computed-count; active: root.filter-index == 5; clicked => { root.filter(5); } }
+                        HashFilterTab { label: "未计算"; count: root.uncomputed-count; active: root.filter-index == 6; clicked => { root.filter(6); } }
 
                         Rectangle { horizontal-stretch: 1; background: transparent; }
 
