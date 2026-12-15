@@ -94,17 +94,33 @@ pub struct ChangeQuery {
 
 /// 判断输入是不是一个纯路径（而不是 Everything 表达式）。
 /// 纯路径会按“包含子目录”开关转换成 `"路径\"` 或 `parent:"路径"`。
+/// 未加引号的空格分隔输入不再算路径：第一个词当范围，其余词当关键词，
+/// 交给 Everything 按空格做 AND（与 Everything 本体一致）。
 pub fn is_path_scope(input: &str) -> bool {
     let text = input.trim();
-    let text = if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
-        &text[1..text.len() - 1]
-    } else {
-        text
-    };
     if text.is_empty() {
         return false;
     }
 
+    if let Some(rest) = text.strip_prefix('"') {
+        // `"路径"` 允许带空格；`"路径" 关键词` 这种带尾巴的是表达式，不是单一路径。
+        let Some(end) = rest.find('"') else {
+            return false;
+        };
+        if !rest[end + 1..].trim().is_empty() {
+            return false;
+        }
+        return is_plain_path(&rest[..end]);
+    }
+
+    if text.split_whitespace().count() > 1 {
+        return false;
+    }
+    is_plain_path(text)
+}
+
+/// 单个词是否看起来像一个绝对路径（盘符或 UNC），且没有通配符、没有第二个冒号。
+fn is_plain_path(text: &str) -> bool {
     let bytes = text.as_bytes();
     let absolute = (text.len() >= 3
         && bytes[1] == b':'
@@ -119,42 +135,98 @@ pub fn is_path_scope(input: &str) -> bool {
         return false;
     }
 
-    let mut tokens = text.split_whitespace();
-    let first = tokens.next().unwrap_or("");
-    if first.contains('*') || first.contains('?') {
-        return false;
-    }
-    for token in tokens {
-        if token.contains(':')
-            || token.contains('"')
-            || token.contains('(')
-            || token.starts_with('!')
-        {
-            return false;
-        }
-    }
-    true
+    !text.contains('*') && !text.contains('?')
 }
 
-/// 把搜索范围转成 Everything 片段。纯路径按子目录开关处理；高级语法原样保留。
+/// 取路径词的标准形式（去引号、去尾部斜杠）；不是路径词返回 None。
+fn path_base(token: &str) -> Option<String> {
+    if !is_path_scope(token) {
+        return None;
+    }
+    let path = token.trim_matches('"').trim();
+    let base = path.trim_end_matches(['\\', '/']);
+    let base = if base.is_empty() { path } else { base };
+    Some(base.replace('"', ""))
+}
+
+/// 把单个词转成 Everything 片段。
+/// 包含子目录时只补一个结尾反斜杠，靠正文匹配截住同名兄弟目录（`D:\Photos` 不会吃到 `D:\Photos2`）；
+/// 不同路径拼出同一串的概率可忽略，所以不整段加引号，路径里的空格照常按关键词分隔。
+/// 只看当前目录时用 `parent:` 精确限定父目录，那里是值语法，必须加引号。
+fn path_term(token: &str, include_subdirs: bool) -> String {
+    match path_base(token) {
+        None => token.to_string(),
+        Some(base) => {
+            if include_subdirs {
+                format!("{base}\\")
+            } else {
+                format!("parent:\"{base}\"")
+            }
+        }
+    }
+}
+
+/// 用户自己写了引号时保留引号，整体当短语，不再拆词。
+fn quoted_path_term(token: &str, include_subdirs: bool) -> String {
+    match path_base(token) {
+        None => token.to_string(),
+        Some(base) => {
+            if include_subdirs {
+                format!("\"{}\"", format!("{base}\\"))
+            } else {
+                format!("parent:\"{base}\"")
+            }
+        }
+    }
+}
+
+/// 把搜索范围转成 Everything 片段。
+/// - 纯路径：按子目录开关处理；
+/// - `"含 空格 的 路径" 关键词`：引号里是路径，后面按关键词；
+/// - `D:\摄影 街拍 夜景`：第一个词当范围，其余词原样保留，由 Everything 做 AND。
 pub fn scope_search_text(scope: &str, include_subdirs: bool) -> Option<String> {
     let trimmed = scope.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if !is_path_scope(trimmed) {
+
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            let inner = &rest[..end];
+            if is_plain_path(inner) {
+                let close = end + 1;
+                let head = quoted_path_term(&trimmed[..=close], include_subdirs);
+                let tail = trimmed[close + 1..].trim();
+                if tail.is_empty() {
+                    return Some(head);
+                }
+                return Some(format!("{head} {tail}"));
+            }
+        }
+        // 引号里不是路径：整段照原样交给 Everything（短语 + 关键词）。
         return Some(trimmed.to_string());
     }
 
-    let path = trimmed.trim_matches('"').trim();
-    let base = path.trim_end_matches(['\\', '/']);
-    let base = if base.is_empty() { path } else { base };
-    let quoted = format!("\"{}\"", base.replace('"', ""));
-    if include_subdirs {
-        Some(format!("\"{}\"", format!("{base}\\")))
-    } else {
-        Some(format!("parent:{quoted}"))
+    let mut tokens = trimmed.split_whitespace();
+    let first = tokens.next().unwrap_or("");
+    let tail: Vec<&str> = tokens.collect();
+    if tail.is_empty() {
+        return Some(path_term(trimmed, include_subdirs));
     }
+    if include_subdirs {
+        // 多个词就是多个 AND 条件，原样交给 Everything。路径里的空格也一样按词拆开：
+        // 这段文字出现在同一批文件路径里的概率极高，不必赌哪几个词属于路径。
+        return Some(trimmed.to_string());
+    }
+    if !is_path_scope(first) {
+        // 全是关键词：原样交给 Everything，空格即 AND。
+        return Some(trimmed.to_string());
+    }
+    Some(format!(
+        "{} {}",
+        path_term(first, false),
+        tail.join(" ")
+    ))
 }
 
 impl ChangeQuery {
@@ -1607,7 +1679,7 @@ mod tests {
     #[test]
     fn search_text_contains_scope_created_and_size() {
         let text = query().search_text();
-        assert!(text.contains(r#""\\192.168.1.5\BaiduNetdiskDownload\""#));
+        assert!(text.contains(r#"\\192.168.1.5\BaiduNetdiskDownload\"#));
         assert!(text.contains("dc:2026-10-30T00:00..2026-11-04T23:59"));
         assert!(!text.contains("dm:"));
         assert!(text.contains("file:"));
@@ -1672,6 +1744,56 @@ mod tests {
         assert!(!is_path_scope("dc:today"));
         assert!(!is_path_scope(r"D:\Photos ext:jpg"));
         assert!(!is_path_scope(r#"parent:"D:\Photos""#));
+        // 空格分隔是关键词，不再整段当路径。
+        assert!(!is_path_scope(r"D:\Photos 街拍"));
+        assert!(!is_path_scope(r#""D:\My Photos" 街拍"#));
+    }
+
+    #[test]
+    fn scope_keywords_use_everything_and_semantics() {
+        // 多个词原样交给 Everything 做 AND，不再把路径整段包成字面量。
+        assert_eq!(
+            scope_search_text(r"D:\摄影\样片 街拍 夜景", true).unwrap(),
+            r"D:\摄影\样片 街拍 夜景"
+        );
+        // 非递归时第一个词用 `parent:` 精确限定当前目录，其余词仍是关键词。
+        assert_eq!(
+            scope_search_text(r"D:\Photos 街拍", false).unwrap(),
+            r#"parent:"D:\Photos" 街拍"#
+        );
+        // 只有关键词：原样交给 Everything。
+        assert_eq!(scope_search_text("街拍 夜景", true).unwrap(), "街拍 夜景");
+        // 带空格的路径不写引号也照常按词匹配。
+        assert_eq!(
+            scope_search_text(r"D:\My Photos", true).unwrap(),
+            r"D:\My Photos"
+        );
+        // 单个路径词才补结尾反斜杠，压住同名兄弟目录。
+        assert_eq!(
+            scope_search_text(r"D:\Photos", true).unwrap(),
+            r"D:\Photos\"
+        );
+        // 用户自己写了引号就保留引号，整体当短语。
+        assert_eq!(
+            scope_search_text(r#""D:\My Photos" 街拍"#, true).unwrap(),
+            r#""D:\My Photos\" 街拍"#
+        );
+        assert_eq!(
+            scope_search_text(r#""D:\My Photos""#, true).unwrap(),
+            r#""D:\My Photos\""#
+        );
+        // 引号里不是路径时整段当表达式。
+        assert_eq!(
+            scope_search_text(r#""my phrase" ext:jpg"#, true).unwrap(),
+            r#""my phrase" ext:jpg"#
+        );
+    }
+
+    #[test]
+    fn grouping_root_skips_trailing_keywords() {
+        let full = r"D:\摄影\样片\街拍\520mojing\a.jpg";
+        assert_eq!(group_folder(full, r"D:\摄影\样片 街拍"), "街拍");
+        assert_eq!(group_folder(full, r#""D:\摄影\样片\" 街拍"#), "街拍");
     }
 
     #[test]

@@ -16566,8 +16566,8 @@ mod tests {
         format_thousands, hash_dup_selection_after, hash_dup_summary, hash_mirror_file_row,
         hash_plain_path, hash_relative_time_at, hash_repair_stored_path, hash_row_matches,
         hash_sort_optional, hash_write_counts, image_options_from_value, image_options_json,
-        sort_pages_by_catalog, wrap_dialog_message, DupViewFile, DupViewGroup, HashDupEntry,
-        ImageOptionsState, NavEntry, HASH_DUP_MAX_ROWS,
+        sort_pages_by_catalog, wrap_dialog_message, DupViewFile, DupViewGroup,
+        HashDupEntry, ImageOptionsState, NavEntry, HASH_DUP_MAX_ROWS,
     };
     use crate::hashscan::{DiffKind, DiffRow, MirrorKind, MirrorRow};
     use std::collections::HashSet;
