@@ -773,16 +773,22 @@ fn page_merge(p: &Params, log: Logger) -> Result<String, String> {
         dry_run: p.check3,
         skip_long: p.check4,
         single_default: p.check5,
+        // 与桌面端默认一致：超过 1G 自动分段
+        split_over_gb: true,
         // 页码 9 的 --select 1 = 添加书签（章节）
         bookmarks: p.select == 1,
         move_dir: None,
     };
     let mut emit = |message: String, level: u8| log(message, i32::from(level));
     let summary = video_merge::run(options, &mut emit)?;
-    Ok(format!(
+    let mut text = format!(
         "完成：{} 组，生成 {} 个文件（单文件 {}），失败 {} 个",
-        summary.groups, summary.merged, summary.singles, summary.failed
-    ))
+        summary.groups, summary.outputs, summary.singles, summary.failed
+    );
+    if summary.split_groups > 0 {
+        text.push_str(&format!(" · 超 1G 分段 {} 组", summary.split_groups));
+    }
+    Ok(text)
 }
 
 fn page_orientation(p: &Params, log: Logger) -> Result<String, String> {

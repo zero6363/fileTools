@@ -36,6 +36,8 @@ pub struct Options {
     pub skip_long: bool,
     /// 单文件组也单独输出（Python 默认关；关时单文件组不产出）
     pub single_default: bool,
+    /// 合并组累计大小超过 1G 时自动分成多个成品（默认开）
+    pub split_over_gb: bool,
     /// 添加书签（章节），标题 = 源文件名（仅 mp4 / mkv 支持）
     pub bookmarks: bool,
     /// 自定义「合并后移动源视频到」目录；None = 各自所在目录\已合并
@@ -45,7 +47,12 @@ pub struct Options {
 #[derive(Debug, Default, Clone)]
 pub struct Summary {
     pub groups: usize,
+    /// 成功合并的组数
     pub merged: usize,
+    /// 实际生成的成品文件数（开启 1G 分段时一组可能对应多个成品）
+    pub outputs: usize,
+    /// 因超过 1G 被拆成多个成品输出的组数
+    pub split_groups: usize,
     pub failed: usize,
     pub singles: usize,
     /// 因超过 5 分钟被剔除的片段数
@@ -76,6 +83,31 @@ pub struct MergeProgress {
 
 /// Python v2.12：超过这个时长的片段默认不参与合并。
 pub const LONG_VIDEO_SEC: f64 = 300.0;
+
+/// 「合并组超过 1G 就分割」的阈值：每段参与片段的源文件累计大小不超过 1 GiB。
+pub const SPLIT_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 把按顺序排好的参与片段切成若干段：从前往后累加源文件大小，
+/// 若加入下一个片段会超过 `limit`，就从该片段开始新的一段。
+/// 单片段超过上限时自己单独成段（不会丢弃片段，也不会产生空段）。
+fn split_segments<'a>(items: &[&'a PlanItem], limit: u64) -> Vec<Vec<&'a PlanItem>> {
+    let mut segments: Vec<Vec<&'a PlanItem>> = Vec::new();
+    let mut current: Vec<&'a PlanItem> = Vec::new();
+    let mut current_size: u64 = 0;
+    for &item in items {
+        let size = item.size;
+        if !current.is_empty() && current_size.saturating_add(size) > limit {
+            segments.push(std::mem::take(&mut current));
+            current_size = 0;
+        }
+        current.push(item);
+        current_size = current_size.saturating_add(size);
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
 
 /// v2.12：严格大于 5 分钟才算超长，正好 5:00 的片段仍然参与合并。
 fn exceeds_long_limit(duration: f64) -> bool {
@@ -1539,6 +1571,16 @@ fn group_weight(group: &PlanGroup) -> f64 {
     }
 }
 
+/// 单段进度权重：优先用段内片段总时长，全为 0 时退化为片段数。
+fn items_weight(items: &[&PlanItem]) -> f64 {
+    let duration: f64 = items.iter().map(|item| item.duration.max(0.0)).sum();
+    if duration > 0.0 {
+        duration
+    } else {
+        items.len().max(1) as f64
+    }
+}
+
 /// 同 `execute`，额外回报按片段时长加权的总进度与组内进度，并支持停止。
 pub fn execute_with_progress(
     plan: &Plan,
@@ -1546,6 +1588,18 @@ pub fn execute_with_progress(
     log: &mut impl FnMut(String, u8),
     progress: &mut impl FnMut(MergeProgress),
     stop: &std::sync::atomic::AtomicBool,
+) -> Result<Summary, String> {
+    execute_inner(plan, options, log, progress, stop, SPLIT_LIMIT_BYTES)
+}
+
+/// `split_limit`：1G 分段时每段的累计大小上限（正常为 `SPLIT_LIMIT_BYTES`，测试可传小值）。
+fn execute_inner(
+    plan: &Plan,
+    options: &Options,
+    log: &mut impl FnMut(String, u8),
+    progress: &mut impl FnMut(MergeProgress),
+    stop: &std::sync::atomic::AtomicBool,
+    split_limit: u64,
 ) -> Result<Summary, String> {
     use std::sync::atomic::Ordering;
     if plan.groups.is_empty() {
@@ -1622,15 +1676,30 @@ pub fn execute_with_progress(
         if group.merge && !included.is_empty() {
             let total_duration: f64 = included.iter().map(|item| item.duration.max(0.0)).sum();
             let total_size: u64 = included.iter().map(|item| item.size).sum();
+            let split_note = if options.split_over_gb {
+                let n = split_segments(&included, split_limit).len();
+                if n > 1 {
+                    format!(
+                        " | 超 1G 自动分段 → {} 段（≤{} /段）",
+                        n,
+                        format_size(split_limit)
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             log(
                 format!(
-                    "[执行] 组{} | 参与 {}/{} | {} | 总时长 {} | 总大小 {} | 输出目录={}",
+                    "[执行] 组{} | 参与 {}/{} | {} | 总时长 {} | 总大小 {}{} | 输出目录={}",
                     index + 1,
                     included.len(),
                     group.items.len(),
                     group.label,
                     format_duration(total_duration),
                     format_size(total_size),
+                    split_note,
                     group_output_dir(options, group).display()
                 ),
                 0,
@@ -1732,7 +1801,18 @@ pub fn execute_with_progress(
             done_groups += 1;
             continue;
         }
+        let segments: Vec<Vec<&PlanItem>> = if options.split_over_gb {
+            split_segments(&included, split_limit)
+        } else {
+            vec![included.clone()]
+        };
+        let seg_count = segments.len();
         let weight = group_weight(group);
+        let seg_denom: f64 = segments
+            .iter()
+            .map(|seg| items_weight(seg))
+            .sum::<f64>()
+            .max(f64::EPSILON);
         let total_weight = total_weight.max(f64::EPSILON);
         let group_started = std::time::Instant::now();
         progress(MergeProgress {
@@ -1745,50 +1825,134 @@ pub fn execute_with_progress(
             group_percent: 0,
             speed: String::new(),
         });
-        let result = merge_group(
-            &ffmpeg_path,
-            &probe,
-            &included,
-            &group.sig,
-            &out_dir,
-            options,
-            log,
-            stop,
-            &mut |group_percent, speed| {
-                let fraction = group_percent.max(0) as f64 / 100.0;
-                let percent = (((done_weight + weight * fraction) / total_weight) * 100.0)
-                    .round()
-                    .clamp(0.0, 99.0) as i32;
-                progress(MergeProgress {
-                    done_groups,
-                    total_groups: runnable_total,
-                    done_items,
-                    total_items,
-                    percent,
-                    group_index: index + 1,
-                    group_percent,
-                    speed,
-                });
-            },
-        );
-        match result {
-            Ok((dest, retried)) => {
+        let mut seg_done_weight = 0.0f64;
+        let mut outputs: Vec<(PathBuf, bool)> = Vec::new();
+        let mut failure: Option<String> = None;
+        for (seg_index, seg_items) in segments.iter().enumerate() {
+            if stop.load(Ordering::SeqCst) {
+                failure = Some("已停止合并。".into());
+                break;
+            }
+            if seg_count > 1 {
+                let seg_size: u64 = seg_items.iter().map(|item| item.size).sum();
+                let first_name = seg_items
+                    .first()
+                    .and_then(|item| item.path.file_name())
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                log(
+                    format!(
+                        "  [分段] 组{} 第 {}/{} 段：{} 个片段，约 {}，从「{}」开始",
+                        index + 1,
+                        seg_index + 1,
+                        seg_count,
+                        seg_items.len(),
+                        format_size(seg_size),
+                        first_name
+                    ),
+                    0,
+                );
+            }
+            let seg_base = seg_done_weight;
+            let seg_weight = items_weight(seg_items);
+            let seg_no = seg_index + 1;
+            let result = merge_group(
+                &ffmpeg_path,
+                &probe,
+                seg_items,
+                &group.sig,
+                &out_dir,
+                options,
+                log,
+                stop,
+                &mut |group_percent, speed| {
+                    let fraction =
+                        (seg_base + seg_weight * group_percent.max(0) as f64 / 100.0) / seg_denom;
+                    let fraction = fraction.clamp(0.0, 1.0);
+                    let percent = (((done_weight + weight * fraction) / total_weight) * 100.0)
+                        .round()
+                        .clamp(0.0, 99.0) as i32;
+                    let group_percent = if seg_count > 1 {
+                        (fraction * 100.0).round().clamp(0.0, 99.0) as i32
+                    } else {
+                        group_percent
+                    };
+                    progress(MergeProgress {
+                        done_groups,
+                        total_groups: runnable_total,
+                        done_items,
+                        total_items,
+                        percent,
+                        group_index: index + 1,
+                        group_percent,
+                        speed,
+                    });
+                },
+            );
+            match result {
+                Ok((dest, retried)) => {
+                    if seg_count > 1 {
+                        log(
+                            format!(
+                                "  ✔ 组{} 第 {}/{} 段完成（累计 {:.1}s）→ {}",
+                                index + 1,
+                                seg_no,
+                                seg_count,
+                                group_started.elapsed().as_secs_f64(),
+                                dest.display()
+                            ),
+                            1,
+                        );
+                    }
+                    outputs.push((dest, retried));
+                    seg_done_weight += seg_weight;
+                }
+                Err(error) => {
+                    failure = Some(if seg_count > 1 {
+                        format!("第 {}/{} 段：{error}", seg_no, seg_count)
+                    } else {
+                        error
+                    });
+                    break;
+                }
+            }
+        }
+        match failure {
+            None => {
                 summary.merged += 1;
-                if retried {
+                summary.outputs += outputs.len();
+                if seg_count > 1 {
+                    summary.split_groups += 1;
+                }
+                if outputs.iter().any(|(_, retried)| *retried) {
                     summary.retried += 1;
                 }
                 if included.len() == 1 {
                     summary.singles += 1;
                 }
-                log(
-                    format!(
-                        "  ✔ 组{} 合并完成（{:.1}s）→ {}",
-                        index + 1,
-                        group_started.elapsed().as_secs_f64(),
-                        dest.display()
-                    ),
-                    1,
-                );
+                if seg_count == 1 {
+                    if let Some((dest, _)) = outputs.first() {
+                        log(
+                            format!(
+                                "  ✔ 组{} 合并完成（{:.1}s）→ {}",
+                                index + 1,
+                                group_started.elapsed().as_secs_f64(),
+                                dest.display()
+                            ),
+                            1,
+                        );
+                    }
+                } else {
+                    log(
+                        format!(
+                            "  ✔ 组{} 合并完成（超 1G 分成 {} 段，共 {:.1}s）",
+                            index + 1,
+                            seg_count,
+                            group_started.elapsed().as_secs_f64()
+                        ),
+                        1,
+                    );
+                }
                 if options.move_sources {
                     log(
                         format!(
@@ -1805,8 +1969,18 @@ pub fn execute_with_progress(
                 summary.move_failed += failed;
                 summary.moved_paths.extend(moved_paths);
             }
-            Err(error) => {
+            Some(error) => {
                 summary.failed += 1;
+                if !outputs.is_empty() {
+                    log(
+                        format!(
+                            "  ⚠ 组{} 已生成的前 {} 段保留在输出目录；失败组不移动源文件。",
+                            index + 1,
+                            outputs.len()
+                        ),
+                        1,
+                    );
+                }
                 log(
                     format!("  ✘ 组{} 合并失败（失败组不移动源文件）：{error}", index + 1),
                     2,
@@ -2188,6 +2362,7 @@ mod tests {
             dry_run: false,
             skip_long: false,
             single_default: true,
+            split_over_gb: false,
             bookmarks: false,
             move_dir: None,
         };
@@ -2249,6 +2424,7 @@ mod tests {
                 dry_run: false,
                 skip_long: false,
                 single_default: true,
+                split_over_gb: false,
                 bookmarks: false,
                 move_dir: None,
             },
@@ -2294,6 +2470,7 @@ mod tests {
             dry_run: false,
             skip_long: false,
             single_default: true,
+            split_over_gb: false,
             bookmarks: false,
             move_dir: None,
         }
@@ -2433,6 +2610,127 @@ mod tests {
         assert_eq!(summary.failed, 1, "lines: {lines:?}");
         assert_eq!(summary.moved, 0, "lines: {lines:?}");
         assert!(source.is_file(), "失败组的源视频不应被移动");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn sized_item(name: &str, size: u64) -> PlanItem {
+        let (_, _, mut item) = item(name, "h264", "mp4");
+        item.path = PathBuf::from(format!("D:/x/{name}.mp4"));
+        item.size = size;
+        item
+    }
+
+    #[test]
+    fn split_segments_starts_new_segment_at_overflowing_item() {
+        // 5 × 30，上限 100：前 3 个累计 90；第 4 个会让累计变 120，于是第 4 个起为第二段。
+        let items: Vec<PlanItem> = (0..5)
+            .map(|i| sized_item(&format!("f{i}"), 30))
+            .collect();
+        let refs: Vec<&PlanItem> = items.iter().collect();
+        let segments = split_segments(&refs, 100);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].len(), 3);
+        assert_eq!(segments[1].len(), 2);
+        assert_eq!(segments[1][0].path, PathBuf::from("D:/x/f3.mp4"));
+
+        // 正好等于上限不切段
+        let exact: Vec<PlanItem> = vec![sized_item("a", 50), sized_item("b", 50)];
+        let refs: Vec<&PlanItem> = exact.iter().collect();
+        assert_eq!(split_segments(&refs, 100).len(), 1);
+
+        // 单个片段自身超过上限时单独成段，不与后面的小片段拼在一起
+        let big: Vec<PlanItem> = vec![
+            sized_item("big", 250),
+            sized_item("c", 10),
+            sized_item("d", 10),
+        ];
+        let refs: Vec<&PlanItem> = big.iter().collect();
+        let segments = split_segments(&refs, 100);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].len(), 1);
+        assert_eq!(segments[0][0].path, PathBuf::from("D:/x/big.mp4"));
+        assert_eq!(segments[1].len(), 2);
+
+        // 大小全为 0 时不切段
+        let zeros: Vec<PlanItem> = vec![sized_item("z1", 0), sized_item("z2", 0)];
+        let refs: Vec<&PlanItem> = zeros.iter().collect();
+        assert_eq!(split_segments(&refs, 100).len(), 1);
+    }
+
+    #[test]
+    fn splits_group_over_limit_into_multiple_outputs() {
+        let Some((ffmpeg, probe)) = ffmpeg::locate() else {
+            return;
+        };
+        if probe.is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ft-merge-split-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        for name in ["a.mp4", "b.mp4", "c.mp4"] {
+            let args: Vec<String> = [
+                "-hide_banner", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=size=160x120:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=440",
+                "-t", "0.6", "-c:v", "mpeg4", "-c:a", "aac", "-shortest",
+            ]
+            .iter()
+            .map(|item| item.to_string())
+            .chain([dir.join(name).to_string_lossy().to_string()])
+            .collect();
+            if !matches!(ffmpeg::run(&ffmpeg, &args), Ok((0, _))) {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+        }
+        let out = dir.join("out");
+        let options = Options {
+            source: dir.clone(),
+            output: out.clone(),
+            recursive: false,
+            move_sources: true,
+            dry_run: false,
+            skip_long: false,
+            single_default: true,
+            split_over_gb: true,
+            bookmarks: false,
+            move_dir: None,
+        };
+        let mut lines = Vec::new();
+        let plan = plan(&options, &HashMap::new(), None, &mut |message, _| lines.push(message))
+            .unwrap();
+        assert_eq!(plan.groups.len(), 1, "lines: {lines:?}");
+        let included = plan.groups[0].included();
+        assert_eq!(included.len(), 3);
+        // 上限设为前两个片段之和：a、b 同属第一段，c 会超出，从 c 开始第二段。
+        let limit = included[0].size + included[1].size;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let summary = execute_inner(
+            &plan,
+            &options,
+            &mut |message, _| lines.push(message),
+            &mut |_| {},
+            &stop,
+            limit,
+        )
+        .unwrap();
+        assert_eq!(summary.merged, 1, "lines: {lines:?}");
+        assert_eq!(summary.split_groups, 1, "lines: {lines:?}");
+        assert_eq!(summary.outputs, 2, "lines: {lines:?}");
+        assert!(out.join("a_合并.mp4").is_file(), "lines: {lines:?}");
+        assert!(out.join("c_合并.mp4").is_file(), "lines: {lines:?}");
+        assert!(!out.join("b_合并.mp4").exists(), "lines: {lines:?}");
+        // 全部段落都成功后才移动源文件
+        assert_eq!(summary.moved, 3, "lines: {lines:?}");
+        for name in ["a.mp4", "b.mp4", "c.mp4"] {
+            assert!(!dir.join(name).exists(), "{name} 应已移动");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -25,7 +25,8 @@ export component ImageCompressPage inherits Rectangle {
     in-out property <int> stat-readonly: 0;
     in-out property <int> stat-failed: 0;
     in-out property <int> stat-pending: 0;
-    property <int> filter-index: 0;
+    // 底部结果筛选：0=全部，1..6=对应 category，7=未处理。实际过滤在 Rust 侧完成。
+    in-out property <int> filter-index: 0;
     in-out property <int> progress: 0;
     in-out property <string> progress-text: "0%";
 
@@ -51,6 +52,7 @@ export component ImageCompressPage inherits Rectangle {
     callback close-options();
     callback confirm-options();
     callback clear-list();
+    callback filter(int);
     callback remove(int);
     callback reveal(string);
     callback start();
@@ -93,7 +95,7 @@ export component ImageCompressPage inherits Rectangle {
             AppButton { label: "添加文件夹"; kind: ButtonKind.secondary; enabled: !root.running && !root.loading; clicked => { root.add-folder(); } }
             AppButton { label: "操作选项"; kind: ButtonKind.secondary; enabled: !root.running; clicked => { root.open-options(); } }
             AppButton { label: "清空列表"; kind: ButtonKind.ghost; enabled: !root.running && !root.loading; clicked => { root.clear-list(); } }
-            AppButton { width: 100px; label: "一键压缩"; kind: ButtonKind.primary; enabled: !root.running && !root.loading && root.items.length > 0; clicked => { root.start(); } }
+            AppButton { width: 100px; label: "一键压缩"; kind: ButtonKind.primary; enabled: !root.running && !root.loading && root.stat-all > 0; clicked => { root.start(); } }
 
             Rectangle {
                 width: 150px;
@@ -125,7 +127,9 @@ export component ImageCompressPage inherits Rectangle {
             summary: root.summary;
             loading: root.loading;
             loading-text: root.loading-text;
-            filter-index: root.filter-index;
+            empty-text: root.stat-all > 0
+                ? "当前筛选条件下没有图片。"
+                : "把图片或文件夹拖到这里；支持 jpg / jpeg / png / webp / bmp / tif / tiff。右击行可打开所在位置或移除。";
             remove(index) => { root.remove(index); }
             clear => { root.clear-list(); }
             reveal(path) => { root.reveal(path); }
@@ -149,14 +153,14 @@ export component ImageCompressPage inherits Rectangle {
             alignment: LayoutAlignment.start;
 
             Text { width: 44px; text: "筛选："; font-size: 14.5px; color: Theme.text-2; vertical-alignment: center; }
-            AppButton { label: "全部 \{root.stat-all}"; compact: true; kind: root.filter-index == 0 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 0; } }
-            AppButton { label: "压缩成功 \{root.stat-success}"; compact: true; kind: root.filter-index == 1 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 1; } }
-            AppButton { label: "变大 \{root.stat-bigger}"; compact: true; kind: root.filter-index == 2 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 2; } }
-            AppButton { label: "通过 \{root.stat-passed}"; compact: true; kind: root.filter-index == 3 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 3; } }
-            AppButton { label: "动图 \{root.stat-animated}"; compact: true; kind: root.filter-index == 4 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 4; } }
-            AppButton { label: "只读 \{root.stat-readonly}"; compact: true; kind: root.filter-index == 5 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 5; } }
-            AppButton { label: "失败 \{root.stat-failed}"; compact: true; kind: root.filter-index == 6 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 6; } }
-            AppButton { label: "未处理 \{root.stat-pending}"; compact: true; kind: root.filter-index == 7 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter-index = 7; } }
+            AppButton { label: "全部 \{root.stat-all}"; compact: true; kind: root.filter-index == 0 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(0); } }
+            AppButton { label: "压缩成功 \{root.stat-success}"; compact: true; kind: root.filter-index == 1 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(1); } }
+            AppButton { label: "变大 \{root.stat-bigger}"; compact: true; kind: root.filter-index == 2 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(2); } }
+            AppButton { label: "通过 \{root.stat-passed}"; compact: true; kind: root.filter-index == 3 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(3); } }
+            AppButton { label: "动图 \{root.stat-animated}"; compact: true; kind: root.filter-index == 4 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(4); } }
+            AppButton { label: "只读 \{root.stat-readonly}"; compact: true; kind: root.filter-index == 5 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(5); } }
+            AppButton { label: "失败 \{root.stat-failed}"; compact: true; kind: root.filter-index == 6 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(6); } }
+            AppButton { label: "未处理 \{root.stat-pending}"; compact: true; kind: root.filter-index == 7 ? ButtonKind.primary : ButtonKind.ghost; clicked => { root.filter(7); } }
         }
 
         LogPanel {

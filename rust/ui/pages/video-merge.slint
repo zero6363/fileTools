@@ -14,6 +14,7 @@ export component VideoMergePage inherits Rectangle {
     in-out property <bool> recursive: false;
     in-out property <bool> move-sources: true;
     in-out property <bool> single-default: false;
+    in-out property <bool> split-gb: true;
     in-out property <bool> skip-long: true;
     in-out property <bool> bookmarks: false;
     in-out property <string> move-dir: "";
@@ -202,6 +203,7 @@ export component VideoMergePage inherits Rectangle {
                 Checkbox { label: "添加文件夹时包含子文件夹"; checked <=> root.recursive; }
                 Checkbox { label: "合并后移动源视频"; checked <=> root.move-sources; }
                 Checkbox { label: "添加书签（章节）"; checked <=> root.bookmarks; }
+                Checkbox { label: "合并组超过 1G 就分割多个文件"; checked <=> root.split-gb; }
             }
 
             HorizontalLayout {

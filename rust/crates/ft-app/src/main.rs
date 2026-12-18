@@ -7349,9 +7349,36 @@ fn build_image_rows(files: &[PathBuf]) -> Vec<ImageItem> {
         .collect()
 }
 
+/// ⑬ 底部结果筛选是否命中：0=全部，1..6=对应 category，7=未处理（category==0）。
+fn image_filter_matches(category: i32, filter: i32) -> bool {
+    match filter {
+        1..=6 => category == filter,
+        7 => category == 0,
+        _ => true,
+    }
+}
+
+/// 当前筛选下界面上可见的文件路径（顺序与列表行一致），用于把行索引映射回原列表。
+fn image_visible_files(ui: &AppWindow) -> Vec<PathBuf> {
+    let files = image_items_snapshot();
+    let filter = ui.get_image_filter();
+    if filter == 0 {
+        return files;
+    }
+    let results = image_results().lock().unwrap();
+    files
+        .into_iter()
+        .filter(|path| {
+            let category = results.get(path).map(|info| info.category).unwrap_or(0);
+            image_filter_matches(category, filter)
+        })
+        .collect()
+}
+
 fn refresh_image_list(ui: &AppWindow) {
     let files = image_items_snapshot();
-    let rows = build_image_rows(&files);
+    let filter = ui.get_image_filter();
+    let all_rows = build_image_rows(&files);
     let results = image_results().lock().unwrap();
     let mut counts = [0usize; 7];
     for path in &files {
@@ -7359,6 +7386,11 @@ fn refresh_image_list(ui: &AppWindow) {
         counts[category.clamp(0, 6) as usize] += 1;
     }
     drop(results);
+    // 只把当前筛选命中的行推给界面：避免在 Slint 里用空占位行隐藏，筛完后不留缺口。
+    let rows: Vec<ImageItem> = all_rows
+        .into_iter()
+        .filter(|row| image_filter_matches(row.category, filter))
+        .collect();
     let done = files.len().saturating_sub(counts[0]);
     let total = files.len();
     ui.set_tool_image_items(ModelRc::new(VecModel::from(rows)));
@@ -9152,12 +9184,28 @@ fn start_image_compress(weak: &slint::Weak<AppWindow>) {
             });
         };
         let file_done = move |item: &image_compress::FileResult| {
-            let key = item.target.clone().unwrap_or_else(|| item.path.clone());
-            image_states()
-                .lock()
-                .unwrap()
-                .insert(item.path.clone(), item.status.into());
-            image_results().lock().unwrap().insert(
+            // 状态和结果必须落在同一个键上：覆盖原图并统一 JPG 时输出换了扩展名
+            // （如 a.png → a.jpg），key 用新路径。同时立刻把列表里的行原位换到新路径，
+            // 否则整批跑完前会出现“状态已是完成、压缩后大小/节省却是 —”的错位。
+            let mut key = item.target.clone().unwrap_or_else(|| item.path.clone());
+            if key != item.path {
+                let mut all = tool_images().lock().unwrap();
+                if let Some(slot) = all.iter_mut().find(|path| **path == item.path) {
+                    *slot = key.clone();
+                } else {
+                    // 列表里找不到源路径（例如运行期间被移除）：退回按源路径记账，
+                    // 保证同一行上状态和结果始终一致。
+                    key = item.path.clone();
+                }
+            }
+            let mut states = image_states().lock().unwrap();
+            let mut results = image_results().lock().unwrap();
+            if key != item.path {
+                states.remove(&item.path);
+                results.remove(&item.path);
+            }
+            states.insert(key.clone(), item.status.into());
+            results.insert(
                 key,
                 ImageResultInfo {
                     quality: item.quality,
@@ -10194,6 +10242,7 @@ fn vm_options(ui: &AppWindow) -> Result<video_merge::Options, String> {
         dry_run: false,
         skip_long: ui.get_vm_skip_long(),
         single_default: ui.get_vm_single(),
+        split_over_gb: ui.get_vm_split_gb(),
         bookmarks: ui.get_vm_bookmarks(),
         move_dir: raw_path(&ui.get_vm_move_dir().to_string()),
     })
@@ -10962,8 +11011,11 @@ fn vm_execute_plan(
                 ui.set_vm_progress_text("100%（已完成）".into());
                 let mut status = format!(
                     "完成：{} 组，生成 {} 个文件（单文件 {}），失败 {} 个",
-                    summary.groups, summary.merged, summary.singles, summary.failed
+                    summary.groups, summary.outputs, summary.singles, summary.failed
                 );
+                if summary.split_groups > 0 {
+                    status.push_str(&format!(" · 超 1G 分段 {} 组", summary.split_groups));
+                }
                 if summary.retried > 0 {
                     status.push_str(&format!(" · 重整重试 {} 组", summary.retried));
                 }
@@ -13782,15 +13834,19 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             let index = index.max(0) as usize;
+            // 列表行是底部筛选后的子集：先把行下标映射回原始文件再删，避免删错行。
+            let Some(path) = image_visible_files(&ui).get(index).cloned() else {
+                return;
+            };
             {
                 let mut files = tool_images().lock().unwrap();
-                if index < files.len() {
-                    let path = files.remove(index);
-                    image_states().lock().unwrap().remove(&path);
-                    image_results().lock().unwrap().remove(&path);
-                    image_meta().lock().unwrap().remove(&path);
+                if let Some(position) = files.iter().position(|item| *item == path) {
+                    files.remove(position);
                 }
             }
+            image_states().lock().unwrap().remove(&path);
+            image_results().lock().unwrap().remove(&path);
+            image_meta().lock().unwrap().remove(&path);
             refresh_image_list(&ui);
             ui.set_tool_status(format!("已移除 1 张；剩余 {} 张。", image_items_snapshot().len()).into());
         }
@@ -13818,6 +13874,15 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_image_progress_text("0%".into());
             refresh_image_list(&ui);
             ui.set_tool_status("待处理图片列表已清空。".into());
+        }
+    });
+
+    ui.on_tool_image_filter_set({
+        let weak = weak.clone();
+        move |kind| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_image_filter(kind);
+            refresh_image_list(&ui);
         }
     });
 

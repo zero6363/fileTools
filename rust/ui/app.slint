@@ -171,6 +171,8 @@ export component AppWindow inherits Window {
     in-out property <bool> image-remember: true;
     in-out property <bool> image-force: false;
     in-out property <bool> image-enable-log: true;
+    // ⑬ 图片压缩底部结果筛选：实际行过滤在 Rust 侧完成。
+    in-out property <int> image-filter: 0;
     // ⑳ ReSoBackup：备份 / 恢复两组独立参数
     in-out property <int> rs-mode: 0;
     in-out property <string> rs-backup-source: "";
@@ -383,6 +385,7 @@ export component AppWindow inherits Window {
     callback tool-image-remove(int);
     callback tool-image-clear();
     callback tool-image-reveal(string);
+    callback tool-image-filter-set(int);
     callback image-open-options();
     callback image-close-options();
     callback image-confirm-options();
@@ -548,6 +551,7 @@ export component AppWindow inherits Window {
     in-out property <bool> vm-recursive: false;
     in-out property <bool> vm-move: true;
     in-out property <bool> vm-single: false;
+    in-out property <bool> vm-split-gb: true;
     in-out property <bool> vm-skip-long: true;
     in-out property <bool> vm-bookmarks: false;
     in-out property <string> vm-move-dir: "";
@@ -1007,6 +1011,7 @@ export component AppWindow inherits Window {
                 recursive <=> root.vm-recursive;
                 move-sources <=> root.vm-move;
                 single-default <=> root.vm-single;
+                split-gb <=> root.vm-split-gb;
                 skip-long <=> root.vm-skip-long;
                 bookmarks <=> root.vm-bookmarks;
                 move-dir <=> root.vm-move-dir;
@@ -1068,6 +1073,7 @@ export component AppWindow inherits Window {
                 stat-readonly <=> root.image-stat-readonly;
                 stat-failed <=> root.image-stat-failed;
                 stat-pending <=> root.image-stat-pending;
+                filter-index <=> root.image-filter;
                 progress <=> root.image-progress;
                 progress-text <=> root.image-progress-text;
                 options-open <=> root.image-options-open;
@@ -1091,6 +1097,7 @@ export component AppWindow inherits Window {
                 close-options => { root.image-close-options(); }
                 confirm-options => { root.image-confirm-options(); }
                 clear-list => { root.tool-image-clear(); }
+                filter(kind) => { root.tool-image-filter-set(kind); }
                 remove(index) => { root.tool-image-remove(index); }
                 reveal(path) => { root.tool-image-reveal(path); }
                 start => { root.image-start(); }
