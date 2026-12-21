@@ -6167,9 +6167,9 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
             ui.set_vc_concurrency(1);
             ui.set_vc_burn(true);
             ui.set_vc_keep_dv(false);
-            ui.set_vc_move_success(false);
-            ui.set_vc_move_fail(false);
-            ui.set_vc_move_grow(false);
+            ui.set_vc_move_success(true);
+            ui.set_vc_move_fail(true);
+            ui.set_vc_move_grow(true);
             ui.set_vc_show_console(false);
             ui.set_vc_done_sound(false);
             ui.set_vc_overall_progress(0);
