@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { NavEntry, LogLine, RenameRow, MergeRow, VideoItem, ImageItem, HashRow, HashRoot, HashMirrorRow, HashDupRow, HashHistoryRow, ChangeFolderRow, DuplicateRow, DuplicateFolderRow, DateTimeValue, PathDropBridge } from "models.slint";
+import { NavEntry, LogLine, RenameRow, MergeRow, VideoItem, ImageItem, HashRow, HashRoot, HashMirrorRow, HashDupRow, HashHistoryRow, ChangeFolderRow, DuplicateRow, DuplicateFolderRow, DateTimeValue, PathDropBridge, AudioDirRow } from "models.slint";
 import { Favorites, Nav } from "favorites.slint";
 import { Sidebar } from "components/sidebar.slint";
 import { GroupingPage } from "pages/grouping.slint";
@@ -7,6 +7,7 @@ import { PathRenamePage } from "pages/path-rename.slint";
 import { FlattenPage } from "pages/flatten.slint";
 import { EmptyDirsPage } from "pages/empty-dirs.slint";
 import { GenericToolPage } from "pages/generic-tool.slint";
+import { AudioExtractPage } from "pages/audio-extract.slint";
 import { VideoCompressPage } from "pages/video-compress.slint";
 import { NameEditPage } from "pages/name-edit.slint";
 import { VideoMergePage } from "pages/video-merge.slint";
@@ -14,6 +15,7 @@ import { ImageCompressPage } from "pages/image-compress-page.slint";
 import { ResoBackupPage } from "pages/resobackup.slint";
 import { HashScanPage } from "pages/hash-scan-page.slint";
 import { ChangePage } from "pages/change-page.slint";
+import { AudioDirDialog } from "components/audio-dir-dialog.slint";
 import { HashRootDialog } from "components/hash-root-dialog.slint";
 import { HashCompareDialog } from "components/hash-compare-dialog.slint";
 import { HashDupDialog } from "components/hash-dup-dialog.slint";
@@ -133,6 +135,19 @@ export component AppWindow inherits Window {
     in-out property <bool> tool-running: false;
     in-out property <int> tool-progress: 0;
     in-out property <string> tool-progress-text: "0%";
+
+    // ⑩ 音轨提取：常用提取目录管理与预约
+    in-out property <[AudioDirRow]> ae-dirs: [];
+    in-out property <string> ae-dirs-summary: "共 0 个常用目录";
+    in-out property <string> ae-dirs-preview: "暂无常用目录，点击「管理常用目录…」添加。";
+    in-out property <bool> ae-dirs-open: false;
+    in-out property <string> ae-dirs-message: "";
+    in-out property <int> ae-dirs-message-kind: 0;
+    in-out property <string> ae-dir-input: "";
+    in-out property <bool> ae-schedule-on: false;
+    in-out property <string> ae-schedule-time: "01:00";
+    in-out property <int> ae-schedule-mode: 0;
+    in-out property <string> ae-schedule-status: "未预约";
 
     // ⑧ 视频压制：待处理视频列表（只收视频文件）
     in-out property <[VideoItem]> tool-video-items: [];
@@ -377,6 +392,14 @@ export component AppWindow inherits Window {
     callback tool-browse-output();
     callback tool-paste-source();
     callback tool-paste-output();
+    callback ae-open-dirs();
+    callback ae-close-dirs();
+    callback ae-add-dir();
+    callback ae-browse-dir();
+    callback ae-remove-dir(int);
+    callback ae-dir-flag(int, int, bool);
+    callback ae-start-dirs();
+    callback ae-apply-schedule();
     callback tool-start();
     callback tool-video-remove(int);
     callback tool-video-clear();
@@ -723,7 +746,7 @@ export component AppWindow inherits Window {
         "把视频拖到下方「待处理视频」列表（只收 mp4/mkv/ts/flv 等视频，非视频自动忽略），也可以填视频目录。极速转封装只换容器不重编码；640p 最长边压到 640；高清固定 CRF 18；自定义用填写的质量。勾选硬烧字幕会烧入内嵌文字轨（优先中文）或同名外挂字幕；杜比视界源用 libx265 时写回 DV 元数据。成功后源文件归档到 success/，失败归档 error/，成品比源大则进 oversize/。",
         "只按硬参数（编码/分辨率/像素格式/帧率/场序/HDR/音轨结构）分组，文件名和目录不参与；参数完全一致的才同组。单文件组只重新封装。输出名 <首个文件名>_合并<suffix>。",
         "支持 MP4/MOV、MKV/WebM、AVI、FLV、WMV、TS、MPG；只处理当前层，不递归。",
-        "按音轨编码自动选容器（AAC→m4a、MP3、FLAC、Opus、Vorbis→ogg，其余 mka）；已有同名音频直接跳过。",
+        "按音轨编码自动选容器（AAC→m4a、MP3、FLAC、Opus、Vorbis→ogg，其余 mka）；「跳过已有外置音轨」默认勾选，取消后重新提取并覆盖；支持常用提取目录管理与预约提取（默认单次 01:00，可每日循环）；单次提取与常用目录均支持「移动到tts」：视频与 wav 先移入各自目录下的 tts 再提取音频，不覆盖、占用忽略。",
         "默认：没有视频伴生的字幕移入各自所在文件夹的 novideo/；勾选反向后：没有字幕的视频移入各自所在文件夹的 nosrt/，字幕不动。按主名匹配，不要求同目录；abc.zh.srt 可配到 abc.mp4。",
         "WebP 只扫描当前层；输出留空则写回图片所在目录；同名自动加 _1/_2；动图 WebP 会转成 GIF。",
         "把图片或文件夹拖进列表；文件夹自动遍历子文件夹。保存路径、质量、编码器、失败收集等都在「操作选项」里设置。",
@@ -783,7 +806,7 @@ export component AppWindow inherits Window {
 
     property <[string]> tool-check3-labels: [
         "提取视频 → LivePhotos/videos", "递归子目录", "仅处理文件夹", "递归子目录", "只列出分组", "",
-        "", "仅列出（不移动）", "", "源质量不高于目标也强行重编码", "md 添加原图名称", "",
+        "跳过已有外置音轨", "仅列出（不移动）", "", "源质量不高于目标也强行重编码", "md 添加原图名称", "",
         "", "", "", "", "", "",
     ];
 
@@ -1374,7 +1397,48 @@ export component AppWindow inherits Window {
                 dup-same-mtime-changed(checked) => { root.change-dup-same-mtime-changed(checked); }
             }
 
-            if root.current-page > 3 && root.current-page != 5 && root.current-page != 6 && root.current-page != 7 && root.current-page != 8 && root.current-page != 13 && root.current-page != 19 && root.current-page != 20 && root.current-page != 22 : GenericToolPage {
+            if root.current-page == 10 : AudioExtractPage {
+                width: parent.width;
+                height: parent.height;
+
+                source-text <=> root.tool-source;
+                output-text <=> root.tool-output;
+                exts-text <=> root.tool-text;
+                container-index <=> root.tool-select;
+                threads <=> root.tool-number;
+                recursive <=> root.tool-check1;
+                keep-structure <=> root.tool-check2;
+                skip-existing <=> root.tool-check3;
+                move-tts <=> root.tool-check4;
+
+                dirs <=> root.ae-dirs;
+                dirs-summary <=> root.ae-dirs-summary;
+                dirs-preview <=> root.ae-dirs-preview;
+                schedule-on <=> root.ae-schedule-on;
+                schedule-time <=> root.ae-schedule-time;
+                schedule-mode <=> root.ae-schedule-mode;
+                schedule-status <=> root.ae-schedule-status;
+
+                logs <=> root.tool-logs;
+                status-note <=> root.tool-status;
+                running <=> root.tool-running;
+                progress <=> root.tool-progress;
+                progress-text <=> root.tool-progress-text;
+                log-expanded <=> root.tool-log-expanded;
+
+                browse-source => { root.tool-browse-source(); }
+                paste-source => { root.tool-paste-source(); }
+                browse-output => { root.tool-browse-output(); }
+                paste-output => { root.tool-paste-output(); }
+                start => { root.tool-start(); }
+                manage-dirs => { root.ae-open-dirs(); }
+                start-dirs => { root.ae-start-dirs(); }
+                apply-schedule => { root.ae-apply-schedule(); }
+                log-clear => { root.logs-clear(); }
+                log-copy => { root.logs-copy(); }
+            }
+
+            if root.current-page > 3 && root.current-page != 5 && root.current-page != 6 && root.current-page != 7 && root.current-page != 8 && root.current-page != 10 && root.current-page != 13 && root.current-page != 19 && root.current-page != 20 && root.current-page != 22 : GenericToolPage {
                 width: parent.width;
                 height: parent.height;
                 page-title: root.titles[root.current-page];
@@ -1627,6 +1691,21 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
+
+    AudioDirDialog {
+        open: root.ae-dirs-open;
+        dirs: root.ae-dirs;
+        summary: root.ae-dirs-summary;
+        dir-input <=> root.ae-dir-input;
+        message: root.ae-dirs-message;
+        message-kind: root.ae-dirs-message-kind;
+        running: root.tool-running;
+        add-dir => { root.ae-add-dir(); }
+        browse-dir => { root.ae-browse-dir(); }
+        remove-dir(index) => { root.ae-remove-dir(index); }
+        dir-flag(index, which, value) => { root.ae-dir-flag(index, which, value); }
+        close => { root.ae-close-dirs(); }
     }
 
     HashRootDialog {

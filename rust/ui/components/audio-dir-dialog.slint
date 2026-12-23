@@ -1,0 +1,355 @@
+import { Theme } from "../theme.slint";
+import { AudioDirRow } from "../models.slint";
+import { TextField } from "./text-field.slint";
+import { Checkbox } from "./checkbox.slint";
+import { AppButton, ButtonKind } from "./app-button.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// ⑩ 音轨提取：管理常用提取目录弹窗。
+/// 所有增删与逐目录开关修改即时生效并自动保存；关闭弹窗不会丢失改动。
+export component AudioDirDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <[AudioDirRow]> dirs: [];
+    in property <string> summary: "共 0 个常用目录";
+    in-out property <string> dir-input: "";
+    in property <string> message: "";
+    /// 0 普通提示 / 1 成功 / 2 警告或错误
+    in property <int> message-kind: 0;
+    in property <bool> running: false;
+
+    callback add-dir();
+    callback browse-dir();
+    callback remove-dir(int);
+    callback dir-flag(int, int, bool);
+    callback close();
+
+    private property <bool> editable: !root.running;
+    private property <string> message-text: root.message != ""
+        ? root.message
+        : root.running
+        ? "正在提取中，常用目录暂时只读；完成后可继续修改。"
+        : "新添加的目录默认继承主界面当前的勾选项（含「移动到tts」）。";
+    private property <color> message-color: root.message-kind == 2
+        ? Theme.danger
+        : root.message-kind == 1
+        ? Theme.success
+        : Theme.muted;
+
+    // 弹窗高度随目录条数自适应，少量目录时不再留下大片空白；超过 7 条后在表格内滚动。
+    private property <int> shown-rows: Math.max(1, Math.min(root.dirs.length, 7));
+    private property <length> table-height: root.dirs.length == 0
+        ? 33px + 130px
+        : 33px + root.shown-rows * 40px;
+    private property <length> ideal-height: 247px + root.table-height;
+    private property <length> dialog-height: Math.min(root.height - 40px, Math.max(330px, Math.min(580px, root.ideal-height)));
+
+    visible: root.open;
+    background: #00000066;
+    z: 100;
+
+    changed open => {
+        if (root.open) {
+            key-scope.focus();
+        }
+    }
+
+    key-scope := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.open;
+
+        // Esc 关闭弹窗；其余按键交给输入框/控件。修改即时保存，关闭不丢改动。
+        capture-key-pressed(event) => {
+            if (root.open && event.text == Key.Escape) {
+                root.close();
+                accept
+            } else {
+                reject
+            }
+        }
+
+        // 吃掉遮罩上的点击，避免穿透到下层页面；点遮罩不关闭，避免误触。
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => {}
+        }
+
+        card := Rectangle {
+            width: min(980px, parent.width - 48px);
+            height: root.dialog-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius-modal + 4px;
+            border-width: 1px;
+            border-color: Theme.line;
+            background: Theme.white;
+            clip: true;
+            drop-shadow-blur: 32px;
+            drop-shadow-color: #00000044;
+            drop-shadow-offset-y: 10px;
+
+            VerticalLayout {
+                padding: 22px;
+                spacing: 10px;
+
+                // 标题行
+                HorizontalLayout {
+                    height: 36px;
+                    spacing: 12px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "管理常用提取目录";
+                        font-size: 22px;
+                        font-weight: 600;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                    }
+
+                    close-touch := TouchArea {
+                        width: 30px;
+                        height: 30px;
+                        clicked => { root.close(); }
+                        Text {
+                            text: "✕";
+                            font-size: 16px;
+                            color: Theme.faint;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Text {
+                    height: 20px;
+                    text: root.summary + "；修改即时生效并自动保存，供「一键提取全部目录」与「预约提取」使用。";
+                    font-size: 13px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle { height: 1px; background: Theme.line-soft; }
+
+                // 添加区：输入 / 添加 / 浏览选择
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 8px;
+
+                    TextField {
+                        horizontal-stretch: 1;
+                        text <=> root.dir-input;
+                        placeholder: "粘贴或输入目录路径";
+                        enabled: root.editable;
+                    }
+                    AppButton {
+                        label: "添加目录";
+                        kind: ButtonKind.secondary;
+                        enabled: root.editable;
+                        clicked => { root.add-dir(); }
+                    }
+                    AppButton {
+                        label: "浏览选择...";
+                        kind: ButtonKind.secondary;
+                        enabled: root.editable;
+                        clicked => { root.browse-dir(); }
+                    }
+                }
+
+                Text {
+                    height: 18px;
+                    text: root.message-text;
+                    font-size: 12.5px;
+                    color: root.message-color;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                // 目录列表
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 73px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Theme.line-soft;
+                    background: Theme.white;
+                    clip: true;
+
+                    VerticalLayout {
+                        spacing: 0;
+
+                        // 表头固定不滚动
+                        Rectangle {
+                            height: 32px;
+                            background: Theme.surface-subtle;
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 6px;
+                                spacing: 8px;
+
+                                Text { width: 24px; text: "#"; font-size: 13px; font-weight: 600; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { horizontal-stretch: 1; text: "目录路径"; font-size: 13px; font-weight: 600; color: Theme.muted; vertical-alignment: center; }
+                                Text { width: 64px; text: "递归"; font-size: 13px; font-weight: 600; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { width: 92px; text: "保持结构"; font-size: 13px; font-weight: 600; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { width: 92px; text: "跳过已有"; font-size: 13px; font-weight: 600; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { width: 92px; text: "移动到tts"; font-size: 13px; font-weight: 600; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { width: 52px; text: "操作"; font-size: 13px; font-weight: 600; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        Rectangle { height: 1px; background: Theme.line-soft; }
+
+                        if root.dirs.length == 0 : Rectangle {
+                            vertical-stretch: 1;
+
+                            VerticalLayout {
+                                width: parent.width - 80px;
+                                x: 40px;
+                                height: parent.height;
+                                spacing: 4px;
+
+                                Rectangle { vertical-stretch: 1; background: transparent; }
+                                Text {
+                                    text: "还没有常用目录";
+                                    font-size: 14px;
+                                    color: Theme.text-2;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "在上方输入或浏览选择目录后点击「添加目录」，添加后会立即生效并自动保存。";
+                                    font-size: 12.5px;
+                                    color: Theme.faint;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                Rectangle { vertical-stretch: 1; background: transparent; }
+                            }
+                        }
+
+                        if root.dirs.length > 0 : ScrollView {
+                            vertical-stretch: 1;
+                            content-width: self.width;
+                            content-height: max(dirs-body.preferred-height, self.height);
+                            vertical-scrollbar-policy: as-needed;
+                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                            dirs-body := VerticalLayout {
+                                width: parent.width;
+                                spacing: 0;
+
+                                for dir[index] in root.dirs : Rectangle {
+                                    height: 40px;
+                                    background: row-touch.has-hover
+                                        ? Theme.hover
+                                        : (Math.mod(index, 2) == 0 ? Theme.white : Theme.surface-subtle);
+
+                                    row-touch := TouchArea {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        clicked => {}
+                                    }
+
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        background: Theme.line-soft;
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 6px;
+                                        spacing: 8px;
+
+                                        Text {
+                                            width: 24px;
+                                            text: "\{index + 1}";
+                                            font-size: 13px;
+                                            color: Theme.faint;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: dir.path;
+                                            font-size: 13.5px;
+                                            color: Theme.text-2;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Checkbox {
+                                            width: 64px;
+                                            center-box: true;
+                                            checked: dir.recursive;
+                                            enabled: root.editable;
+                                            toggled(value) => { root.dir-flag(index, 0, value); }
+                                        }
+                                        Checkbox {
+                                            width: 92px;
+                                            center-box: true;
+                                            checked: dir.keep;
+                                            enabled: root.editable;
+                                            toggled(value) => { root.dir-flag(index, 1, value); }
+                                        }
+                                        Checkbox {
+                                            width: 92px;
+                                            center-box: true;
+                                            checked: dir.skip;
+                                            enabled: root.editable;
+                                            toggled(value) => { root.dir-flag(index, 2, value); }
+                                        }
+                                        Checkbox {
+                                            width: 92px;
+                                            center-box: true;
+                                            checked: dir.move-tts;
+                                            enabled: root.editable;
+                                            toggled(value) => { root.dir-flag(index, 3, value); }
+                                        }
+                                        Rectangle {
+                                            width: 52px;
+                                            height: parent.height;
+                                            background: transparent;
+
+                                            AppButton {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                label: "删除";
+                                                kind: ButtonKind.ghost;
+                                                compact: true;
+                                                enabled: root.editable;
+                                                clicked => { root.remove-dir(index); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 底部提示与完成按钮
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 12px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "每行可独立覆盖全局开关；「移动到tts」：视频与 wav 先移入各自目录下的 tts（自动创建），再提取音频；占用或同名忽略，不覆盖。";
+                        font-size: 12.5px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    AppButton {
+                        label: "完成";
+                        kind: ButtonKind.primary;
+                        clicked => { root.close(); }
+                    }
+                }
+            }
+        }
+    }
+}

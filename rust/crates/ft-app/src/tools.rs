@@ -818,14 +818,23 @@ fn page_audio(p: &Params, log: Logger) -> Result<String, String> {
         keep_structure: p.check2,
         per_video_dir: !has_dest,
         threads: p.number.clamp(1, 16) as usize,
+        skip_existing: p.check3,
+        move_to_tts: p.check4,
     };
     let mut emit = |message: String, level: u8| log(message, i32::from(level));
     let report = |done: usize, total: usize| report_progress(done, total);
     let summary = audio_extract::run(options, &mut emit, &report)?;
-    Ok(format!(
+    let mut text = format!(
         "完成：提取 {} 个，跳过 {} 个，无音轨 {} 个，失败 {} 个",
         summary.ok, summary.skip, summary.noaudio, summary.fail
-    ))
+    );
+    if summary.moved > 0 || summary.move_ignored > 0 {
+        text.push_str(&format!(
+            "；移动到tts {} 个，占用/同名忽略 {} 个",
+            summary.moved, summary.move_ignored
+        ));
+    }
+    Ok(text)
 }
 
 fn page_image_compress(p: &Params, log: Logger) -> Result<String, String> {

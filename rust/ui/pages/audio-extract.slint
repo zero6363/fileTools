@@ -1,0 +1,488 @@
+import { Theme } from "../theme.slint";
+import { AudioDirRow, LogLine } from "../models.slint";
+import { PageHeader } from "../components/page-header.slint";
+import { PathRow } from "../components/path-row.slint";
+import { TextField } from "../components/text-field.slint";
+import { NumberField } from "../components/number-field.slint";
+import { Checkbox } from "../components/checkbox.slint";
+import { SelectField } from "../components/select-field.slint";
+import { AppButton, ButtonKind } from "../components/app-button.slint";
+import { LogPanel } from "../components/log-panel.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export component AudioExtractPage inherits Rectangle {
+    in-out property <string> source-text: "";
+    in-out property <string> output-text: "";
+    in-out property <string> exts-text: "";
+    in-out property <int> container-index: 0;
+    in-out property <int> threads: 1;
+    in-out property <bool> recursive: true;
+    in-out property <bool> keep-structure: true;
+    in-out property <bool> skip-existing: true;
+    in-out property <bool> move-tts: false;
+
+    in-out property <[AudioDirRow]> dirs: [];
+    in-out property <string> dirs-summary: "共 0 个常用目录";
+    in-out property <string> dirs-preview: "暂无常用目录，点击「管理常用目录…」添加。";
+    in-out property <bool> schedule-on: false;
+    in-out property <string> schedule-time: "01:00";
+    in-out property <int> schedule-mode: 0;
+    in-out property <string> schedule-status: "未预约";
+
+    in-out property <[LogLine]> logs: [];
+    in-out property <string> status-note: "";
+    in-out property <bool> running: false;
+    in-out property <int> progress: 0;
+    in-out property <string> progress-text: "0%";
+    in-out property <bool> log-expanded: false;
+
+    callback browse-source();
+    callback paste-source();
+    callback browse-output();
+    callback paste-output();
+    callback start();
+    callback manage-dirs();
+    callback start-dirs();
+    callback apply-schedule();
+    callback log-clear();
+    callback log-copy();
+
+    private property <length> content-width: min(900px, root.width - Theme.page-pad-x - Theme.page-pad-x);
+    private property <bool> scheduled: root.schedule-status != "未预约" && root.schedule-status != "";
+
+    background: Theme.white;
+
+    ScrollView {
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: max(page-body.preferred-height, self.height);
+        vertical-scrollbar-policy: as-needed;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+        page-body := VerticalLayout {
+            width: parent.width;
+            padding-top: Theme.page-pad-top;
+            padding-bottom: 10px;
+            padding-left: Theme.page-pad-x;
+            padding-right: Theme.page-pad-x;
+            spacing: 0px;
+
+            PageHeader {
+                width: root.content-width;
+                title: "10 音轨提取";
+                description: "原样提取，不转码；自动按音轨编码选择容器。";
+            }
+
+            Rectangle { height: 10px; background: transparent; }
+
+            // ============================================================
+            // 板块一：单次提取
+            // ============================================================
+            VerticalLayout {
+                width: root.content-width;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    height: 22px;
+                    spacing: 8px;
+
+                    Rectangle {
+                        width: 3px;
+                        height: 14px;
+                        y: (parent.height - 14px) / 2;
+                        border-radius: 1.5px;
+                        background: Theme.accent;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "单次提取";
+                        font-size: 15.5px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "对当前填写的视频目录执行一次";
+                        font-size: 12.5px;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // 视频目录：与下方各输入框共用左侧标签列，保证左边界对齐。
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 12px;
+
+                    Text {
+                        width: Theme.label-column;
+                        text: "视频目录：";
+                        font-size: 15.5px;
+                        color: Theme.text-2;
+                        vertical-alignment: center;
+                    }
+
+                    PathRow {
+                        text <=> root.source-text;
+                        page: 10;
+                        field: 0;
+                        field-width: 600px;
+                        placeholder: "选择或粘贴路径";
+                        browse-label: "浏览...";
+                        browse => { root.browse-source(); }
+                        paste => { root.paste-source(); }
+                    }
+                }
+
+                // 输出目录
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 12px;
+
+                    Text {
+                        width: Theme.label-column;
+                        text: "输出目录：";
+                        font-size: 15.5px;
+                        color: Theme.text-2;
+                        vertical-alignment: center;
+                    }
+
+                    PathRow {
+                        text <=> root.output-text;
+                        page: 10;
+                        field: 1;
+                        field-width: 600px;
+                        placeholder: "留空 = 输出到视频所在目录";
+                        browse-label: "浏览...";
+                        browse => { root.browse-output(); }
+                        paste => { root.paste-output(); }
+                    }
+                }
+
+                // 视频格式 / 容器 / 线程数合并为一行；视频格式输入框与上方路径框左边界对齐。
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 12px;
+
+                    Text {
+                        width: Theme.label-column;
+                        text: "视频格式";
+                        font-size: 15.5px;
+                        color: Theme.text-2;
+                        vertical-alignment: center;
+                    }
+
+                    TextField {
+                        horizontal-stretch: 1;
+                        text <=> root.exts-text;
+                        placeholder: "空格分隔的视频后缀";
+                        show-start: true;
+                        enabled: !root.running;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            width: 34px;
+                            text: "容器";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+
+                        SelectField {
+                            width: 114px;
+                            options: ["自动", "统一 mka"];
+                            current-index <=> root.container-index;
+                            enabled: !root.running;
+                        }
+
+                        Text {
+                            width: 48px;
+                            text: "线程数";
+                            font-size: 15.5px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+
+                        NumberField {
+                            width: 92px;
+                            value <=> root.threads;
+                            minimum: 1;
+                            maximum: 16;
+                            step: 1;
+                            enabled: !root.running;
+                        }
+                    }
+                }
+
+                // 四个勾选项保持标准复选框样式。
+                HorizontalLayout {
+                    height: 24px;
+                    spacing: 20px;
+                    padding-left: Theme.label-column + 12px;
+
+                    Checkbox {
+                        label: "递归子目录";
+                        checked <=> root.recursive;
+                        enabled: !root.running;
+                    }
+                    Checkbox {
+                        label: "保持目录结构";
+                        checked <=> root.keep-structure;
+                        enabled: !root.running;
+                    }
+                    Checkbox {
+                        label: "跳过已有外置音轨";
+                        checked <=> root.skip-existing;
+                        enabled: !root.running;
+                    }
+                    Checkbox {
+                        label: "移动到tts";
+                        checked <=> root.move-tts;
+                        enabled: !root.running;
+                    }
+                }
+
+                // 操作 + 进度 + 状态同一行。
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 12px;
+                    padding-left: Theme.label-column + 12px;
+
+                    AppButton {
+                        label: "开始提取";
+                        kind: ButtonKind.primary;
+                        enabled: !root.running && root.source-text != "";
+                        clicked => { root.start(); }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 32px;
+                        background: transparent;
+
+                        Rectangle {
+                            y: (parent.height - 10px) / 2;
+                            width: parent.width;
+                            height: 10px;
+                            border-radius: 5px;
+                            background: Theme.line-soft;
+                            clip: true;
+
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width * root.progress / 100;
+                                height: parent.height;
+                                border-radius: 5px;
+                                background: Theme.accent;
+                            }
+                        }
+                    }
+
+                    Text {
+                        width: 52px;
+                        height: 32px;
+                        text: root.progress-text;
+                        font-size: 14px;
+                        color: Theme.muted;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        width: 250px;
+                        height: 32px;
+                        text: root.status-note;
+                        font-size: 13.5px;
+                        color: Theme.muted;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    height: min(32px, self.preferred-height);
+                    text: "自动容器：AAC/ALAC→m4a、MP3→mp3、FLAC→flac、Opus→opus、Vorbis→ogg、其余 mka；关闭「跳过已有」会覆盖同名音频。勾选「移动到tts」后，视频与 wav 先移入各自目录下的 tts（自动创建），再在 tts 内提取音频；占用或同名忽略，不覆盖。";
+                    font-size: 12.5px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+
+            Rectangle { height: 14px; background: transparent; }
+            Rectangle { width: root.content-width; height: 1px; background: Theme.line-soft; }
+            Rectangle { height: 14px; background: transparent; }
+
+            // ============================================================
+            // 板块二：常用目录（批量提取 + 预约提取）
+            // ============================================================
+            VerticalLayout {
+                width: root.content-width;
+                spacing: 8px;
+
+                // 板块标题与批量操作同一行。
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 8px;
+
+                    Rectangle {
+                        width: 3px;
+                        height: 14px;
+                        y: (parent.height - 14px) / 2;
+                        border-radius: 1.5px;
+                        background: Theme.accent;
+                    }
+
+                    Text {
+                        text: "常用目录";
+                        font-size: 15.5px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.dirs-summary;
+                        font-size: 13.5px;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    AppButton {
+                        label: "管理常用目录…";
+                        kind: ButtonKind.secondary;
+                        enabled: !root.running;
+                        clicked => { root.manage-dirs(); }
+                    }
+
+                    AppButton {
+                        label: "一键提取全部目录";
+                        kind: ButtonKind.primary;
+                        enabled: !root.running && root.dirs.length > 0;
+                        clicked => { root.start-dirs(); }
+                    }
+                }
+
+                // 当前常用目录预览。
+                Text {
+                    height: 20px;
+                    text: root.dirs-preview;
+                    font-size: 13.5px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle { height: 4px; background: transparent; }
+
+                // 预约提取作为常用目录板块内的子项，不再单独成框。
+                HorizontalLayout {
+                    height: 24px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "预约提取";
+                        font-size: 14.5px;
+                        font-weight: 600;
+                        color: Theme.text-2;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                    // 状态标签放右上角，完整显示模式与下次触发时间。
+                    Rectangle {
+                        width: schedule-status-text.preferred-width + 20px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: root.scheduled ? Theme.accent-soft : Theme.chip;
+                        border-width: 1px;
+                        border-color: root.scheduled ? Theme.pill-line : Theme.line-soft;
+
+                        schedule-status-text := Text {
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            text: root.schedule-status;
+                            font-size: 12.5px;
+                            color: root.scheduled ? Theme.accent-ink : Theme.faint;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 12px;
+
+                    Checkbox {
+                        label: "启用预约提取";
+                        checked <=> root.schedule-on;
+                        enabled: !root.running;
+                    }
+
+                    SelectField {
+                        width: 140px;
+                        options: ["单次", "每日循环"];
+                        current-index <=> root.schedule-mode;
+                        enabled: !root.running && root.schedule-on;
+                    }
+
+                    Text {
+                        text: "时间";
+                        font-size: 14.5px;
+                        color: Theme.text-2;
+                        vertical-alignment: center;
+                    }
+
+                    TextField {
+                        width: 100px;
+                        text <=> root.schedule-time;
+                        placeholder: "01:00";
+                        show-start: true;
+                        enabled: !root.running && root.schedule-on;
+                    }
+
+                    AppButton {
+                        label: "应用预约";
+                        kind: ButtonKind.soft;
+                        enabled: !root.running;
+                        clicked => { root.apply-schedule(); }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                }
+
+                Text {
+                    height: min(30px, self.preferred-height);
+                    text: "默认单次 01:00，可切换每日循环；触发时使用上方参数与各目录独立设置；预约仅在本软件运行期间生效。常用目录勾选「移动到tts」后，视频与 wav 先移入各自目录下的 tts 再提取音频，占用或同名自动忽略、不覆盖。";
+                    font-size: 12.5px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+
+            Rectangle { height: 10px; background: transparent; }
+
+            LogPanel {
+                width: root.content-width;
+                vertical-stretch: 1;
+                max-height: root.log-expanded ? 100000px : 48px;
+                lines: root.logs;
+                clear => { root.log-clear(); }
+                copy => { root.log-copy(); }
+                empty-text: "尚无日志。填写目录并设置参数后点击“开始提取”，或使用常用目录/预约提取。";
+                collapsible: true;
+                expanded <=> root.log-expanded;
+            }
+        }
+    }
+}

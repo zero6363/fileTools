@@ -23,6 +23,15 @@ export struct RenameRow {
     new: string,
 }
 
+// ⑩ 音轨提取：常用提取目录行（每个目录独立开关）
+export struct AudioDirRow {
+    path: string,
+    recursive: bool,
+    keep: bool,
+    skip: bool,
+    move-tts: bool,
+}
+
 // ⑨ 视频合并的分组 / 片段行（kind: 0=组，1=片段）
 export struct MergeRow {
     kind: int,

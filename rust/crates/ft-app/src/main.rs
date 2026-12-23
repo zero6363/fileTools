@@ -6194,9 +6194,11 @@ fn apply_tool_defaults(ui: &AppWindow, page: i32) {
                 "ts flv mp4 mkv mov m4v avi wmv webm mpg mpeg m2ts mts f4v 3gp rmvb rm asf vob"
                     .into(),
             );
-            ui.set_tool_number(2);
+            ui.set_tool_number(1);
             ui.set_tool_check1(true);
             ui.set_tool_check2(true);
+            ui.set_tool_check3(true);
+            ui.set_tool_check4(false);
             ui.set_tool_log_expanded(true);
         }
         11 => {
@@ -6854,6 +6856,553 @@ fn save_image_options(options: &ImageOptionsState) -> bool {
         }
     }
     true
+}
+
+// ---------------------------------------------------------------------------
+// ⑩ 音轨提取：常用提取目录管理与预约提取
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct AudioDirEntry {
+    path: String,
+    recursive: bool,
+    keep_structure: bool,
+    skip_existing: bool,
+    /// 先把视频与 wav 移入各自所在目录的 tts/，再提取音频。
+    move_to_tts: bool,
+}
+
+#[derive(Clone, Debug)]
+struct AudioScheduleState {
+    enabled: bool,
+    /// 24 小时制 HH:MM，默认 01:00
+    time: String,
+    /// false = 单次（默认），true = 每日循环
+    daily: bool,
+    /// 下次触发时间（Unix 秒）；未启用时 None
+    next_fire: Option<i64>,
+}
+
+impl Default for AudioScheduleState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            time: "01:00".into(),
+            daily: false,
+            next_fire: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct AudioExtractConfig {
+    dirs: Vec<AudioDirEntry>,
+    schedule: AudioScheduleState,
+}
+
+static AE_CONFIG: OnceLock<Mutex<AudioExtractConfig>> = OnceLock::new();
+
+fn ae_config() -> &'static Mutex<AudioExtractConfig> {
+    AE_CONFIG.get_or_init(|| {
+        let (loaded, expired_once) = load_audio_config();
+        if expired_once {
+            let _ = save_audio_config(&loaded);
+        }
+        Mutex::new(loaded)
+    })
+}
+
+fn parse_hhmm(text: &str) -> Option<(u32, u32)> {
+    let cleaned = text.trim().replace('：', ":");
+    let (hour, minute) = cleaned.split_once(':')?;
+    let hour: u32 = hour.trim().parse().ok()?;
+    let minute: u32 = minute.trim().parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some((hour, minute))
+}
+
+fn normalize_hhmm(hour: u32, minute: u32) -> String {
+    format!("{hour:02}:{minute:02}")
+}
+
+fn local_ts(date: chrono::NaiveDate, hour: u32, minute: u32) -> i64 {
+    use chrono::TimeZone;
+    let naive = date
+        .and_hms_opt(hour, minute, 0)
+        .or_else(|| date.and_hms_opt(1, 0, 0))
+        .unwrap();
+    chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|value| value.timestamp())
+        .unwrap_or_else(|| chrono::Local::now().timestamp())
+}
+
+/// 下一次到达 hour:minute 的时间戳：今天还没到就是今天，否则明天。
+fn next_fire_ts(now: chrono::DateTime<chrono::Local>, hour: u32, minute: u32) -> i64 {
+    let today = now.date_naive();
+    let ts = local_ts(today, hour, minute);
+    if ts > now.timestamp() {
+        ts
+    } else {
+        local_ts(today + chrono::Duration::days(1), hour, minute)
+    }
+}
+
+fn format_local_ts(ts: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|value| value.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
+fn load_audio_config() -> (AudioExtractConfig, bool) {
+    let settings = load_settings_object();
+    let Some(value) = settings.get("audio_extract") else {
+        return (AudioExtractConfig::default(), false);
+    };
+    let mut config = AudioExtractConfig::default();
+    if let Some(dirs) = value.get("dirs").and_then(|item| item.as_array()) {
+        for item in dirs {
+            let Some(path) = item.get("path").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let path = path.trim();
+            if path.is_empty() {
+                continue;
+            }
+            let entry = AudioDirEntry {
+                path: path.to_string(),
+                recursive: item.get("recursive").and_then(|v| v.as_bool()).unwrap_or(true),
+                keep_structure: item
+                    .get("keep_structure")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                skip_existing: item
+                    .get("skip_existing")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                move_to_tts: item
+                    .get("move_to_tts")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            if !config.dirs.iter().any(|existing| {
+                hash_path_key(Path::new(&existing.path)) == hash_path_key(Path::new(&entry.path))
+            }) {
+                config.dirs.push(entry);
+            }
+        }
+    }
+    let mut expired_once = false;
+    if let Some(schedule) = value.get("schedule") {
+        config.schedule.daily = schedule
+            .get("daily")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if let Some((hour, minute)) = schedule
+            .get("time")
+            .and_then(|v| v.as_str())
+            .and_then(parse_hhmm)
+        {
+            config.schedule.time = normalize_hhmm(hour, minute);
+        }
+        let enabled = schedule
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let stored_next = schedule
+            .get("next_fire")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if enabled {
+            let now = chrono::Local::now();
+            let (hour, minute) = parse_hhmm(&config.schedule.time).unwrap_or((1, 0));
+            if config.schedule.daily {
+                config.schedule.enabled = true;
+                config.schedule.next_fire = Some(next_fire_ts(now, hour, minute));
+            } else if stored_next > now.timestamp() {
+                config.schedule.enabled = true;
+                config.schedule.next_fire = Some(stored_next);
+            } else {
+                // 单次预约在应用关闭期间已过期：不静默补跑，自动取消。
+                config.schedule.enabled = false;
+                config.schedule.next_fire = None;
+                expired_once = true;
+            }
+        }
+    }
+    (config, expired_once)
+}
+
+fn save_audio_config(config: &AudioExtractConfig) -> bool {
+    let dirs: Vec<serde_json::Value> = config
+        .dirs
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "path": entry.path,
+                "recursive": entry.recursive,
+                "keep_structure": entry.keep_structure,
+                "skip_existing": entry.skip_existing,
+                "move_to_tts": entry.move_to_tts,
+            })
+        })
+        .collect();
+    let section = serde_json::json!({
+        "dirs": dirs,
+        "schedule": {
+            "enabled": config.schedule.enabled,
+            "time": config.schedule.time,
+            "daily": config.schedule.daily,
+            "next_fire": config.schedule.next_fire.unwrap_or(0),
+        },
+    });
+    let mut root = load_settings_object();
+    root.insert("audio_extract".into(), section);
+    let value = serde_json::Value::Object(root);
+    let Ok(text) = serde_json::to_string_pretty(&value) else {
+        return false;
+    };
+    let path = app_settings_path();
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    std::fs::write(&path, text).is_ok()
+}
+
+fn audio_schedule_status_text(schedule: &AudioScheduleState) -> String {
+    if !schedule.enabled {
+        return "未预约".into();
+    }
+    let mode = if schedule.daily { "每日" } else { "单次" };
+    match schedule.next_fire {
+        Some(ts) => format!(
+            "已预约：{mode} {}（下次 {}）",
+            schedule.time,
+            format_local_ts(ts)
+        ),
+        None => format!("已预约：{mode} {}", schedule.time),
+    }
+}
+
+fn refresh_ae_schedule_ui(ui: &AppWindow, schedule: &AudioScheduleState) {
+    ui.set_ae_schedule_on(schedule.enabled);
+    ui.set_ae_schedule_time(schedule.time.clone().into());
+    ui.set_ae_schedule_mode(if schedule.daily { 1 } else { 0 });
+    ui.set_ae_schedule_status(audio_schedule_status_text(schedule).into());
+}
+
+fn refresh_ae_dirs(ui: &AppWindow, dirs: &[AudioDirEntry]) {
+    let rows: Vec<AudioDirRow> = dirs
+        .iter()
+        .map(|entry| AudioDirRow {
+            path: entry.path.clone().into(),
+            recursive: entry.recursive,
+            keep: entry.keep_structure,
+            skip: entry.skip_existing,
+            move_tts: entry.move_to_tts,
+        })
+        .collect();
+    ui.set_ae_dirs(ModelRc::new(VecModel::from(rows)));
+    let tts_count = dirs.iter().filter(|entry| entry.move_to_tts).count();
+    ui.set_ae_dirs_summary(if tts_count > 0 {
+        format!("共 {} 个常用目录（{} 个移动到tts）", dirs.len(), tts_count).into()
+    } else {
+        format!("共 {} 个常用目录", dirs.len()).into()
+    });
+    let label = |entry: &AudioDirEntry| {
+        if entry.move_to_tts {
+            format!("{} [tts]", entry.path)
+        } else {
+            entry.path.clone()
+        }
+    };
+    let preview = if dirs.is_empty() {
+        "暂无常用目录，点击「管理常用目录…」添加。".to_string()
+    } else if dirs.len() <= 2 {
+        dirs.iter().map(label).collect::<Vec<_>>().join(" · ")
+    } else {
+        format!("{} · {} 等 {} 个", label(&dirs[0]), label(&dirs[1]), dirs.len())
+    };
+    ui.set_ae_dirs_preview(preview.into());
+}
+
+fn refresh_ae_ui(ui: &AppWindow) {
+    let config = ae_config().lock().unwrap().clone();
+    refresh_ae_dirs(ui, &config.dirs);
+    refresh_ae_schedule_ui(ui, &config.schedule);
+}
+
+/// 把一个目录加入常用提取列表：新目录默认继承当前页面的递归 / 保持目录 / 跳过已有勾选。
+fn add_audio_dir_entry(ui: &AppWindow, raw: &str) {
+    if ui.get_tool_running() {
+        return;
+    }
+    let Some(path) = raw_path(raw) else {
+        ui.set_tool_status("请先填写或选择要添加的目录路径。".into());
+        ui.set_ae_dirs_message("请先填写或选择要添加的目录路径。".into());
+        ui.set_ae_dirs_message_kind(2);
+        return;
+    };
+    let stored = path.to_string_lossy().to_string();
+    let exists = path.is_dir();
+    let mut added = false;
+    let total;
+    let mut duplicated = false;
+    {
+        let mut config = ae_config().lock().unwrap();
+        let key = hash_path_key(&path);
+        if config
+            .dirs
+            .iter()
+            .any(|entry| hash_path_key(Path::new(&entry.path)) == key)
+        {
+            duplicated = true;
+            total = config.dirs.len();
+        } else {
+            config.dirs.push(AudioDirEntry {
+                path: stored.clone(),
+                recursive: ui.get_tool_check1(),
+                keep_structure: ui.get_tool_check2(),
+                skip_existing: ui.get_tool_check3(),
+                move_to_tts: ui.get_tool_check4(),
+            });
+            total = config.dirs.len();
+            let _ = save_audio_config(&config);
+            added = true;
+        }
+    }
+    if duplicated {
+        ui.set_tool_status(format!("该目录已在常用列表中：{stored}").into());
+        ui.set_ae_dirs_message(format!("该目录已在常用列表中：{stored}").into());
+        ui.set_ae_dirs_message_kind(2);
+        return;
+    }
+    if added {
+        let snapshot = ae_config().lock().unwrap().dirs.clone();
+        refresh_ae_dirs(ui, &snapshot);
+        ui.set_ae_dir_input("".into());
+        if exists {
+            ui.set_tool_status(format!("已添加常用提取目录：{stored}，共 {total} 个。").into());
+            ui.set_ae_dirs_message(format!("已添加：{stored}").into());
+            ui.set_ae_dirs_message_kind(1);
+        } else {
+            ui.set_tool_status(format!("已添加常用提取目录（当前路径不存在，提取时会自动跳过），共 {total} 个。").into());
+            ui.set_ae_dirs_message(format!("已添加，但当前路径不存在，提取时会自动跳过：{stored}").into());
+            ui.set_ae_dirs_message_kind(2);
+        }
+    }
+}
+
+/// 把页面的全局选项 + 常用目录快照交给后台批量提取（一键提取 / 预约提取共用）。
+fn start_audio_batch(
+    weak: &slint::Weak<AppWindow>,
+    entries: Vec<AudioDirEntry>,
+    trigger_label: &str,
+    notify: bool,
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    if ui.get_tool_running() {
+        return;
+    }
+    if entries.is_empty() {
+        let message = "常用提取目录为空，请先添加目录。";
+        ui.set_tool_status(message.into());
+        push_tool_log(weak, format!("⚠ {message}"), 2);
+        if notify {
+            show_error(message);
+        }
+        return;
+    }
+    let raw_output = ui.get_tool_output().to_string();
+    let output = raw_path(&raw_output);
+    let has_dest = output.is_some();
+    let dest = output.unwrap_or_default();
+    let container = if ui.get_tool_select() == 1 { "mka" } else { "auto" };
+    let threads = ui.get_tool_number().clamp(1, 16) as usize;
+    let exts = ui.get_tool_text().to_string();
+    let tasks: Vec<audio_extract::BatchTask> = entries
+        .iter()
+        .map(|entry| audio_extract::BatchTask {
+            source: PathBuf::from(entry.path.clone()),
+            recursive: entry.recursive,
+            keep_structure: entry.keep_structure,
+            skip_existing: entry.skip_existing,
+            move_to_tts: entry.move_to_tts,
+        })
+        .collect();
+    let task_count = tasks.len();
+    let output_note = if has_dest {
+        raw_output.trim().to_string()
+    } else {
+        "各视频所在目录".to_string()
+    };
+    let batch = audio_extract::BatchOptions {
+        dest,
+        exts,
+        container: container.to_string(),
+        per_video_dir: !has_dest,
+        threads,
+        tasks,
+    };
+
+    ui.set_tool_logs(ModelRc::new(VecModel::from(Vec::<LogLine>::new())));
+    ui.set_tool_running(true);
+    ui.set_tool_status(format!("{trigger_label}：正在提取 {task_count} 个常用目录…").into());
+    ui.set_tool_progress(0);
+    ui.set_tool_progress_text("0%".into());
+    push_tool_log(
+        weak,
+        format!(
+            "开始{trigger_label}：{task_count} 个常用目录，线程 {threads}，容器 {container}，输出：{output_note}"
+        ),
+        0,
+    );
+    let progress_worker = weak.clone();
+    tools::set_progress_hook(Some(Box::new(move |done, total| {
+        let percent = if total == 0 {
+            0
+        } else {
+            ((done as f64 / total as f64) * 100.0).round() as i32
+        };
+        let text = format!("{done}/{total}（{percent}%）");
+        let worker = progress_worker.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = worker.upgrade() {
+                ui.set_tool_progress(percent.clamp(0, 100));
+                ui.set_tool_progress_text(text.into());
+            }
+        });
+    })));
+
+    let worker = weak.clone();
+    let label = trigger_label.to_string();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let logger = worker.clone();
+        let mut log = move |message: String, level: u8| push_tool_log(&logger, message, level as i32);
+        let report = |done: usize, total: usize| tools::report_progress(done, total);
+        let result = audio_extract::run_batch(batch, &mut log, &report);
+        tools::set_progress_hook(None);
+        let succeeded = result.is_ok();
+        let status = match result {
+            Ok(batch_summary) => {
+                let mut text = format!(
+                    "{}完成（{} 个有效目录）：提取 {} 个，跳过 {} 个，无音轨 {} 个，失败 {} 个",
+                    label,
+                    batch_summary.ran_dirs,
+                    batch_summary.summary.ok,
+                    batch_summary.summary.skip,
+                    batch_summary.summary.noaudio,
+                    batch_summary.summary.fail
+                );
+                if batch_summary.summary.moved > 0 || batch_summary.summary.move_ignored > 0 {
+                    text.push_str(&format!(
+                        "；移动到tts {} 个，占用/同名忽略 {} 个",
+                        batch_summary.summary.moved, batch_summary.summary.move_ignored
+                    ));
+                }
+                if batch_summary.skipped_dirs > 0 {
+                    text.push_str(&format!(
+                        "；自动跳过不存在路径 {} 个",
+                        batch_summary.skipped_dirs
+                    ));
+                }
+                text
+            }
+            Err(message) => {
+                push_tool_log(&worker, format!("处理失败：{message}"), 2);
+                format!("{label}失败：{message}")
+            }
+        };
+        push_tool_log(
+            &worker,
+            format!(
+                "处理结束：耗时 {:.2} 秒；结果：{status}",
+                started.elapsed().as_secs_f64()
+            ),
+            if succeeded { 0 } else { 2 },
+        );
+        let worker = worker.clone();
+        let label_succeeded = succeeded;
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = worker.upgrade() else {
+                return;
+            };
+            ui.set_tool_status(status.clone().into());
+            ui.set_tool_running(false);
+            if label_succeeded {
+                ui.set_tool_progress(100);
+                ui.set_tool_progress_text("完成".into());
+                if notify {
+                    show_info("完成", &format!("{status}\n详情见日志。"));
+                }
+            } else if notify {
+                show_error(&status);
+            }
+        });
+    });
+}
+
+/// 预约提取定时检查（由主线程 Timer 每 15 秒调用）。
+fn audio_schedule_tick(weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let now = chrono::Local::now().timestamp();
+    let due = {
+        let config = ae_config().lock().unwrap();
+        let schedule = &config.schedule;
+        if schedule.enabled && schedule.next_fire.is_some_and(|ts| now >= ts) {
+            Some((schedule.daily, schedule.time.clone()))
+        } else {
+            None
+        }
+    };
+    let Some((daily, time)) = due else {
+        return;
+    };
+    // 其它任务占着全局运行位：保持原 next_fire，下一个 tick 再试。
+    if ui.get_tool_running() {
+        return;
+    }
+    let (hour, minute) = parse_hhmm(&time).unwrap_or((1, 0));
+    let schedule_snapshot = {
+        let mut config = ae_config().lock().unwrap();
+        if daily {
+            config.schedule.next_fire = Some(next_fire_ts(chrono::Local::now(), hour, minute));
+        } else {
+            config.schedule.enabled = false;
+            config.schedule.next_fire = None;
+        }
+        let snapshot = config.schedule.clone();
+        let _ = save_audio_config(&config);
+        snapshot
+    };
+    refresh_ae_schedule_ui(&ui, &schedule_snapshot);
+    let mode = if daily { "每日" } else { "单次" };
+    push_tool_log(weak, format!("⏰ 预约提取触发（{mode} {time}）"), 0);
+    let entries = ae_config().lock().unwrap().dirs.clone();
+    if entries.is_empty() {
+        push_tool_log(weak, "⚠ 常用提取目录为空，本次预约已跳过。", 2);
+        ui.set_tool_status("预约提取已跳过：常用提取目录为空。".into());
+        return;
+    }
+    start_audio_batch(
+        weak,
+        entries,
+        &format!("预约提取（{mode} {time}）"),
+        false,
+    );
 }
 
 fn image_options() -> &'static Mutex<ImageOptionsState> {
@@ -13704,6 +14253,204 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    // ===== ⑩ 音轨提取：常用提取目录管理与预约 =====
+
+    ui.on_ae_open_dirs({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if ui.get_tool_running() {
+                return;
+            }
+            let snapshot = ae_config().lock().unwrap().dirs.clone();
+            refresh_ae_dirs(&ui, &snapshot);
+            ui.set_ae_dirs_message("".into());
+            ui.set_ae_dirs_message_kind(0);
+            ui.set_ae_dirs_open(true);
+        }
+    });
+
+    ui.on_ae_close_dirs({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            ui.set_ae_dirs_open(false);
+            ui.set_ae_dirs_message("".into());
+            ui.set_ae_dirs_message_kind(0);
+            ui.set_ae_dir_input("".into());
+        }
+    });
+
+    ui.on_ae_add_dir({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let raw = ui.get_ae_dir_input().to_string();
+            add_audio_dir_entry(&ui, &raw);
+        }
+    });
+
+    ui.on_ae_browse_dir({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if ui.get_tool_running() {
+                return;
+            }
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("选择要加入常用列表的目录")
+                .pick_folder()
+            {
+                add_audio_dir_entry(&ui, &path.to_string_lossy());
+            }
+        }
+    });
+
+    ui.on_ae_remove_dir({
+        let weak = weak.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if ui.get_tool_running() {
+                return;
+            }
+            let mut removed: Option<String> = None;
+            let snapshot;
+            {
+                let mut config = ae_config().lock().unwrap();
+                let idx = index.max(0) as usize;
+                if idx < config.dirs.len() {
+                    removed = Some(config.dirs.remove(idx).path);
+                    let _ = save_audio_config(&config);
+                }
+                snapshot = config.dirs.clone();
+            }
+            refresh_ae_dirs(&ui, &snapshot);
+            if let Some(path) = removed {
+                ui.set_tool_status(format!("已移除常用提取目录：{path}").into());
+                ui.set_ae_dirs_message(format!("已移除：{path}").into());
+                ui.set_ae_dirs_message_kind(0);
+            }
+        }
+    });
+
+    ui.on_ae_dir_flag({
+        let weak = weak.clone();
+        move |index, which, value| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if ui.get_tool_running() {
+                // 运行期间不允许改：恢复显示，避免勾选框状态与配置不一致。
+                let snapshot = ae_config().lock().unwrap().dirs.clone();
+                refresh_ae_dirs(&ui, &snapshot);
+                return;
+            }
+            let snapshot;
+            {
+                let mut config = ae_config().lock().unwrap();
+                let idx = index.max(0) as usize;
+                if let Some(entry) = config.dirs.get_mut(idx) {
+                    match which {
+                        0 => entry.recursive = value,
+                        1 => entry.keep_structure = value,
+                        2 => entry.skip_existing = value,
+                        3 => entry.move_to_tts = value,
+                        _ => {}
+                    }
+                    let _ = save_audio_config(&config);
+                }
+                snapshot = config.dirs.clone();
+            }
+            refresh_ae_dirs(&ui, &snapshot);
+            ui.set_ae_dirs_message("".into());
+            ui.set_ae_dirs_message_kind(0);
+        }
+    });
+
+    ui.on_ae_start_dirs({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if ui.get_tool_running() {
+                return;
+            }
+            let entries = ae_config().lock().unwrap().dirs.clone();
+            start_audio_batch(&weak, entries, "一键提取", true);
+        }
+    });
+
+    ui.on_ae_apply_schedule({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if ui.get_tool_running() {
+                return;
+            }
+            let enabled = ui.get_ae_schedule_on();
+            let daily = ui.get_ae_schedule_mode() == 1;
+            let raw_time = ui.get_ae_schedule_time().to_string();
+            if enabled {
+                let Some((hour, minute)) = parse_hhmm(&raw_time) else {
+                    ui.set_tool_status(
+                        "预约时间格式不对，请填写 HH:MM（例如 01:00）。".into(),
+                    );
+                    let snapshot = ae_config().lock().unwrap().schedule.clone();
+                    refresh_ae_schedule_ui(&ui, &snapshot);
+                    return;
+                };
+                let time = normalize_hhmm(hour, minute);
+                let next = next_fire_ts(chrono::Local::now(), hour, minute);
+                let schedule = AudioScheduleState {
+                    enabled: true,
+                    time,
+                    daily,
+                    next_fire: Some(next),
+                };
+                {
+                    let mut config = ae_config().lock().unwrap();
+                    config.schedule = schedule.clone();
+                    let _ = save_audio_config(&config);
+                }
+                refresh_ae_schedule_ui(&ui, &schedule);
+                let status = audio_schedule_status_text(&schedule);
+                ui.set_tool_status(format!("预约已生效：{status}").into());
+                push_tool_log(&weak, format!("预约提取已设置：{status}"), 0);
+            } else {
+                let time = parse_hhmm(&raw_time)
+                    .map(|(hour, minute)| normalize_hhmm(hour, minute))
+                    .unwrap_or_else(|| "01:00".into());
+                let schedule = AudioScheduleState {
+                    enabled: false,
+                    time,
+                    daily,
+                    next_fire: None,
+                };
+                {
+                    let mut config = ae_config().lock().unwrap();
+                    config.schedule = schedule.clone();
+                    let _ = save_audio_config(&config);
+                }
+                refresh_ae_schedule_ui(&ui, &schedule);
+                ui.set_tool_status("已取消预约提取。".into());
+                push_tool_log(&weak, "已取消预约提取。", 0);
+            }
+        }
+    });
+
     ui.on_tool_start({
         let weak = weak.clone();
         move || start_tool(&weak)
@@ -16618,6 +17365,19 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
         }
+    }
+
+    refresh_ae_ui(&ui);
+    let audio_schedule_timer = slint::Timer::default();
+    {
+        let weak = ui.as_weak();
+        audio_schedule_timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_secs(15),
+            move || {
+                audio_schedule_tick(&weak);
+            },
+        );
     }
 
     ui.run()?;
