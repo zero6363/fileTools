@@ -12899,9 +12899,21 @@ fn set_change_root_options(ui: &AppWindow, roots: &[String]) {
     ui.set_change_root_options(ModelRc::new(VecModel::from(options)));
 }
 
+fn write_change_roots_file(path: &Path, roots: &[String]) -> Result<(), String> {
+    // 首次运行或配置目录被清理时，%APPDATA%\FileToolbox-Rust 可能还不存在；
+    // 直接写文件会报 os error 3（系统找不到指定的路径），这里先确保父目录存在。
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("保存搜索范围失败：创建配置目录失败：{error}"))?;
+        }
+    }
+    fs::write(path, roots.join("\n"))
+        .map_err(|error| format!("保存搜索范围失败：{error}"))
+}
+
 fn save_change_roots(ui: &AppWindow, roots: &[String]) -> Result<(), String> {
-    fs::write(change_roots_path(), roots.join("\n"))
-        .map_err(|error| format!("保存搜索范围失败：{error}"))?;
+    write_change_roots_file(&change_roots_path(), roots)?;
     set_change_root_options(ui, roots);
     Ok(())
 }
@@ -17391,8 +17403,8 @@ mod tests {
         format_thousands, hash_dup_selection_after, hash_dup_summary, hash_mirror_file_row,
         hash_plain_path, hash_relative_time_at, hash_repair_stored_path, hash_row_matches,
         hash_sort_optional, hash_write_counts, image_options_from_value, image_options_json,
-        sort_pages_by_catalog, wrap_dialog_message, DupViewFile, DupViewGroup,
-        HashDupEntry, ImageOptionsState, NavEntry, HASH_DUP_MAX_ROWS,
+        sort_pages_by_catalog, wrap_dialog_message, write_change_roots_file, DupViewFile,
+        DupViewGroup, HashDupEntry, ImageOptionsState, NavEntry, HASH_DUP_MAX_ROWS,
     };
     use crate::hashscan::{DiffKind, DiffRow, MirrorKind, MirrorRow};
     use std::collections::HashSet;
@@ -17409,6 +17421,22 @@ mod tests {
         let mut pages = vec![22, 20, 1];
         sort_pages_by_catalog(&mut pages, &catalog);
         assert_eq!(pages, vec![1, 20, 22]);
+    }
+
+    #[test]
+    fn saving_change_roots_creates_missing_config_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "ft_change_roots_missing_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join("FileToolbox-Rust").join("change_roots.txt");
+        let roots = vec!["D:\\素材".to_string(), "E:\\归档".to_string()];
+
+        write_change_roots_file(&path, &roots).expect("父目录不存在时应自动创建并保存");
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), roots.join("\n"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
