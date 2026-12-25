@@ -22,6 +22,7 @@ export component NameEditPage inherits Rectangle {
     in-out property <bool> from-end: false;
     in-out property <string> add-text: "";
     in-out property <int> add-pos: 1;
+    in-out property <bool> add-from-end: false;
     in-out property <string> find-text: "";
     in-out property <string> repl-text: "";
     in-out property <bool> include-ext: false;
@@ -54,7 +55,7 @@ export component NameEditPage inherits Rectangle {
     property <string> mode-hint: root.mode-index == 0
         ? "序号重命名：可全部改为序号，或把序号加到原名前面"
         : root.mode-index == 1
-        ? "文字从第 N 位开始插入（1 = 最前面，超出长度则追加到末尾）；后缀位置不变"
+        ? "添加文字：从前第 1 位 = 最前面，从后第 1 位 = 末尾；超出长度时放到另一端，后缀位置不变"
         : root.mode-index == 2
         ? "替换主文件名中的文字，后缀不变；「替换为」留空即删除该文字"
         : "位数从 1 开始；默认只删主文件名、不动后缀；删后为空自动跳过";
@@ -340,7 +341,7 @@ export component NameEditPage inherits Rectangle {
                         }
 
                         TextField {
-                            width: 260px;
+                            width: 220px;
                             text <=> root.add-text;
                             placeholder: "要添加的文字";
                         }
@@ -358,6 +359,15 @@ export component NameEditPage inherits Rectangle {
                             value <=> root.add-pos;
                             minimum: 1;
                             maximum: 999;
+                        }
+
+                        Segmented {
+                            width: 132px;
+                            options: ["从前", "从后"];
+                            current-index: root.add-from-end ? 1 : 0;
+                            changed(index) => {
+                                root.add-from-end = index == 1;
+                            }
                         }
                     }
 

@@ -8857,7 +8857,11 @@ fn edit_job(
             ui.get_edit_start().max(1) as i64
         },
         count: ui.get_edit_count().max(0) as usize,
-        from_end: ui.get_edit_from_end(),
+        from_end: if trim_mode == TrimMode::Add {
+            ui.get_edit_add_from_end()
+        } else {
+            ui.get_edit_from_end()
+        },
         include_ext: ui.get_edit_include_ext(),
         add_at_end: false,
         text,
@@ -9424,13 +9428,24 @@ fn preview_items(weak: &slint::Weak<AppWindow>) {
     let preview_note = if seq_mode_ui {
         format!("序号模式={seq_mode:?}，宽度={width}，起始={start}")
     } else {
+        let add_pos_note = if trim_mode == TrimMode::Add {
+            format!(
+                "{}第{}位",
+                if options.from_end { "从后" } else { "从前" },
+                options.start
+            )
+        } else if options.add_at_end {
+            "名称后".to_string()
+        } else {
+            "名称前".to_string()
+        };
         format!(
             "处理模式={trim_mode:?}，起始位置={}，数量={}，从末尾={}，含后缀={}，添加位置={}，文字={:?}，替换为={:?}",
             options.start,
             options.count,
             if options.from_end { "是" } else { "否" },
             if options.include_ext { "是" } else { "否" },
-            if options.add_at_end { "名称后" } else { "名称前" },
+            add_pos_note,
             options.text,
             options.replacement
         )

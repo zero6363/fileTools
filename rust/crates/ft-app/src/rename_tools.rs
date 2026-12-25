@@ -25,7 +25,7 @@ pub enum TrimMode {
 
 #[derive(Debug, Clone, Default)]
 pub struct TrimOptions {
-    /// 起始位置（1 起；`from_end` 时表示从末尾数第几位）
+    /// 起始位置（1 起；删除或添加文字且 `from_end` 时表示从末尾数第几位）
     pub start: i64,
     /// 删除个数
     pub count: usize,
@@ -267,6 +267,17 @@ pub fn insert_at(name: &str, pos: i64, text: &str) -> String {
     result
 }
 
+/// 从末尾数第 `pos` 位插入文字（1 = 末尾追加；超出长度则插到最前面）。
+pub fn insert_at_from_end(name: &str, pos: i64, text: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let offset = (pos.max(1) as usize).saturating_sub(1);
+    let index = chars.len().saturating_sub(offset);
+    let mut result: String = chars[..index].iter().collect();
+    result.push_str(text);
+    result.extend(chars[index..].iter());
+    result
+}
+
 /// 对给定项目列表生成删除 / 添加 / 替换计划（⑦）。
 pub fn plan_trim_items(items: &[PathBuf], mode: TrimMode, options: &TrimOptions) -> Plan {
     let mut plan = Plan::default();
@@ -284,6 +295,8 @@ pub fn plan_trim_items(items: &[PathBuf], mode: TrimMode, options: &TrimOptions)
             TrimMode::Add => {
                 if options.add_at_end {
                     format!("{base}{}", options.text)
+                } else if options.from_end {
+                    insert_at_from_end(base, options.start, &options.text)
                 } else {
                     insert_at(base, options.start, &options.text)
                 }
@@ -388,6 +401,16 @@ mod tests {
     }
 
     #[test]
+    fn insert_text_from_end_starts_at_tail() {
+        assert_eq!(insert_at_from_end("abcdef", 1, "X"), "abcdefX");
+        assert_eq!(insert_at_from_end("abcdef", 2, "X"), "abcdeXf");
+        assert_eq!(insert_at_from_end("abcdef", 6, "X"), "aXbcdef");
+        assert_eq!(insert_at_from_end("abcdef", 7, "X"), "Xabcdef");
+        assert_eq!(insert_at_from_end("abcdef", 99, "X"), "Xabcdef");
+        assert_eq!(insert_at_from_end("中文名", 2, "X"), "中文X名");
+    }
+
+    #[test]
     fn add_plan_inserts_at_requested_position() {
         let dir = temp_dir("add_pos");
         std::fs::write(dir.join("abcd.txt"), b"x").unwrap();
@@ -402,6 +425,38 @@ mod tests {
         assert_eq!(
             plan.changes[0].new.file_name().unwrap().to_string_lossy(),
             "aXbcd.txt"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn add_plan_inserts_from_end_and_keeps_ext() {
+        let dir = temp_dir("add_from_end");
+        std::fs::write(dir.join("abcd.txt"), b"x").unwrap();
+        let items = vec![dir.join("abcd.txt")];
+        let options = TrimOptions {
+            start: 2,
+            from_end: true,
+            text: "X".into(),
+            ..TrimOptions::default()
+        };
+        let plan = plan_trim_items(&items, TrimMode::Add, &options);
+        assert_eq!(
+            plan.changes[0].new.file_name().unwrap().to_string_lossy(),
+            "abcXd.txt"
+        );
+
+        let options_at_tail = TrimOptions {
+            start: 1,
+            from_end: true,
+            include_ext: true,
+            text: "_end".into(),
+            ..TrimOptions::default()
+        };
+        let plan = plan_trim_items(&items, TrimMode::Add, &options_at_tail);
+        assert_eq!(
+            plan.changes[0].new.file_name().unwrap().to_string_lossy(),
+            "abcd.txt_end"
         );
         let _ = fs::remove_dir_all(dir);
     }
