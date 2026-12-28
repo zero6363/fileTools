@@ -6904,8 +6904,10 @@ static AE_CONFIG: OnceLock<Mutex<AudioExtractConfig>> = OnceLock::new();
 
 fn ae_config() -> &'static Mutex<AudioExtractConfig> {
     AE_CONFIG.get_or_init(|| {
-        let (loaded, expired_once) = load_audio_config();
-        if expired_once {
+        let (loaded, had_legacy_schedule) = load_audio_config();
+        if had_legacy_schedule {
+            // 预约只对当前进程有效：启动时忽略并清理旧版本落盘的预约字段，
+            // 避免其他实例或旧版本读取后误触发定时任务。
             let _ = save_audio_config(&loaded);
         }
         Mutex::new(loaded)
@@ -6960,8 +6962,9 @@ fn format_local_ts(ts: i64) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn load_audio_config() -> (AudioExtractConfig, bool) {
-    let settings = load_settings_object();
+fn audio_config_from_settings(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> (AudioExtractConfig, bool) {
     let Some(value) = settings.get("audio_extract") else {
         return (AudioExtractConfig::default(), false);
     };
@@ -6998,48 +7001,16 @@ fn load_audio_config() -> (AudioExtractConfig, bool) {
             }
         }
     }
-    let mut expired_once = false;
-    if let Some(schedule) = value.get("schedule") {
-        config.schedule.daily = schedule
-            .get("daily")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if let Some((hour, minute)) = schedule
-            .get("time")
-            .and_then(|v| v.as_str())
-            .and_then(parse_hhmm)
-        {
-            config.schedule.time = normalize_hhmm(hour, minute);
-        }
-        let enabled = schedule
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let stored_next = schedule
-            .get("next_fire")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if enabled {
-            let now = chrono::Local::now();
-            let (hour, minute) = parse_hhmm(&config.schedule.time).unwrap_or((1, 0));
-            if config.schedule.daily {
-                config.schedule.enabled = true;
-                config.schedule.next_fire = Some(next_fire_ts(now, hour, minute));
-            } else if stored_next > now.timestamp() {
-                config.schedule.enabled = true;
-                config.schedule.next_fire = Some(stored_next);
-            } else {
-                // 单次预约在应用关闭期间已过期：不静默补跑，自动取消。
-                config.schedule.enabled = false;
-                config.schedule.next_fire = None;
-                expired_once = true;
-            }
-        }
-    }
-    (config, expired_once)
+    // 预约状态只保存在当前进程内存，不从配置恢复；schedule 仅用于清理旧版本遗留字段。
+    let had_legacy_schedule = value.get("schedule").is_some();
+    (config, had_legacy_schedule)
 }
 
-fn save_audio_config(config: &AudioExtractConfig) -> bool {
+fn load_audio_config() -> (AudioExtractConfig, bool) {
+    audio_config_from_settings(&load_settings_object())
+}
+
+fn audio_config_section(config: &AudioExtractConfig) -> serde_json::Value {
     let dirs: Vec<serde_json::Value> = config
         .dirs
         .iter()
@@ -7053,15 +7024,12 @@ fn save_audio_config(config: &AudioExtractConfig) -> bool {
             })
         })
         .collect();
-    let section = serde_json::json!({
-        "dirs": dirs,
-        "schedule": {
-            "enabled": config.schedule.enabled,
-            "time": config.schedule.time,
-            "daily": config.schedule.daily,
-            "next_fire": config.schedule.next_fire.unwrap_or(0),
-        },
-    });
+    // 只持久化常用目录，不保存预约状态：关闭程序后预约随之失效。
+    serde_json::json!({ "dirs": dirs })
+}
+
+fn save_audio_config(config: &AudioExtractConfig) -> bool {
+    let section = audio_config_section(config);
     let mut root = load_settings_object();
     root.insert("audio_extract".into(), section);
     let value = serde_json::Value::Object(root);
@@ -7084,11 +7052,11 @@ fn audio_schedule_status_text(schedule: &AudioScheduleState) -> String {
     let mode = if schedule.daily { "每日" } else { "单次" };
     match schedule.next_fire {
         Some(ts) => format!(
-            "已预约：{mode} {}（下次 {}）",
+            "已预约：{mode} {}（下次 {}，仅当前窗口）",
             schedule.time,
             format_local_ts(ts)
         ),
-        None => format!("已预约：{mode} {}", schedule.time),
+        None => format!("已预约：{mode} {}（仅当前窗口）", schedule.time),
     }
 }
 
@@ -7385,7 +7353,7 @@ fn audio_schedule_tick(weak: &slint::Weak<AppWindow>) {
             config.schedule.next_fire = None;
         }
         let snapshot = config.schedule.clone();
-        let _ = save_audio_config(&config);
+        // 预约状态只存在于当前进程内存，不写回配置；关闭本程序后自然失效。
         snapshot
     };
     refresh_ae_schedule_ui(&ui, &schedule_snapshot);
@@ -14450,12 +14418,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 {
                     let mut config = ae_config().lock().unwrap();
                     config.schedule = schedule.clone();
-                    let _ = save_audio_config(&config);
                 }
                 refresh_ae_schedule_ui(&ui, &schedule);
                 let status = audio_schedule_status_text(&schedule);
-                ui.set_tool_status(format!("预约已生效：{status}").into());
-                push_tool_log(&weak, format!("预约提取已设置：{status}"), 0);
+                ui.set_tool_status(format!("预约已生效（仅当前窗口）：{status}").into());
+                push_tool_log(&weak, format!("预约提取已设置（仅当前窗口有效）：{status}"), 0);
             } else {
                 let time = parse_hhmm(&raw_time)
                     .map(|(hour, minute)| normalize_hhmm(hour, minute))
@@ -14469,7 +14436,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 {
                     let mut config = ae_config().lock().unwrap();
                     config.schedule = schedule.clone();
-                    let _ = save_audio_config(&config);
                 }
                 refresh_ae_schedule_ui(&ui, &schedule);
                 ui.set_tool_status("已取消预约提取。".into());
@@ -17414,12 +17380,13 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::{
+        audio_config_from_settings, audio_config_section, audio_schedule_status_text,
         build_hash_dup_view, build_mirror_tree, filter_item_paths, flatten_mirror_tree,
         format_thousands, hash_dup_selection_after, hash_dup_summary, hash_mirror_file_row,
         hash_plain_path, hash_relative_time_at, hash_repair_stored_path, hash_row_matches,
         hash_sort_optional, hash_write_counts, image_options_from_value, image_options_json,
-        sort_pages_by_catalog, wrap_dialog_message, write_change_roots_file, DupViewFile,
-        DupViewGroup, HashDupEntry, ImageOptionsState, NavEntry, HASH_DUP_MAX_ROWS,
+        sort_pages_by_catalog, wrap_dialog_message, write_change_roots_file, AudioScheduleState,
+        DupViewFile, DupViewGroup, HashDupEntry, ImageOptionsState, NavEntry, HASH_DUP_MAX_ROWS,
     };
     use crate::hashscan::{DiffKind, DiffRow, MirrorKind, MirrorRow};
     use std::collections::HashSet;
@@ -17452,6 +17419,57 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), roots.join("\n"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audio_config_never_restores_or_persists_schedule() {
+        let settings = serde_json::json!({
+            "audio_extract": {
+                "dirs": [
+                    {
+                        "path": "D:\\素材",
+                        "recursive": false,
+                        "keep_structure": true,
+                        "skip_existing": false,
+                        "move_to_tts": true
+                    }
+                ],
+                "schedule": {
+                    "enabled": true,
+                    "time": "02:30",
+                    "daily": true,
+                    "next_fire": 4102444800i64
+                }
+            },
+            "compress": { "quality": 80 }
+        });
+        let map = settings.as_object().unwrap();
+        let (config, had_legacy) = audio_config_from_settings(map);
+        assert!(had_legacy);
+        assert_eq!(config.dirs.len(), 1);
+        assert_eq!(config.dirs[0].path, "D:\\素材");
+        assert!(!config.dirs[0].skip_existing);
+        assert!(config.dirs[0].move_to_tts);
+        assert!(!config.schedule.enabled);
+        assert_eq!(config.schedule.time, "01:00");
+        assert!(!config.schedule.daily);
+        assert_eq!(config.schedule.next_fire, None);
+
+        let section = audio_config_section(&config);
+        assert!(section.get("schedule").is_none());
+        assert_eq!(section["dirs"].as_array().unwrap().len(), 1);
+
+        let status = audio_schedule_status_text(&AudioScheduleState {
+            enabled: true,
+            time: "02:30".into(),
+            daily: true,
+            next_fire: Some(4102444800),
+        });
+        assert!(status.contains("仅当前窗口"));
+
+        let plain = serde_json::json!({ "audio_extract": { "dirs": [] } });
+        let (_, had_legacy) = audio_config_from_settings(plain.as_object().unwrap());
+        assert!(!had_legacy);
     }
 
     #[test]

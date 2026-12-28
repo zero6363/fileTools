@@ -461,8 +461,8 @@ export component AudioExtractPage inherits Rectangle {
                 }
 
                 Text {
-                    height: min(30px, self.preferred-height);
-                    text: "默认单次 01:00，可切换每日循环；触发时使用上方参数与各目录独立设置；预约仅在本软件运行期间生效。常用目录勾选「移动到tts」后，视频与 wav 先移入各自目录下的 tts 再提取音频，占用或同名自动忽略、不覆盖。";
+                    height: min(44px, self.preferred-height);
+                    text: "默认单次 01:00，可切换每日循环；触发时使用上方参数与各目录独立设置。预约仅对当前打开的窗口有效，关闭本程序后自动失效，其他窗口不会接手。常用目录勾选「移动到tts」后，视频与 wav 先移入各自目录下的 tts 再提取音频，占用或同名自动忽略、不覆盖。";
                     font-size: 12.5px;
                     color: Theme.muted;
                     vertical-alignment: center;
