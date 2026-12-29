@@ -74,6 +74,13 @@ fn dedup_sorted(mut items: Vec<PathBuf>) -> Vec<PathBuf> {
     items
 }
 
+/// 合并已有列表与新增展开结果，整体自然排序并去重（增量添加用）。
+pub fn merge_sorted(existing: Vec<PathBuf>, added: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut merged = existing;
+    merged.extend(added);
+    dedup_sorted(merged)
+}
+
 /// 列表模式收集文件：文件直接收；文件夹按 `recursive` 递归或只取当前层。
 /// 去重后按自然排序（与 Python `collect_files` 一致）。
 pub fn collect_files(paths: &[PathBuf], recursive: bool) -> Vec<PathBuf> {
@@ -95,56 +102,66 @@ pub fn collect_files(paths: &[PathBuf], recursive: bool) -> Vec<PathBuf> {
 /// - 否则：收文件，`recursive` 决定文件夹是否递归到子目录。
 /// 文件名处理页在「添加/切换遍历选项」时调用，让列表直接显示实际要改名的对象。
 pub fn expand_items(paths: &[PathBuf], dirs_only: bool, recursive: bool) -> Vec<PathBuf> {
-    expand_items_with_progress(paths, dirs_only, recursive, &mut |_| {})
+    expand_items_with_progress(paths, dirs_only, recursive, &mut |_, _| {})
 }
 
-/// 同 [`expand_items`]，但每访问一个目录项就回调一次累计数量，供界面显示读取进度。
+/// 同 [`expand_items`]，但每检查一个目录项就回调一次 `(已检查项数, 已收集项数)`，
+/// 供界面显示读取进度（仅文件夹模式下 `已收集项数` 即已发现的文件夹数）。
 pub fn expand_items_with_progress(
     paths: &[PathBuf],
     dirs_only: bool,
     recursive: bool,
-    progress: &mut dyn FnMut(usize),
+    progress: &mut dyn FnMut(usize, usize),
 ) -> Vec<PathBuf> {
     let mut items: Vec<PathBuf> = Vec::new();
-    let mut seen = 0usize;
-    let mut bump = |seen: &mut usize| {
-        *seen += 1;
-        progress(*seen);
-    };
+    let mut checked = 0usize;
+    let mut found = 0usize;
     if dirs_only {
         for path in paths {
+            checked += 1;
             if !path.is_dir() {
-                bump(&mut seen);
+                progress(checked, found);
                 continue;
             }
             items.push(path.clone());
-            bump(&mut seen);
+            found += 1;
+            progress(checked, found);
             if let Ok(entries) = fs::read_dir(path) {
                 for entry in entries.flatten() {
-                    let sub = entry.path();
-                    if sub.is_dir() {
-                        items.push(sub);
+                    checked += 1;
+                    // `file_type()` 直接取目录枚举返回的属性，不额外 stat，也不跟随符号链接；
+                    // 非目录项直接跳过，不再为文件构造 PathBuf。
+                    if entry
+                        .file_type()
+                        .map(|kind| kind.is_dir())
+                        .unwrap_or(false)
+                    {
+                        items.push(entry.path());
+                        found += 1;
                     }
-                    bump(&mut seen);
+                    progress(checked, found);
                 }
             }
         }
     } else {
         for path in paths {
+            checked += 1;
             if path.is_file() {
                 items.push(path.clone());
-                bump(&mut seen);
+                found += 1;
+                progress(checked, found);
             } else if path.is_dir() {
                 let mut stack = vec![path.clone()];
                 while let Some(dir) = stack.pop() {
                     let Ok(entries) = fs::read_dir(&dir) else {
-                        bump(&mut seen);
+                        progress(checked, found);
                         continue;
                     };
                     for entry in entries.flatten() {
+                        checked += 1;
                         let sub = entry.path();
                         let Ok(meta) = fs::symlink_metadata(&sub) else {
-                            bump(&mut seen);
+                            progress(checked, found);
                             continue;
                         };
                         if meta.file_type().is_dir() {
@@ -153,12 +170,13 @@ pub fn expand_items_with_progress(
                             }
                         } else if meta.file_type().is_file() {
                             items.push(sub);
+                            found += 1;
                         }
-                        bump(&mut seen);
+                        progress(checked, found);
                     }
                 }
             } else {
-                bump(&mut seen);
+                progress(checked, found);
             }
         }
     }
@@ -519,6 +537,77 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         assert_eq!(dir_names, vec![root_name, "sub".to_string()]); // 仅文件夹：名字+直接子目录，忽略文件
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn merge_sorted_dedups_existing_and_added() {
+        let existing = vec![PathBuf::from("/t/10.txt"), PathBuf::from("/t/a")];
+        let added = vec![PathBuf::from("/t/2.txt"), PathBuf::from("/t/a")];
+        let merged = merge_sorted(existing, added);
+        let names: Vec<String> = merged
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["2.txt", "10.txt", "a"]);
+    }
+
+    #[test]
+    fn dirs_only_progress_counts_folders_separately_from_files() {
+        let dir = temp_dir("dirs_progress");
+        fs::create_dir_all(dir.join("sub1/inner")).unwrap();
+        fs::create_dir_all(dir.join("sub2")).unwrap();
+        for name in ["a.jpg", "b.jpg", "c.txt"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut last = (0usize, 0usize);
+        let items = expand_items_with_progress(&[dir.clone()], true, false, &mut |checked, found| {
+            last = (checked, found);
+        });
+        // 结果：根目录本身 + 两个直接子目录；不递归、不含文件。
+        let mut names: Vec<String> = items
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        let root_name = dir.file_name().unwrap().to_string_lossy().to_string();
+        let mut expected = vec![root_name, "sub1".to_string(), "sub2".to_string()];
+        expected.sort();
+        assert_eq!(names, expected);
+        // 进度：已检查 = 根自身 1 + 根下直接条目 5；已收集 = 3 个文件夹（文件不计入）。
+        assert_eq!(last, (6, 3));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dirs_only_skips_dir_symlink_or_junction() {
+        let dir = temp_dir("dirs_link");
+        fs::create_dir_all(dir.join("real")).unwrap();
+        fs::write(dir.join("file.txt"), b"x").unwrap();
+        let link = dir.join("link");
+        let mut linked = std::os::windows::fs::symlink_dir(dir.join("real"), &link).is_ok();
+        if !linked {
+            let link_s = link.to_string_lossy().to_string();
+            let real_s = dir.join("real").to_string_lossy().to_string();
+            linked = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J", &link_s, &real_s])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+                && link.exists();
+        }
+        if !linked {
+            let _ = fs::remove_dir_all(dir);
+            return; // 当前环境无法创建链接，跳过断言
+        }
+        let items = expand_items(&[dir.clone()], true, false);
+        assert!(!items.iter().any(|p| p.ends_with("link")));
+        assert!(items.iter().any(|p| p.ends_with("real")));
+        let subdirs = fsops::list_subdirs(&dir).unwrap();
+        assert!(!subdirs.iter().any(|p| p.ends_with("link")));
+        assert!(subdirs.iter().any(|p| p.ends_with("real")));
+        let _ = fs::remove_dir(&link);
         let _ = fs::remove_dir_all(dir);
     }
 

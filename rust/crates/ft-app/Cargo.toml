@@ -1,6 +1,6 @@
 [package]
 name = "ft-app"
-version = "3.3.22"
+version = "3.3.23"
 edition = "2024"
 build = "build.rs"
 

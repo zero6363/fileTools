@@ -162,10 +162,24 @@ pub fn unique_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_dir())
-        .unwrap_or(false)
+/// 收集当前层的子文件夹（不含根目录本身），按自然顺序排序。
+///
+/// 用目录项自带的 `file_type()` 判断，不额外 stat，也不跟随符号链接/junction。
+pub fn list_subdirs(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut result = Vec::new();
+    let entries =
+        fs::read_dir(root).map_err(|error| format!("无法读取目录 {}：{error}", root.display()))?;
+    for entry in entries.flatten() {
+        if entry
+            .file_type()
+            .map(|kind| kind.is_dir())
+            .unwrap_or(false)
+        {
+            result.push(entry.path());
+        }
+    }
+    sort_natural(&mut result);
+    Ok(result)
 }
 
 /// 收集文件；`recursive` 为真时递归所有层级。默认按自然顺序排序。
@@ -187,21 +201,6 @@ pub fn list_files(root: &Path, recursive: bool) -> Result<Vec<PathBuf>, String> 
             } else if meta.file_type().is_file() {
                 result.push(path);
             }
-        }
-    }
-    sort_natural(&mut result);
-    Ok(result)
-}
-
-/// 收集当前层的子文件夹（不含根目录本身），按自然顺序排序。
-pub fn list_subdirs(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut result = Vec::new();
-    let entries =
-        fs::read_dir(root).map_err(|error| format!("无法读取目录 {}：{error}", root.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if is_real_dir(&path) {
-            result.push(path);
         }
     }
     sort_natural(&mut result);

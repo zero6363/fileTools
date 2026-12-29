@@ -6608,6 +6608,18 @@ static EDIT_DROP_PENDING: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static EDIT_DROP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 读取过程中又拖入的项目，等上一轮扫描结束后自动接着添加。
 static EDIT_DEFERRED_ADD: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+/// 每种扫描模式最近一次展开结果缓存：key = (仅处理文件夹, 生效的递归开关)。
+/// 只在源路径集合不变时有效；新增源路径后由调用方维护（当前模式增量合并、其余模式失效）。
+static EDIT_SCAN_CACHE: OnceLock<Mutex<HashMap<(bool, bool), Vec<PathBuf>>>> = OnceLock::new();
+
+fn edit_scan_cache() -> &'static Mutex<HashMap<(bool, bool), Vec<PathBuf>>> {
+    EDIT_SCAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 仅文件夹模式下递归开关不生效，归一化缓存 key。
+fn edit_scan_key(dirs_only: bool, recursive: bool) -> (bool, bool) {
+    (dirs_only, !dirs_only && recursive)
+}
 
 fn edit_deferred_add() -> &'static Mutex<Vec<PathBuf>> {
     EDIT_DEFERRED_ADD.get_or_init(|| Mutex::new(Vec::new()))
@@ -8890,16 +8902,90 @@ fn filter_item_paths(paths: Vec<PathBuf>, dirs_only: bool) -> (Vec<PathBuf>, usi
 }
 
 /// 读取 / 展开列表的原因，用于扫描结束后给出对应提示。
+#[derive(Clone)]
 enum ScanCause {
-    Add { added: usize, ignored: usize },
+    Add {
+        added: usize,
+        ignored: usize,
+        new_paths: Vec<PathBuf>,
+    },
     DirsMode,
     Recursive,
 }
 
-/// 在后台线程展开路径，期间显示「已扫描 N 项」，完成后一次性更新列表。
+/// 扫描结束（或命中缓存直接切换）后更新状态栏与日志。
+fn finish_edit_scan_notes(
+    weak: &slint::Weak<AppWindow>,
+    ui: &AppWindow,
+    dirs_only: bool,
+    recursive: bool,
+    total: usize,
+    cause: &ScanCause,
+) {
+    match cause {
+        ScanCause::Add { added, ignored, .. } => {
+            let ignored_note = if *ignored > 0 {
+                format!("；已忽略 {ignored} 个文件（仅处理文件夹）")
+            } else {
+                String::new()
+            };
+            let mode_note = if dirs_only {
+                "（仅文件夹）"
+            } else if recursive {
+                "（已展开子目录文件）"
+            } else {
+                ""
+            };
+            set_item_status(
+                ui,
+                format!("已添加 {added} 项，展开后共 {total} 项{mode_note}{ignored_note}；点击“预览”生成改名清单。"),
+            );
+            push_item_log(
+                weak,
+                format!("添加 {added} 项，展开后 {total} 项{mode_note}{ignored_note}"),
+                0,
+            );
+        }
+        ScanCause::DirsMode => {
+            set_item_status(
+                ui,
+                if dirs_only {
+                    "已切换为“仅处理文件夹”：拖入的文件会被忽略，只处理文件夹本身及其直接子文件夹。"
+                } else {
+                    "已切换为“处理全部项目”：文件与文件夹都参与。"
+                },
+            );
+        }
+        ScanCause::Recursive => {
+            set_item_status(
+                ui,
+                if recursive {
+                    format!("已展开子目录文件，共 {total} 项；点“预览”生成改名清单。")
+                } else {
+                    format!("仅取文件夹直接层，共 {total} 项；点“预览”生成改名清单。")
+                },
+            );
+            push_item_log(
+                weak,
+                format!(
+                    "列表已更新：仅文件夹={}；递归子目录={}；共 {total} 项",
+                    if dirs_only { "是" } else { "否" },
+                    if recursive { "是" } else { "否" }
+                ),
+                0,
+            );
+        }
+    }
+    push_item_log(weak, format!("扫描完成：当前待处理共 {total} 项。"), 0);
+}
+
+/// 读取 / 展开待处理列表。
+///
+/// - `ScanCause::Add`：只展开新增的源路径，与现有列表合并去重后写回（不重扫旧源）；
+/// - 模式切换：当前 `(dirs_only, recursive)` 的缓存命中时直接切换列表，未命中再后台
+///   按完整 `EDIT_SOURCE` 展开并写入缓存。
 fn begin_edit_scan(
     weak: &slint::Weak<AppWindow>,
-    source: Vec<PathBuf>,
     dirs_only: bool,
     recursive: bool,
     cause: ScanCause,
@@ -8908,8 +8994,39 @@ fn begin_edit_scan(
     if ui.get_edit_loading() {
         return;
     }
+    let key = edit_scan_key(dirs_only, recursive);
+    let is_add = matches!(&cause, ScanCause::Add { .. });
+
+    // 切换模式：同一批源路径已展开过就直接复用，不再读盘。
+    if !is_add {
+        let cached = edit_scan_cache().lock().unwrap().get(&key).cloned();
+        if let Some(items) = cached {
+            *edit_plan_slot().lock().unwrap() = None;
+            ui.set_edit_rows(empty_rows());
+            ui.set_edit_old_width(0.0);
+            ui.set_edit_new_width(0.0);
+            *edit_items().lock().unwrap() = items.clone();
+            refresh_item_list(&ui, &items);
+            ui.set_edit_total(items.len() as i32);
+            finish_edit_scan_notes(weak, &ui, dirs_only, recursive, items.len(), &cause);
+            return;
+        }
+    }
+
+    let paths: Vec<PathBuf> = match &cause {
+        ScanCause::Add { new_paths, .. } => new_paths.clone(),
+        _ => edit_source().lock().unwrap().clone(),
+    };
+
     ui.set_edit_loading(true);
-    ui.set_edit_loading_text("正在读取… 已扫描 0 项".into());
+    ui.set_edit_loading_text(
+        if dirs_only {
+            "正在读取… 已发现 0 个文件夹（已检查 0 项）"
+        } else {
+            "正在读取… 已扫描 0 项"
+        }
+        .into(),
+    );
     set_item_status(&ui, "正在读取文件，请稍候…");
     *edit_plan_slot().lock().unwrap() = None;
     ui.set_edit_rows(empty_rows());
@@ -8919,18 +9036,19 @@ fn begin_edit_scan(
     push_item_log(
         weak,
         format!(
-            "开始扫描：源路径 {} 个；仅文件夹={}；递归子目录={}",
-            source.len(),
+            "{}：源路径 {} 个；仅文件夹={}；递归子目录={}",
+            if is_add { "开始添加" } else { "开始扫描" },
+            paths.len(),
             if dirs_only { "是" } else { "否" },
             if recursive { "是" } else { "否" }
         ),
         0,
     );
-    for path in source.iter().take(10) {
+    for path in paths.iter().take(10) {
         push_item_log(weak, format!("源路径：{}", path.display()), 0);
     }
-    if source.len() > 10 {
-        push_item_log(weak, format!("……其余 {} 个源路径未展开。", source.len() - 10), 0);
+    if paths.len() > 10 {
+        push_item_log(weak, format!("……其余 {} 个源路径未展开。", paths.len() - 10), 0);
     }
 
     let thread_weak = weak.clone();
@@ -8938,87 +9056,53 @@ fn begin_edit_scan(
         let mut last = std::time::Instant::now();
         let progress_weak = thread_weak.clone();
         let expanded = rename_tools::expand_items_with_progress(
-            &source,
+            &paths,
             dirs_only,
             recursive,
-            &mut |count| {
+            &mut |checked, found| {
                 if last.elapsed().as_millis() >= 120 {
                     last = std::time::Instant::now();
                     let ui_weak = progress_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = ui_weak.upgrade() {
-                            ui.set_edit_loading_text(
-                                format!("正在读取… 已扫描 {count} 项").into(),
-                            );
+                            let text = if dirs_only {
+                                format!(
+                                    "正在读取… 已发现 {found} 个文件夹（已检查 {checked} 项）"
+                                )
+                            } else {
+                                format!("正在读取… 已扫描 {checked} 项")
+                            };
+                            ui.set_edit_loading_text(text.into());
                         }
                     });
                 }
             },
         );
-        let total = expanded.len();
+        // 增量添加只合并到现有列表；模式切换整体替换。
+        let items = if is_add {
+            let existing = edit_items().lock().unwrap().clone();
+            rename_tools::merge_sorted(existing, expanded)
+        } else {
+            expanded
+        };
+        let total = items.len();
+        {
+            let mut cache = edit_scan_cache().lock().unwrap();
+            if is_add {
+                // 源集合变了，其他模式的缓存不再完整；切过去时按需重扫。
+                cache.clear();
+            }
+            cache.insert(key, items.clone());
+        }
+        *edit_items().lock().unwrap() = items.clone();
         let done_weak = thread_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = done_weak.upgrade() else { return; };
-            *edit_items().lock().unwrap() = expanded.clone();
-            refresh_item_list(&ui, &expanded);
+            refresh_item_list(&ui, &items);
             ui.set_edit_total(total as i32);
             ui.set_edit_loading(false);
             ui.set_edit_loading_text("正在读取…".into());
-            match cause {
-                ScanCause::Add { added, ignored } => {
-                    let ignored_note = if ignored > 0 {
-                        format!("；已忽略 {ignored} 个文件（仅处理文件夹）")
-                    } else {
-                        String::new()
-                    };
-                    let mode_note = if dirs_only {
-                        "（仅文件夹）"
-                    } else if recursive {
-                        "（已展开子目录文件）"
-                    } else {
-                        ""
-                    };
-                    set_item_status(
-                        &ui,
-                        format!("已添加 {added} 项，展开后共 {total} 项{mode_note}{ignored_note}；点击“预览”生成改名清单。"),
-                    );
-                    push_item_log(
-                        &done_weak,
-                        format!("添加 {added} 项，展开后 {total} 项{mode_note}{ignored_note}"),
-                        0,
-                    );
-                }
-                ScanCause::DirsMode => {
-                    set_item_status(
-                        &ui,
-                        if dirs_only {
-                            "已切换为“仅处理文件夹”：拖入的文件会被忽略，只处理文件夹本身及其直接子文件夹。"
-                        } else {
-                            "已切换为“处理全部项目”：文件与文件夹都参与。"
-                        },
-                    );
-                }
-                ScanCause::Recursive => {
-                    set_item_status(
-                        &ui,
-                        if recursive {
-                            format!("已展开子目录文件，共 {total} 项；点“预览”生成改名清单。")
-                        } else {
-                            format!("仅取文件夹直接层，共 {total} 项；点“预览”生成改名清单。")
-                        },
-                    );
-                    push_item_log(
-                        &done_weak,
-                        format!(
-                            "重新扫描完成：仅文件夹={}；递归子目录={}；展开后共 {total} 项",
-                            if dirs_only { "是" } else { "否" },
-                            if recursive { "是" } else { "否" }
-                        ),
-                        0,
-                    );
-                }
-            }
-            push_item_log(&done_weak, format!("扫描完成：当前待处理共 {total} 项。"), 0);
+            finish_edit_scan_notes(&done_weak, &ui, dirs_only, recursive, total, &cause);
             // 读取期间又拖进来的项目：接着添加。
             let deferred = std::mem::take(&mut *edit_deferred_add().lock().unwrap());
             if !deferred.is_empty() {
@@ -9289,7 +9373,8 @@ fn add_video_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
     });
 }
 
-fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {    if paths.is_empty() {
+fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
         return;
     }
     let Some(ui) = weak.upgrade() else { return; };
@@ -9307,30 +9392,38 @@ fn add_item_paths(weak: &slint::Weak<AppWindow>, paths: Vec<PathBuf>) {    if pa
     let (dirs_only, recursive) = (ui.get_edit_dirs_only(), ui.get_edit_recursive());
     let (paths, ignored_files) = filter_item_paths(paths, dirs_only);
     let mut added = 0usize;
-    let staged_source = {
+    let mut new_paths: Vec<PathBuf> = Vec::new();
+    {
         let mut source = edit_source().lock().unwrap();
         for path in paths {
             if !source.contains(&path) {
-                source.push(path);
+                source.push(path.clone());
+                new_paths.push(path);
                 added += 1;
             }
         }
         source.sort_by(|a, b| fsops::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-        source.clone()
-    };
-    if added == 0 && ignored_files == 0 {
-        set_item_status(&ui, "这些项目已经在列表里。");
+    }
+    if added == 0 {
+        // 没有新增源路径：不读盘，只给提示。
+        let status = if ignored_files > 0 {
+            format!("已忽略 {ignored_files} 个文件（仅处理文件夹）；没有新增项目。")
+        } else {
+            "这些项目已经在列表里。".to_string()
+        };
+        set_item_status(&ui, &status);
+        push_item_log(weak, status, 0);
         return;
     }
     drop(ui);
     begin_edit_scan(
         weak,
-        staged_source,
         dirs_only,
         recursive,
         ScanCause::Add {
             added,
             ignored: ignored_files,
+            new_paths,
         },
     );
 }
@@ -9345,6 +9438,7 @@ fn clear_item_paths(weak: &slint::Weak<AppWindow>) {
     }
     edit_items().lock().unwrap().clear();
     edit_source().lock().unwrap().clear();
+    edit_scan_cache().lock().unwrap().clear();
     *edit_plan_slot().lock().unwrap() = None;
     let Some(ui) = weak.upgrade() else { return; };
     ui.set_edit_total(0);
@@ -9361,17 +9455,15 @@ fn item_dirs_mode(weak: &slint::Weak<AppWindow>, dirs_only: bool) {
     let Some(ui) = weak.upgrade() else { return; };
     ui.set_edit_dirs_only(dirs_only);
     let recursive = ui.get_edit_recursive();
-    let source = edit_source().lock().unwrap().clone();
     drop(ui);
-    begin_edit_scan(weak, source, dirs_only, recursive, ScanCause::DirsMode);
+    begin_edit_scan(weak, dirs_only, recursive, ScanCause::DirsMode);
 }
 
 fn item_recursive_mode(weak: &slint::Weak<AppWindow>, recursive: bool) {
     let Some(ui) = weak.upgrade() else { return; };
     let dirs_only = ui.get_edit_dirs_only();
-    let source = edit_source().lock().unwrap().clone();
     drop(ui);
-    begin_edit_scan(weak, source, dirs_only, recursive, ScanCause::Recursive);
+    begin_edit_scan(weak, dirs_only, recursive, ScanCause::Recursive);
 }
 
 fn preview_items(weak: &slint::Weak<AppWindow>) {
@@ -9563,6 +9655,7 @@ fn run_item_plan(weak: &slint::Weak<AppWindow>) {
         push_item_log(&worker, status.clone(), 0);
         edit_items().lock().unwrap().clear();
         edit_source().lock().unwrap().clear();
+        edit_scan_cache().lock().unwrap().clear();
         let worker = worker.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = worker.upgrade() {
